@@ -31,6 +31,9 @@ typedef struct lr_journal {
     pthread_t       worker;
     int             running;
     int             processing;   /* 1 while worker is computing parity */
+    int             wake_pending; /* a cycle was requested; guarded by bitmap_lock.
+                                   * Lets a request made while the worker is busy
+                                   * survive until it would next go to sleep. */
     pthread_cond_t  wake_cond;
     pthread_cond_t  drain_cond;   /* signalled when processing==0 and bitmap empty */
     unsigned        interval_ms;     /* default sleep between sweeps */

@@ -231,8 +231,14 @@ static void *worker_thread(void *arg)
             ts.tv_nsec -= 1000000000L;
         }
 
+        /* Sleep only if nothing was requested while we were busy.  A
+         * condition signal sent when nobody is waiting is lost, so each
+         * request also leaves a flag that is checked here. */
         pthread_mutex_lock(&j->bitmap_lock);
-        pthread_cond_timedwait(&j->wake_cond, &j->bitmap_lock, &ts);
+        if (j->running && !j->wake_pending &&
+            !j->scrub_pending && !j->repair_pending)
+            pthread_cond_timedwait(&j->wake_cond, &j->bitmap_lock, &ts);
+        j->wake_pending = 0;
 
         if (!j->running) {
             pthread_mutex_unlock(&j->bitmap_lock);
@@ -495,20 +501,22 @@ void journal_mark_dirty_range(lr_journal *j, uint32_t start, uint32_t count)
         bitmap_set(j, start + i);
     /* No signal here: drain is timer-driven so the periodic save fires first
      * and captures the dirty bitmap before it is drained (crash recovery).
-     * Explicit drains (file close, unmount) use journal_flush() which signals. */
+     * Explicit drains (fsync, unmount) use journal_flush() which signals. */
     pthread_mutex_unlock(&j->bitmap_lock);
 }
 
 void journal_flush(lr_journal *j)
 {
-    /* Kick the worker so it drains immediately */
     pthread_mutex_lock(&j->bitmap_lock);
-    pthread_cond_signal(&j->wake_cond);
 
     /* Wait until both the bitmap is empty AND the worker has finished
-     * processing the batch it swapped out. */
-    while (j->processing || !bitmap_is_empty(j))
+     * processing the batch it swapped out.  Ask for a cycle before each
+     * wait: positions marked dirty during a drain need another one. */
+    while (j->processing || !bitmap_is_empty(j)) {
+        j->wake_pending = 1;
+        pthread_cond_signal(&j->wake_cond);
         pthread_cond_wait(&j->drain_cond, &j->bitmap_lock);
+    }
 
     pthread_mutex_unlock(&j->bitmap_lock);
 }
@@ -521,16 +529,18 @@ void journal_set_bitmap_path(lr_journal *j, const char *path)
 
 void journal_scrub_request(lr_journal *j)
 {
-    j->scrub_pending = 1;
     pthread_mutex_lock(&j->bitmap_lock);
+    j->scrub_pending = 1;
+    j->wake_pending  = 1;
     pthread_cond_signal(&j->wake_cond);
     pthread_mutex_unlock(&j->bitmap_lock);
 }
 
 void journal_repair_request(lr_journal *j)
 {
-    j->repair_pending = 1;
     pthread_mutex_lock(&j->bitmap_lock);
+    j->repair_pending = 1;
+    j->wake_pending   = 1;
     pthread_cond_signal(&j->wake_cond);
     pthread_mutex_unlock(&j->bitmap_lock);
 }
