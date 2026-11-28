@@ -155,7 +155,10 @@ int main(int argc, char *argv[])
         }
     }
 
-    /* ---- Start journal ---- */
+    /* ---- Set up journal ----
+     * No threads yet: without -f, fuse_main forks into the background and
+     * only the forking thread survives.  lr_init starts the journal worker
+     * and the control thread once the serving process exists. */
     {
         lr_journal *j = calloc(1, sizeof(lr_journal));
         if (j && journal_init(j, state, 5000, state->cfg.parity_threads) == 0) {
@@ -174,14 +177,14 @@ int main(int argc, char *argv[])
         }
     }
 
-    /* ---- Start control server (live rebuild socket) ---- */
+    /* ---- Open control socket (live rebuild, scrub) ---- */
     if (state->cfg.content_count > 0) {
         lr_ctrl *ctrl = calloc(1, sizeof(lr_ctrl));
-        if (ctrl && ctrl_start(ctrl, state) == 0) {
+        if (ctrl && ctrl_open(ctrl, state) == 0) {
             state->ctrl = ctrl;
         } else {
-            fprintf(stderr, "liveraid: warning: ctrl_start failed, "
-                            "live rebuild unavailable\n");
+            fprintf(stderr, "liveraid: warning: could not open the control "
+                            "socket, live rebuild unavailable\n");
             free(ctrl);
         }
     }

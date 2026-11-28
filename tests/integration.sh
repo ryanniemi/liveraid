@@ -38,9 +38,17 @@
 #  24. setuid/setgid cleared by write, truncate and O_TRUNC; content file agrees
 #  25. Open with O_TRUNC on an existing file: size and parity follow
 #  26. Writes do not each trigger a security.capability getxattr
+#  27. Background mount (no -f): parity drains, fsync returns, control socket
+#      answers, clean shutdown
+#  28. Parallel drain with every count of dirty positions from 1 to 12
+#  29. A zero-length file whose old start lies inside another file's positions
+#  30. Adding a data drive keeps existing parity valid
+#  31. Parity is not rewritten while a drive's data is unreadable: stale
+#      positions are reported, refused by reads and rebuilds, saved at
+#      unmount and brought up to date when the data returns
 #
 # Tests 1-9 use 4 drives + 2 parity levels + parity_threads=4.
-# Tests 10-26 use various configs as noted inline.
+# Tests 10-31 use various configs as noted inline.
 # Drives and parity are created under /tmp/lrt/ and wiped before each test.
 
 set -euo pipefail
@@ -1304,8 +1312,7 @@ wipe_data
 mount_two
 
 # Round-robin: ta on one drive, tb on the other, both at positions 0-2;
-# tc follows ta at position 3 and is only there to be fsynced (fsync marks
-# the fsynced file's own positions dirty, which would hide a stale 0-2).
+# tc follows ta at position 3 and is only there to be fsynced.
 dd if=/dev/urandom of=$MNT/ta.bin bs=65536 count=3 2>/dev/null
 dd if=/dev/urandom of=$MNT/tb.bin bs=65536 count=3 2>/dev/null
 dd if=/dev/urandom of=$MNT/tc.bin bs=65536 count=1 2>/dev/null
@@ -1351,6 +1358,278 @@ echo "  $writes writes, $lookups security.capability lookups"
     && pass "write path: security.capability asked once per file, not per write" \
     || fail "write path" "$lookups lookups for $writes writes"
 rm -f /tmp/lrt/fuse_debug.log
+
+# ===================================================================
+echo ""
+echo "=== Background mount (no -f) ==="
+wipe_data
+# Without -f libfuse forks into the background; the launcher returns once
+# the filesystem is mounted.
+$BIN -c /tmp/lrt/two.conf $MNT >>/tmp/lrt/liveraid.log 2>&1
+sleep 1
+if ! grep -q lrt /proc/mounts; then
+    echo "ERROR: background mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+fi
+
+dd if=/dev/urandom of=$MNT/bg.bin bs=65536 count=5 2>/dev/null
+cp $MNT/bg.bin /tmp/lrt/bg.orig
+
+# fsync waits for the journal worker.  If the daemon has none the wait never
+# ends, and the waiting process cannot be killed until the daemon is.
+flush_parity $MNT/bg.bin &
+fpid=$!
+for _ in $(seq 1 100); do
+    kill -0 $fpid 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 $fpid 2>/dev/null; then
+    fail "background mount" "fsync still blocked after 10 s (no journal worker?)"
+    pkill -9 -x liveraid || true
+    wait $fpid 2>/dev/null || true
+    unmount_fs
+else
+    wait $fpid && pass "background mount: fsync returns" \
+               || fail "background mount" "fsync failed"
+
+    psize=$(stat -c %s /tmp/lrt/parity1/liveraid.parity)
+    [ "$psize" = "$((65536 * 5))" ] \
+        && pass "background mount: parity written" \
+        || fail "background mount" "parity file is $psize bytes (want $((65536 * 5)))"
+
+    scrub_result=$(ctrl_cmd scrub)
+    echo "  scrub: $scrub_result"
+    [ "$scrub_result" = "done 5 0 errors=0" ] \
+        && pass "background mount: control socket answers, parity clean" \
+        || fail "background mount" "scrub said '$scrub_result'"
+
+    real=/tmp/lrt/d1/bg.bin; [ -f $real ] || real=/tmp/lrt/d2/bg.bin
+    mv $real /tmp/lrt/bg.gone
+    cmp -s $MNT/bg.bin /tmp/lrt/bg.orig \
+        && pass "background mount: file recovers from parity" \
+        || fail "background mount" "recovered bg.bin differs"
+    mv /tmp/lrt/bg.gone $real
+
+    unmount_fs
+    sleep 1
+    if pidof liveraid >/dev/null; then
+        fail "background mount" "daemon still running after unmount"
+        pkill -9 -x liveraid || true
+    elif [ "$(content_size /bg.bin)" = "$((65536 * 5))" ] \
+         && [ ! -e /tmp/lrt/content/liveraid.content.bitmap ]; then
+        pass "background mount: clean shutdown saves the content file"
+    else
+        fail "background mount" "content file or bitmap wrong after unmount"
+    fi
+fi
+rm -f /tmp/lrt/bg.orig
+
+# ===================================================================
+echo ""
+echo "=== Parallel drain: every split of positions across threads ==="
+wipe_data
+mount_fs        # parity_threads 4
+
+# A file of n blocks fsynced on its own leaves exactly n dirty positions for
+# one drain.  Five positions on four threads used to hand the last thread a
+# range starting past the end of the list.
+alive=1
+for n in $(seq 1 12); do
+    dd if=/dev/urandom of=$MNT/split$n.bin bs=65536 count=$n 2>/dev/null || true
+    flush_parity $MNT/split$n.bin 2>/dev/null || true
+    if ! pidof liveraid >/dev/null; then
+        alive=0
+        fail "parallel drain" "daemon died draining $n dirty positions"
+        break
+    fi
+done
+if [ $alive = 1 ]; then
+    pass "parallel drain: 1 to 12 dirty positions on 4 threads"
+    scrub_result=$(ctrl_cmd scrub)
+    echo "  scrub: $scrub_result"
+    echo "$scrub_result" | grep -qP "^done [1-9]\d* 0 errors=0$" \
+        && pass "parallel drain: parity clean" \
+        || fail "parallel drain" "$scrub_result"
+fi
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== Zero-length file inside another file's position range ==="
+wipe_data
+mount_two
+
+# Round-robin puts X, A, C and later B on one drive, the p files on the other.
+# X takes positions 0-2, A 3-5, C 6.  Deleting X and emptying A frees 0-5,
+# which B then takes; A stays behind with no blocks and a start of 3.
+for spec in X:3 p1:1 A:3 p2:1 C:1 p3:1; do
+    dd if=/dev/urandom of=$MNT/${spec%:*} bs=65536 count=${spec#*:} 2>/dev/null
+done
+flush_parity $MNT/C
+rm $MNT/X
+: > $MNT/A
+dd if=/dev/urandom of=$MNT/B bs=65536 count=6 2>/dev/null
+cp $MNT/B /tmp/lrt/B.orig
+flush_parity $MNT/C
+
+real=/tmp/lrt/d1/B; [ -f $real ] || real=/tmp/lrt/d2/B
+mv $real /tmp/lrt/B.gone
+cmp -s $MNT/B /tmp/lrt/B.orig \
+    && pass "empty file in range: the file owning the positions recovers" \
+    || fail "empty file in range" "recovered B differs"
+mv /tmp/lrt/B.gone $real
+unmount_fs
+grep -q '^file|[^|]*|/A|0|3|0|' /tmp/lrt/content/liveraid.content \
+    && grep -q '^file|[^|]*|/B|393216|0|6|' /tmp/lrt/content/liveraid.content \
+    && pass "empty file in range: layout is the one the test means to exercise" \
+    || fail "empty file in range" "unexpected layout: $(grep '^file' /tmp/lrt/content/liveraid.content | tr '\n' ' ')"
+rm -f /tmp/lrt/B.orig
+
+# ===================================================================
+echo ""
+echo "=== Adding a data drive keeps existing parity valid ==="
+wipe_data
+mount_two
+dd if=/dev/urandom of=$MNT/a.bin bs=65536 count=4 2>/dev/null
+dd if=/dev/urandom of=$MNT/b.bin bs=65536 count=4 2>/dev/null
+cp $MNT/a.bin /tmp/lrt/a.orig
+flush_parity $MNT/b.bin
+unmount_fs
+
+sed 's|^data d2 .*|&\ndata d3 /tmp/lrt/d3|' /tmp/lrt/two.conf > /tmp/lrt/three.conf
+$BIN -c /tmp/lrt/three.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+if ! grep -q lrt /proc/mounts; then
+    echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+fi
+
+scrub_result=$(ctrl_cmd scrub)
+echo "  scrub with the third drive: $scrub_result"
+[ "$scrub_result" = "done 4 0 errors=0" ] \
+    && pass "added drive: existing parity still matches" \
+    || fail "added drive" "$scrub_result"
+
+real=/tmp/lrt/d1/a.bin; [ -f $real ] || real=/tmp/lrt/d2/a.bin
+mv $real /tmp/lrt/a.gone
+cmp -s $MNT/a.bin /tmp/lrt/a.orig \
+    && pass "added drive: an old file recovers from the old parity" \
+    || fail "added drive" "recovered a.bin differs"
+mv /tmp/lrt/a.gone $real
+
+# New files reach the new drive and are protected like the rest.
+for i in 1 2 3; do
+    dd if=/dev/urandom of=$MNT/n$i.bin bs=65536 count=3 2>/dev/null
+done
+flush_parity $MNT/n3.bin
+onnew=$(ls /tmp/lrt/d3 | head -1)
+if [ -n "$onnew" ]; then
+    cp $MNT/$onnew /tmp/lrt/new.orig
+    mv /tmp/lrt/d3/$onnew /tmp/lrt/new.gone
+    cmp -s $MNT/$onnew /tmp/lrt/new.orig \
+        && pass "added drive: a file on the new drive recovers" \
+        || fail "added drive" "recovered $onnew differs"
+    mv /tmp/lrt/new.gone /tmp/lrt/d3/$onnew
+else
+    fail "added drive" "no file was placed on the new drive"
+fi
+unmount_fs
+rm -f /tmp/lrt/a.orig /tmp/lrt/new.orig
+
+# ===================================================================
+echo ""
+echo "=== Parity is not rewritten while a drive's data is unreadable ==="
+wipe_data
+mount_two
+
+# F and G sit on different drives at positions 0-3.
+dd if=/dev/urandom of=$MNT/F bs=65536 count=4 2>/dev/null
+dd if=/dev/urandom of=$MNT/G bs=65536 count=4 2>/dev/null
+cp $MNT/F /tmp/lrt/F.orig
+flush_parity $MNT/G
+realF=/tmp/lrt/d1/F; driveF=d1; driveG=d2
+[ -f $realF ] || { realF=/tmp/lrt/d2/F; driveF=d2; driveG=d1; }
+realG=/tmp/lrt/$driveG/G
+
+mv $realF /tmp/lrt/F.gone                    # F's drive "goes missing"
+
+flush_parity $MNT/G                          # fsync alone changes nothing
+cmp -s $MNT/F /tmp/lrt/F.orig \
+    && pass "missing drive: fsync of another file leaves its data recoverable" \
+    || fail "missing drive" "F differs after an fsync of G"
+
+# Really change G's second block.  Parity for position 1 cannot be recomputed
+# without F, and the old parity no longer matches G: F's block there is lost.
+dd if=/dev/urandom of=$MNT/G bs=65536 count=1 seek=1 conv=notrunc 2>/dev/null
+flush_parity $MNT/G
+cp $MNT/G /tmp/lrt/G.orig
+
+if cat $MNT/F >/dev/null 2>&1; then
+    fail "missing drive" "F read without error after G changed under it"
+else
+    pass "missing drive: a block with stale parity reads as an error, not as wrong data"
+fi
+head -c 65536 /tmp/lrt/F.orig > /tmp/lrt/F.first
+dd if=$MNT/F bs=65536 count=1 2>/dev/null | cmp -s - /tmp/lrt/F.first \
+    && pass "missing drive: blocks at untouched positions still recover" \
+    || fail "missing drive" "F's first block no longer recovers"
+grep -q "parity is stale at 1 position" /tmp/lrt/liveraid.log \
+    && pass "missing drive: the stale position is reported" \
+    || fail "missing drive" "no stale-parity message in the log"
+
+# Rebuilding F's drive cannot produce F, and says why.
+out=$($BIN rebuild -c /tmp/lrt/two.conf -d $driveF 2>&1 || true)
+echo "$out" | grep -q "^fail /F parity not current at block 1$" && [ ! -e $realF ] \
+    && pass "missing drive: live rebuild refuses the stale block" \
+    || fail "missing drive" "live rebuild said: $(echo "$out" | tr '\n' ';')"
+
+# F's drive comes back.  Rebuilding G's drive now fails for G (its parity is
+# still stale) but must leave the G that is there alone; the end of a rebuild
+# also retries the stale positions, which can now be brought up to date.
+mv /tmp/lrt/F.gone $realF
+out=$($BIN rebuild -c /tmp/lrt/two.conf -d $driveG 2>&1 || true)
+echo "$out" | grep -q "^fail /G parity not current at block 1$" \
+    && cmp -s $realG /tmp/lrt/G.orig && [ -z "$(ls /tmp/lrt/$driveG | grep -v '^G$')" ] \
+    && pass "missing drive: a failed rebuild leaves the existing file untouched" \
+    || fail "missing drive" "rebuild of $driveG said: $(echo "$out" | tr '\n' ';')"
+flush_parity $MNT/G
+scrub_result=$(ctrl_cmd scrub)
+echo "  scrub after the drive returned: $scrub_result"
+[ "$scrub_result" = "done 4 0 errors=0" ] \
+    && grep -q "parity is current again" /tmp/lrt/liveraid.log \
+    && pass "missing drive: parity is brought up to date once the data is back" \
+    || fail "missing drive" "scrub said '$scrub_result'"
+
+# Same again, but unmount with the position still stale: it must survive in
+# the bitmap file, stop an offline rebuild, and be retried by the next mount.
+mv $realF /tmp/lrt/F.gone
+dd if=/dev/urandom of=$MNT/G bs=65536 count=1 seek=2 conv=notrunc 2>/dev/null
+flush_parity $MNT/G
+unmount_fs
+[ -s /tmp/lrt/content/liveraid.content.bitmap ] \
+    && pass "missing drive: stale positions are saved at unmount" \
+    || fail "missing drive" "no bitmap file after unmounting with stale parity"
+out=$($BIN rebuild -c /tmp/lrt/two.conf -d $driveF 2>&1 || true)
+echo "$out" | grep -q "parity is not current at pos 2" \
+    && echo "$out" | grep -q "FAIL /F" && [ -z "$(ls /tmp/lrt/$driveF)" ] \
+    && pass "missing drive: offline rebuild refuses the stale block" \
+    || fail "missing drive" "offline rebuild said: $(echo "$out" | tr '\n' ';')"
+
+mv /tmp/lrt/F.gone $realF
+mount_two
+flush_parity $MNT/G
+scrub_result=$(ctrl_cmd scrub)
+echo "  scrub after remount: $scrub_result"
+mv $realF /tmp/lrt/F.gone
+if [ "$scrub_result" = "done 4 0 errors=0" ] && cmp -s $MNT/F /tmp/lrt/F.orig; then
+    pass "missing drive: the next mount brings the saved positions up to date"
+else
+    fail "missing drive" "after remount: scrub '$scrub_result' or F differs"
+fi
+mv /tmp/lrt/F.gone $realF
+unmount_fs
+[ ! -e /tmp/lrt/content/liveraid.content.bitmap ] \
+    && pass "missing drive: bitmap file removed once nothing is stale" \
+    || fail "missing drive" "bitmap file left behind"
+rm -f /tmp/lrt/F.orig /tmp/lrt/F.first /tmp/lrt/G.orig
 
 # ===================================================================
 echo ""

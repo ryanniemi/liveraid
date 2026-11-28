@@ -809,9 +809,11 @@ static int lr_read(const char *path, char *buf, size_t size, off_t offset,
     for (uint32_t blk = first_blk; blk <= last_blk && blk < block_count; blk++) {
         uint32_t pos = pos_start + blk;
         if (parity_recover_block(s, drive_idx, pos, tmp) != 0) {
+            /* Fail the whole request: the kernel takes a short read for
+             * end of file and hands the caller zeros for the rest. */
             free(tmp);
             pthread_rwlock_unlock(&s->state_lock);
-            return total > 0 ? (int)total : -EIO;
+            return -EIO;
         }
         off_t    blk_base   = (off_t)blk * bs;
         off_t    copy_start = (offset > blk_base) ? (offset - blk_base) : 0;
@@ -1660,19 +1662,12 @@ static int lr_fsync(const char *path, int datasync,
     if (fdatasync(fh->fd) != 0)
         return -errno;
 
-    /* Also flush any dirty parity positions for this file so the caller's
-     * durability guarantee extends to parity as well. */
-    if (s->journal) {
-        pthread_rwlock_rdlock(&s->state_lock);
-        lr_file *f = fh->file;
-        uint32_t pos_start   = f->unlinked ? 0 : f->parity_pos_start;
-        uint32_t block_count = f->unlinked ? 0 : f->block_count;
-        pthread_rwlock_unlock(&s->state_lock);
-
-        if (block_count > 0)
-            journal_mark_dirty_range(s->journal, pos_start, block_count);
+    /* Then bring parity up to date, so the caller's durability guarantee
+     * covers it too.  Writes have already marked what they changed; nothing
+     * is marked here, since recomputing parity that is current gains nothing
+     * and, while another drive is missing, cannot be done at all. */
+    if (s->journal)
         journal_flush(s->journal);
-    }
 
     return 0;
 }
@@ -2057,6 +2052,26 @@ static int lr_removexattr(const char *path, const char *name)
 static void *lr_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     (void)cfg;
+    lr_state *s = g_state;
+
+    /* Threads start here rather than in main(): by now libfuse has forked
+     * into the background (unless -f was given), and a thread created before
+     * that fork would exist only in the parent that has since exited. */
+    if (s->journal && journal_start(s->journal) != 0) {
+        fprintf(stderr, "liveraid: warning: could not start the journal "
+                        "worker, running without parity updates\n");
+        journal_done(s->journal);
+        free(s->journal);
+        s->journal = NULL;
+    }
+    if (s->ctrl && ctrl_start(s->ctrl) != 0) {
+        fprintf(stderr, "liveraid: warning: could not start the control "
+                        "thread, live rebuild unavailable\n");
+        ctrl_stop(s->ctrl);
+        free(s->ctrl);
+        s->ctrl = NULL;
+    }
+
     /* Once getxattr is implemented the kernel asks for security.capability
      * before every write, to learn whether the write must drop privileges.
      * Taking that duty on (see drop_suid_sgid) lets it ask once per file. */

@@ -38,6 +38,20 @@ drives with no file at position *K* contribute a zero block.
 parity[level][K] = ec_encode_data over { drive[0][K], drive[1][K], …, drive[nd-1][K] }
 ```
 
+The weight of drive *j* in parity level *p* is `1 / ((250 + p) XOR j)` in
+GF(2⁸) (`parity_gen_matrix`): a Cauchy matrix with the parity levels on
+250–255 and the drives on 0–249 (`LR_DRIVE_MAX` = 250). Any *np* lost drives
+can be solved for, and a weight depends only on the level and the drive's own
+index, never on how many drives or levels are configured. Appending a data
+drive (it holds nothing, so it contributes zeros) or a parity level therefore
+leaves every existing parity block valid. Reordering the `data` lines does
+not: it changes the drives' indices, so all parity must be recomputed.
+
+A position index per drive (`state_rebuild_pos_index`, binary search in
+`state_find_file_at_pos`) maps a position to the file occupying it. Files
+with no blocks are left out: a truncated file keeps the start position it last
+had, which may now lie inside another file's range.
+
 Each drive has its own sorted free-extent allocator. Positions are allocated
 first-fit from free extents, falling back to the per-drive `next_free`
 high-water mark. Freed ranges are merged with neighbors and persisted in the
@@ -80,9 +94,20 @@ handled at once instead of after the next timeout.
 
 If `parity_threads` is 1 (default), dirty positions are processed serially.
 If `parity_threads` is greater than 1, the dirty positions are collected into
-an array and divided into equal chunks; each chunk is handled by a separate
-thread, each with its own scratch vector, calling `parity_update_position`
-under a shared read lock on the state.
+an array and divided into contiguous chunks whose sizes differ by at most one
+(`journal_chunk`; never more chunks than positions); each chunk is handled by
+a separate thread, each with its own scratch vector, calling
+`parity_update_position` under a shared read lock on the state.
+
+The worker thread and the control-socket thread are created in the FUSE
+`init` callback (`lr_init`), not in `main`. Without `-f`, `fuse_main` forks
+into the background before serving requests, and a thread created before
+that fork exists only in the parent, which exits. `main` therefore only sets
+the journal up (`journal_init`, loading any crash bitmap) and binds the
+control socket (`ctrl_open`), so failures are still reported on the terminal;
+`journal_start` and `ctrl_start` create the threads. If the mount never comes
+up, `journal_flush` returns at once and `journal_done` leaves the crash
+bitmap on disk for the next mount.
 
 `parity_update_position` reads one block from each data drive at the given
 position (zero-filling when no file covers that position), calls
@@ -93,7 +118,38 @@ parity files.
 On unmount, `journal_flush` is called before saving metadata: it kicks the
 worker and blocks until both the bitmap is empty **and** the worker has
 finished writing the batch it is currently processing. Parity is therefore
-always consistent with the data at rest after a clean unmount.
+consistent with the data at rest after a clean unmount, except at positions
+the drain could not update (below).
+
+#### Stale positions
+
+`parity_update_position` writes nothing and fails when a block that the
+position index says exists cannot be read in full: the drive is missing, the
+read fails, or the real file is shorter than its recorded size. Encoding such
+a block as zeros would replace the only description of it (the old parity)
+with one that says it was never there. It also fails when a parity write
+fails.
+
+The worker clears a position's bit in the batch it is draining only when the
+update succeeds. Bits left over move to a second bitmap, `stale`:
+
+- `journal_flush` waits for the attempt, not for success, so `fsync` and
+  unmount do not block on a missing drive.
+- Stale positions are retried every 60 s (`LR_STALE_RETRY_S`), and at once
+  when a live rebuild finishes (`journal_retry_stale`).
+- They are saved with the dirty bitmap, including at unmount, and loaded as
+  dirty positions by the next mount.
+- `journal_position_stale` reports a position that is dirty, in the batch
+  being drained, or stale. `parity_recover_block` returns `LR_RECOVER_STALE`
+  for such a position instead of decoding with parity that no longer matches
+  the surviving data.
+- The count is logged when it changes (`journal: parity is stale at N
+  position(s)…`, `journal: parity is current again at all positions`).
+
+`fsync` does not mark the file's own positions dirty (writes already have):
+recomputing parity that is current gains nothing, and while a drive is
+missing it would turn every fsynced position that drive shares into a stale
+one.
 
 ### Crash journal
 
@@ -107,7 +163,7 @@ The save interval is controlled by `bitmap_interval` (default 300 s,
 configurable down to 1 s). The worker wakes at `min(drain_interval=5 s,
 bitmap_interval)` so the save fires within the configured interval. Metadata
 (the content file) is written at the same time. On clean unmount the bitmap
-file is deleted.
+file is deleted, unless stale positions remain; then it holds those.
 
 On remount, if the bitmap file is found:
 
@@ -138,6 +194,11 @@ printed to stderr:
 ```
 scrub: 4096 positions checked, 0 parity mismatches, 0 read errors
 ```
+
+A filesystem mounted in the background has its stderr redirected to
+`/dev/null`, so the signal still runs the scrub but the result line is lost;
+use the control socket (`scrub`, `scrub repair`), which returns the result to
+the caller.
 
 **Repair** (`SIGUSR2`) does the same walk but overwrites any mismatched parity
 blocks with the correct values:
@@ -190,12 +251,19 @@ the block from parity:
 5. Copy the recovered block for the originally-requested drive to the read
    buffer, clamped to the file range.
 
-Recovery is attempted block-by-block across the full read range; partial data
-already assembled is returned if a later block cannot be recovered.
+Recovery is attempted block-by-block across the full read range. If any block
+cannot be recovered the whole request fails with `EIO`: the kernel treats a
+short read as end of file and would hand the caller zeros for the rest.
 
-**Precondition:** parity must be current for the affected positions. Parity is
-guaranteed current after a clean unmount; after a crash, run a repair
-(`kill -USR2`) to rewrite any stale positions before relying on recovery.
+A surviving drive's block counts as failed when it cannot be read in full
+(see [Stale positions](#stale-positions)); a parity block that cannot be read
+fails the recovery rather than being taken as zeros.
+
+**Precondition:** parity must be current for the affected positions.
+Positions known not to be (dirty, being drained, stale, or loaded from the
+bitmap file) are refused. Positions written after the last bitmap save before
+a crash are not known: run a repair (`kill -USR2`) after a crash to rewrite
+them before relying on recovery.
 
 ### Drive failure handling
 
@@ -214,6 +282,14 @@ the drive were healthy.
 `lr_getattr` returns the stored mode, uid, gid, and mtime from the content
 file. These values are populated at `create` time via `fstat` and updated when
 `chmod`, `chown`, or `utimens` is called on the virtual path.
+
+**Changes elsewhere while a drive is missing:** parity at the positions the
+missing drive's files occupy cannot be recomputed. A write, truncate or
+unlink on another drive at such a position leaves it stale (see
+[Stale positions](#stale-positions)): the missing drive's block there is
+lost, since the old parity describes data that has been overwritten, and the
+new data is unprotected until the drive is back and the position is retried.
+Positions nobody changes stay recoverable.
 
 **Write access:** Opening a file on a dead drive for writing fails with the
 underlying error (`ENOENT` when its real file is gone), as do `truncate`,
@@ -311,7 +387,8 @@ written to `<first_content_path>.bitmap` (binary: `LRBM` magic, word count,
 uint64 array) **before** the drain runs so the file captures currently-dirty
 positions. The array is written in host byte order and is not portable across
 machines with different endianness; it is intended only for crash recovery on
-the same host. On clean unmount the bitmap file is deleted. On unclean remount,
+the same host. On clean unmount the bitmap file is deleted unless stale
+positions remain (it then lists those). On remount,
 if the file is present, the stored bits are OR-merged into the fresh bitmap so
 stale parity positions are recomputed by the background worker.
 
@@ -330,10 +407,14 @@ liveraid/
 │   ├── test_metadata.c # metadata_load/save: roundtrip, short records, allocator state,
 │   │                   # name escaping, long records
 │   ├── test_config.c   # config_load: valid configs, error paths, defaults
-│   └── test_journal.c  # journal worker: flush drains; requests are not lost while busy
+│   ├── test_journal.c  # journal worker: flush drains; requests are not lost while busy;
+│   │                   # drain chunk split; journal whose worker never started
+│   └── test_parity.c   # encoding matrix; update/recover on real files; unreadable
+│                       # blocks; added drive; stale positions
 └── src/
     ├── main.c          # Entry point: arg parse, rebuild dispatch,
     │                   # init sequence, SIGUSR1/USR2 handlers, fuse_main
+    │                   # (threads are started later, by lr_init in fuse_ops.c)
     ├── config.h/c      # INI-style config parser
     ├── state.h/c       # In-memory state, file table (lr_hash),
     │                   # file list (lr_list), dir table/list,

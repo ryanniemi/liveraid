@@ -275,11 +275,15 @@ static int pos_entry_cmp(const void *a, const void *b)
 
 void state_rebuild_pos_index(lr_state *s, unsigned drive_idx)
 {
+    /* Files with no blocks occupy no position and stay out of the index: a
+     * truncated file keeps a stale parity_pos_start, and such an entry in the
+     * middle of another file's range would send the binary search the wrong
+     * way. */
     uint32_t count = 0;
     lr_list_node *node = lr_list_head(&s->file_list);
     while (node) {
         lr_file *f = (lr_file *)node->data;
-        if (f->drive_idx == drive_idx)
+        if (f->drive_idx == drive_idx && f->block_count > 0)
             count++;
         node = node->next;
     }
@@ -299,7 +303,7 @@ void state_rebuild_pos_index(lr_state *s, unsigned drive_idx)
     node = lr_list_head(&s->file_list);
     while (node) {
         lr_file *f = (lr_file *)node->data;
-        if (f->drive_idx == drive_idx) {
+        if (f->drive_idx == drive_idx && f->block_count > 0) {
             arr[i].pos_start   = f->parity_pos_start;
             arr[i].block_count = f->block_count;
             arr[i].file        = f;

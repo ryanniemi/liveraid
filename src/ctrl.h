@@ -15,22 +15,32 @@ struct lr_state;
 typedef struct lr_ctrl {
     int              sock_fd;               /* listening fd; -1 when stopped */
     pthread_t        thread;
+    int              started;               /* accept thread exists */
     int              running;
     struct lr_state *state;
     char             sock_path[PATH_MAX + 8];
 } lr_ctrl;
 
 /*
- * Start the control server.  Binds a Unix domain socket at
- * <content_paths[0]>.ctrl and spawns the accept thread.
+ * Bind and listen on a Unix domain socket at <content_paths[0]>.ctrl.
+ * Creates no thread, so it can run before the process daemonizes and
+ * report failure while stderr is still the terminal.
  * Returns 0 on success, -1 on failure.
  */
-int  ctrl_start(lr_ctrl *c, struct lr_state *s);
+int  ctrl_open(lr_ctrl *c, struct lr_state *s);
 
 /*
- * Stop the control server.  Closes the socket (unblocks accept),
- * joins the thread, and unlinks the socket path.
- * Safe to call multiple times or when start failed (sock_fd == -1).
+ * Spawn the accept thread on a socket opened by ctrl_open.  Call from the
+ * process that serves the filesystem (the FUSE init callback): a thread
+ * created before the fork into the background would not survive it.
+ * Returns 0 on success, -1 on failure.
+ */
+int  ctrl_start(lr_ctrl *c);
+
+/*
+ * Stop the control server.  Closes the socket (unblocks accept), joins the
+ * thread if one was started, and unlinks the socket path.
+ * Safe to call multiple times or when open failed (sock_fd == -1).
  */
 void ctrl_stop(lr_ctrl *c);
 

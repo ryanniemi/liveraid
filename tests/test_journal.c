@@ -7,6 +7,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>
+#include <stdint.h>
 
 /* Worker sleep interval used by these tests.  Long enough that a request the
  * worker fails to notice (and so sits out a full sleep) is unmistakable. */
@@ -44,6 +46,7 @@ static void test_flush_drains(void)
     make_state();
     lr_journal j;
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_start(&j), 0);
 
     double t0 = now_s();
     journal_flush(&j);                       /* nothing dirty */
@@ -69,6 +72,7 @@ static void test_repeated_flush_is_prompt(void)
     make_state();
     lr_journal j;
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_start(&j), 0);
 
     double worst = 0;
     for (int i = 0; i < 2000 && worst < PROMPT_S; i++) {
@@ -94,6 +98,7 @@ static void test_shutdown_is_prompt(void)
     for (int i = 0; i < 500 && worst < PROMPT_S; i++) {
         lr_journal j;
         ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+        ASSERT_INT_EQ(journal_start(&j), 0);
         journal_mark_dirty_range(&j, (uint32_t)i, 4);
         double t0 = now_s();
         journal_flush(&j);
@@ -113,6 +118,7 @@ static void test_scrub_request_is_prompt(void)
     make_state();
     lr_journal j;
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_start(&j), 0);
 
     double worst = 0;
     for (int i = 0; i < 20 && worst < PROMPT_S; i++) {
@@ -133,6 +139,72 @@ static void test_scrub_request_is_prompt(void)
     state_done(&g_test_state);
 }
 
+/* The drain hands each thread one chunk of the dirty positions: for every
+ * count and thread count the chunks must tile [0, total) exactly, with no
+ * chunk empty and none reaching past the end (5 positions on 4 threads used
+ * to give the last thread a start beyond the array). */
+static void test_chunks_tile_the_range(void)
+{
+    for (uint32_t total = 1; total <= 300; total++) {
+        for (unsigned parts = 1; parts <= 64 && parts <= total; parts++) {
+            uint32_t next = 0, lo = UINT32_MAX, hi = 0;
+            for (unsigned t = 0; t < parts; t++) {
+                uint32_t start, count;
+                journal_chunk(total, parts, t, &start, &count);
+                if (start != next || count == 0 || count > total - start) {
+                    printf("    total=%u parts=%u t=%u: start=%u count=%u\n",
+                           total, parts, t, start, count);
+                    ASSERT(0);
+                }
+                next = start + count;
+                if (count < lo) lo = count;
+                if (count > hi) hi = count;
+            }
+            ASSERT_INT_EQ((int)next, (int)total);
+            ASSERT(hi - lo <= 1);
+        }
+    }
+}
+
+/* A journal whose worker was never started (the mount did not come up):
+ * flush returns instead of waiting for a drain that cannot happen, and
+ * teardown leaves the crash bitmap on disk for the next mount. */
+static void test_unstarted_journal(void)
+{
+    char path[] = "/tmp/lr_test_bitmap_XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    /* magic, 1 word, bit 3 set */
+    unsigned char img[16] = { 'L','R','B','M', 1,0,0,0, 8,0,0,0,0,0,0,0 };
+    ASSERT_INT_EQ((int)write(fd, img, sizeof(img)), (int)sizeof(img));
+    close(fd);
+
+    make_state();
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    journal_set_bitmap_path(&j, path);
+    ASSERT(j.bitmap_words >= 1 && j.bitmap[0] == 8);   /* loaded */
+
+    double t0 = now_s();
+    journal_flush(&j);
+    ASSERT(now_s() - t0 < PROMPT_S);
+    ASSERT(j.bitmap[0] == 8);                          /* still dirty */
+
+    journal_done(&j);
+    ASSERT_INT_EQ(access(path, F_OK), 0);              /* kept */
+
+    /* Started, flushed and shut down: the bitmap file is removed. */
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    journal_set_bitmap_path(&j, path);
+    ASSERT_INT_EQ(journal_start(&j), 0);
+    journal_flush(&j);
+    journal_done(&j);
+    ASSERT(access(path, F_OK) != 0);
+
+    unlink(path);
+    state_done(&g_test_state);
+}
+
 int main(void)
 {
     printf("test_journal\n");
@@ -140,5 +212,7 @@ int main(void)
     RUN(test_repeated_flush_is_prompt);
     RUN(test_shutdown_is_prompt);
     RUN(test_scrub_request_is_prompt);
+    RUN(test_chunks_tile_the_range);
+    RUN(test_unstarted_journal);
     REPORT();
 }

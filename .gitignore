@@ -10,6 +10,7 @@ tests/test_state
 tests/test_metadata
 tests/test_config
 tests/test_journal
+tests/test_parity
 
 # Leftover build artifacts
 snaplive

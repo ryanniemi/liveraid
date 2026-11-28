@@ -22,6 +22,13 @@ typedef struct lr_parity_handle {
     uint8_t *gftbls;             /* 32 * nd * np bytes */
 } lr_parity_handle;
 
+/*
+ * Fill m, an (nd+np) x nd matrix, with the encoding matrix: identity rows
+ * for the data drives followed by one row of coefficients per parity level.
+ * See parity.c for why the coefficients do not depend on nd or np.
+ */
+void parity_gen_matrix(uint8_t *m, unsigned nd, unsigned np);
+
 /* Open/create parity files.  Returns 0 on success. */
 int  parity_open(lr_parity_handle *ph, const lr_config *cfg);
 void parity_close(lr_parity_handle *ph);
@@ -38,6 +45,10 @@ int  parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
  * Recompute parity for position `pos` using current data blocks.
  * `scratch_v` must have room for (nd + np) blocks of block_size bytes;
  * use lr_alloc_vector() to obtain it.
+ *
+ * Returns 0 when the parity blocks were written.  Returns -1, leaving the
+ * position's parity stale, when a parity write failed or when a data block
+ * that should exist could not be read (in which case nothing is written).
  */
 int  parity_update_position(lr_state *s, uint32_t pos, void **scratch_v);
 
@@ -46,10 +57,17 @@ int  parity_update_position(lr_state *s, uint32_t pos, void **scratch_v);
  * Additional drives returning EIO are auto-detected (up to np total failures).
  *
  * Caller must hold state_lock for reading.
- * Returns 0 on success, -1 if too many failures or parity unavailable.
+ * Returns 0 on success, -1 if too many failures or parity unavailable, and
+ * LR_RECOVER_STALE if the position's parity is not current (it is waiting
+ * in the journal, or could not be recomputed), so cannot be decoded with.
  */
+#define LR_RECOVER_STALE (-2)
 int  parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
                           void *out_buf);
+
+/* Suffix of the temporary file a rebuild writes before renaming it into
+ * place on the data drive. */
+#define LR_REBUILD_SUFFIX ".lr-rebuild"
 
 /* ------------------------------------------------------------------ */
 /* Scrub                                                                */

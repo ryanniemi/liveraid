@@ -1,4 +1,5 @@
 #include "parity.h"
+#include "journal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,32 @@ void **lr_alloc_vector(int n, uint32_t block_size, void **freeptr)
 }
 
 /* ------------------------------------------------------------------ */
+/* Encoding matrix                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Parity level p weights data drive j by 1 / (x_p + y_j) in GF(2^8), with
+ * x_p = LR_DRIVE_MAX + p and y_j = j.  The x and y values never coincide
+ * (drives use 0..LR_DRIVE_MAX-1, levels the values above), so this is a
+ * Cauchy matrix: every square submatrix is invertible, and any np lost
+ * drives can be solved for.
+ *
+ * A coefficient depends only on the level and the drive's own index, not on
+ * how many drives or levels are configured.  Appending a data drive (which
+ * holds nothing yet, so contributes zeros) or a parity level therefore
+ * leaves every existing parity block valid.
+ */
+void parity_gen_matrix(uint8_t *m, unsigned nd, unsigned np)
+{
+    memset(m, 0, (size_t)(nd + np) * nd);
+    for (unsigned i = 0; i < nd; i++)
+        m[i * nd + i] = 1;
+    for (unsigned p = 0; p < np; p++)
+        for (unsigned j = 0; j < nd; j++)
+            m[(nd + p) * nd + j] = gf_inv((uint8_t)((LR_DRIVE_MAX + p) ^ j));
+}
+
+/* ------------------------------------------------------------------ */
 /* Parity file open / close                                            */
 /* ------------------------------------------------------------------ */
 
@@ -80,7 +107,7 @@ int parity_open(lr_parity_handle *ph, const lr_config *cfg)
         parity_close(ph);
         return -1;
     }
-    gf_gen_cauchy1_matrix(ph->enc_matrix, (int)(nd + np), (int)nd);
+    parity_gen_matrix(ph->enc_matrix, nd, np);
 
     /* Precompute GF encode tables for the np parity rows */
     ph->gftbls = malloc(32 * nd * np);
@@ -146,6 +173,56 @@ int parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
 }
 
 /* ------------------------------------------------------------------ */
+/* Data block read                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Read drive d's block at parity position pos into buf (block_size bytes).
+ *
+ * Returns 0 with the block's contents: zeros where no file covers the
+ * position, and zero padding after the end of the file's recorded size.
+ * Returns -1 when the position index says data is there but it cannot be
+ * read in full (the drive is missing, the read failed, or the real file is
+ * shorter than its recorded size, as while it is being rebuilt).  Callers
+ * must not stand zeros in for such a block: parity computed that way no
+ * longer describes the data that is supposed to be there.
+ *
+ * Caller holds state_lock.
+ */
+static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
+{
+    uint32_t bs = s->cfg.block_size;
+    lr_file *f  = state_find_file_at_pos(s, d, pos);
+
+    if (!f) {
+        memset(buf, 0, bs);
+        return 0;
+    }
+
+    off_t  offset = (off_t)(pos - f->parity_pos_start) * bs;
+    size_t want   = 0;
+    if ((off_t)f->size > offset) {
+        off_t left = (off_t)f->size - offset;
+        want = left < (off_t)bs ? (size_t)left : bs;
+    }
+    if (want == 0) {
+        memset(buf, 0, bs);
+        return 0;
+    }
+
+    int fd = open(f->real_path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = pread(fd, buf, bs, offset);
+    close(fd);
+    if (n < (ssize_t)want)
+        return -1;
+    if (n < (ssize_t)bs)
+        memset((char *)buf + n, 0, bs - (size_t)n);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Parity update                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -159,28 +236,12 @@ int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v)
     if (np == 0 || !s->parity)
         return 0;
 
-    /* Fill data slots scratch_v[0..nd-1] */
+    /* Fill data slots scratch_v[0..nd-1].  If any block is unreadable the
+     * stored parity is left alone: it is the only description of that block
+     * there is, and the caller keeps the position marked stale. */
     for (d = 0; d < nd; d++) {
-        lr_file *f = state_find_file_at_pos(s, d, pos);
-        if (!f) {
-            memset(scratch_v[d], 0, block_size);
-        } else {
-            uint32_t blk_off = pos - f->parity_pos_start;
-            off_t    offset  = (off_t)blk_off * block_size;
-            int      fd      = open(f->real_path, O_RDONLY);
-            if (fd < 0) {
-                memset(scratch_v[d], 0, block_size);
-            } else {
-                ssize_t n = pread(fd, scratch_v[d], block_size, offset);
-                close(fd);
-                if (n < (ssize_t)block_size) {
-                    if (n > 0)
-                        memset((char *)scratch_v[d] + n, 0, block_size - n);
-                    else
-                        memset(scratch_v[d], 0, block_size);
-                }
-            }
-        }
+        if (read_data_block(s, d, pos, scratch_v[d]) != 0)
+            return -1;
     }
 
     /* Compute parity into scratch_v[nd..nd+np-1] */
@@ -208,6 +269,11 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
     if (!s->parity || s->parity->levels == 0 || drive_idx >= s->drive_count)
         return -1;
 
+    /* Parity that is waiting to be recomputed, or could not be, describes
+     * blocks that have since changed: decoding with it returns garbage. */
+    if (s->journal && journal_position_stale(s->journal, pos))
+        return LR_RECOVER_STALE;
+
     unsigned nd         = s->drive_count;
     unsigned np         = s->parity->levels;
     uint32_t block_size = s->cfg.block_size;
@@ -228,25 +294,7 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
         if (d == drive_idx)
             continue;
 
-        lr_file *f = state_find_file_at_pos(s, d, pos);
-        if (!f) {
-            memset(v[d], 0, block_size);
-            continue;
-        }
-
-        uint32_t blk_off = pos - f->parity_pos_start;
-        int fd = open(f->real_path, O_RDONLY);
-        int ok = 0;
-        if (fd >= 0) {
-            ssize_t n = pread(fd, v[d], block_size,
-                              (off_t)blk_off * block_size);
-            close(fd);
-            if (n >= 0) {
-                if (n < (ssize_t)block_size)
-                    memset((char *)v[d] + n, 0, block_size - n);
-                ok = 1;
-            }
-        }
+        int ok = read_data_block(s, d, pos, v[d]) == 0;
 
         if (!ok) {
             if (nfailed >= (int)np) {
@@ -267,8 +315,10 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
 
     /* Read the nfailed lowest parity levels */
     for (int p = 0; p < nfailed; p++) {
-        if (parity_read_block(s->parity, (unsigned)p, pos, v[nd + p]) != 0)
-            memset(v[nd + p], 0, block_size);
+        if (parity_read_block(s->parity, (unsigned)p, pos, v[nd + p]) != 0) {
+            free(freeptr);
+            return -1;
+        }
     }
 
     /*
@@ -383,30 +433,9 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair)
         pthread_rwlock_rdlock(&s->state_lock);
 
         int read_err = 0;
-        for (unsigned d = 0; d < nd; d++) {
-            lr_file *f = state_find_file_at_pos(s, d, pos);
-            if (!f) {
-                memset(v[d], 0, block_size);
-                continue;
-            }
-            uint32_t blk_off = pos - f->parity_pos_start;
-            int fd = open(f->real_path, O_RDONLY);
-            if (fd < 0) {
-                memset(v[d], 0, block_size);
+        for (unsigned d = 0; d < nd && !read_err; d++) {
+            if (read_data_block(s, d, pos, v[d]) != 0)
                 read_err = 1;
-                continue;
-            }
-            ssize_t n = pread(fd, v[d], block_size,
-                              (off_t)blk_off * block_size);
-            close(fd);
-            if (n < (ssize_t)block_size) {
-                if (n > 0)
-                    memset((char *)v[d] + n, 0, block_size - n);
-                else {
-                    memset(v[d], 0, block_size);
-                    read_err = 1;
-                }
-            }
         }
 
         pthread_rwlock_unlock(&s->state_lock);

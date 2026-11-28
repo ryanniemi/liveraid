@@ -3,6 +3,7 @@
 #include "state.h"
 #include "metadata.h"
 #include "parity.h"
+#include "journal.h"
 #include "lr_list.h"
 
 #include <stdio.h>
@@ -55,11 +56,16 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
     /* Ensure parent directories exist */
     mkdirs_for_rebuild(f->real_path);
 
+    /* Build the file under a temporary name and rename it into place once
+     * complete, so a failed rebuild never replaces a file that is there. */
+    char tmp_path[PATH_MAX + 16];
+    snprintf(tmp_path, sizeof(tmp_path), "%s" LR_REBUILD_SUFFIX, f->real_path);
+
     mode_t create_mode = (f->mode & 07777) ? (f->mode & 07777) : 0644;
-    int fd = open(f->real_path, O_WRONLY | O_CREAT | O_TRUNC, create_mode);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, create_mode);
     if (fd < 0) {
         fprintf(stderr, "rebuild:   cannot create '%s': %s\n",
-                f->real_path, strerror(errno));
+                tmp_path, strerror(errno));
         return -1;
     }
 
@@ -72,7 +78,9 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
         pthread_rwlock_unlock(&s->state_lock);
 
         if (rc != 0) {
-            fprintf(stderr, "rebuild:   parity_recover_block failed at pos %u\n", pos);
+            fprintf(stderr, rc == LR_RECOVER_STALE
+                    ? "rebuild:   parity is not current at pos %u\n"
+                    : "rebuild:   parity_recover_block failed at pos %u\n", pos);
             ok = 0;
             break;
         }
@@ -97,16 +105,16 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
     close(fd);
 
     if (!ok) {
-        unlink(f->real_path); /* remove partial file */
+        unlink(tmp_path); /* remove partial file */
         return -1;
     }
 
     /* Restore file metadata */
     if (f->mode & 07777)
-        chmod(f->real_path, f->mode & 07777);
+        chmod(tmp_path, f->mode & 07777);
 
     /* Best-effort: may fail if not running as root */
-    int chown_rc = lchown(f->real_path, f->uid, f->gid);
+    int chown_rc = lchown(tmp_path, f->uid, f->gid);
     (void)chown_rc;
 
     if (f->mtime_sec != 0) {
@@ -115,7 +123,14 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
         ts[0].tv_nsec = f->mtime_nsec;
         ts[1].tv_sec  = f->mtime_sec;
         ts[1].tv_nsec = f->mtime_nsec;
-        utimensat(AT_FDCWD, f->real_path, ts, 0);
+        utimensat(AT_FDCWD, tmp_path, ts, 0);
+    }
+
+    if (rename(tmp_path, f->real_path) != 0) {
+        fprintf(stderr, "rebuild:   cannot rename '%s' into place: %s\n",
+                tmp_path, strerror(errno));
+        unlink(tmp_path);
+        return -1;
     }
 
     return 0;
@@ -349,8 +364,31 @@ int cmd_rebuild(int argc, char *argv[])
     }
     s->parity = ph;
 
+    /* Load the dirty bitmap an earlier run left behind, if any: positions in
+     * it have parity that is not current (the filesystem crashed, or was
+     * unmounted while a drive was missing), and must not be decoded with.
+     * The journal is never started, so the file is left as it is. */
+    lr_journal *j = NULL;
+    if (s->cfg.content_count > 0 && (j = calloc(1, sizeof(*j))) != NULL) {
+        if (journal_init(j, s, 0, 1) == 0) {
+            char bm_path[PATH_MAX + 8];
+            snprintf(bm_path, sizeof(bm_path), "%s.bitmap",
+                     s->cfg.content_paths[0]);
+            journal_set_bitmap_path(j, bm_path);
+            s->journal = j;
+        } else {
+            free(j);
+            j = NULL;
+        }
+    }
+
     int rc = do_rebuild(s, drive_idx);
 
+    if (j) {
+        s->journal = NULL;
+        journal_done(j);
+        free(j);
+    }
     parity_close(ph);
     free(ph);
     s->parity = NULL;

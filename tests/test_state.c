@@ -163,6 +163,40 @@ static void test_pos_index_rebuild_and_search(void)
     state_done(&s);
 }
 
+/* A file with no blocks keeps whatever parity_pos_start it last had.  Such
+ * a file must not hide the file that now owns those positions. */
+static void test_pos_index_ignores_empty_files(void)
+{
+    lr_config cfg; make_config(&cfg, 1);
+    lr_state s;    state_init(&s, &cfg);
+
+    lr_file *big   = make_file("/big",   0, 0, 6);  /* [0,6)             */
+    lr_file *empty = make_file("/empty", 0, 3, 0);  /* truncated, was at 3 */
+    lr_file *same  = make_file("/same",  0, 0, 0);  /* truncated, was at 0 */
+    lr_file *last  = make_file("/last",  0, 6, 1);  /* [6,7)             */
+    state_insert_file(&s, big);
+    state_insert_file(&s, empty);
+    state_insert_file(&s, same);
+    state_insert_file(&s, last);
+    state_rebuild_pos_index(&s, 0);
+    ASSERT_INT_EQ(s.pos_index_count[0], 2);
+
+    for (uint32_t pos = 0; pos < 6; pos++)
+        ASSERT(state_find_file_at_pos(&s, 0, pos) == big);
+    ASSERT(state_find_file_at_pos(&s, 0, 6) == last);
+    ASSERT(state_find_file_at_pos(&s, 0, 7) == NULL);
+
+    /* Only empty files on the drive: an empty index. */
+    state_remove_file(&s, "/big");
+    state_remove_file(&s, "/last");
+    state_rebuild_pos_index(&s, 0);
+    ASSERT_INT_EQ(s.pos_index_count[0], 0);
+    ASSERT(state_find_file_at_pos(&s, 0, 3) == NULL);
+
+    free(big); free(last);
+    state_done(&s);
+}
+
 /* Round-robin policy cycles through drives deterministically. */
 static void test_pick_drive_roundrobin(void)
 {
@@ -188,6 +222,7 @@ int main(void)
     RUN(test_dir_insert_find_remove);
     RUN(test_blocks_for_size);
     RUN(test_pos_index_rebuild_and_search);
+    RUN(test_pos_index_ignores_empty_files);
     RUN(test_pick_drive_roundrobin);
     REPORT();
 }

@@ -42,7 +42,7 @@ TEST_LDFLAGS = -lpthread
 
 TEST_BINS = tests/test_alloc tests/test_hash tests/test_list \
             tests/test_state tests/test_metadata tests/test_config \
-            tests/test_journal
+            tests/test_journal tests/test_parity
 
 tests/test_alloc: tests/test_alloc.c src/alloc.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^
@@ -63,6 +63,9 @@ tests/test_config: tests/test_config.c src/config.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^
 
 tests/test_journal: tests/test_journal.c src/journal.c src/parity.c src/metadata.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c
+	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LDFLAGS) -lisal
+
+tests/test_parity: tests/test_parity.c src/parity.c src/journal.c src/metadata.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LDFLAGS) -lisal
 
 test: $(TEST_BINS)

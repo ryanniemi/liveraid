@@ -29,10 +29,11 @@ with no external test framework required.
 | `tests/test_alloc` | `src/alloc.c` | `alloc_positions` / `free_positions`: sequential alloc, free with neighbor merging, extent reuse, first-fit skip, bump fallback |
 | `tests/test_hash` | `src/lr_hash.c` | Insert, find, remove; bucket growth; same-bucket chain removal; FNV-1a stability |
 | `tests/test_list` | `src/lr_list.c` | Insert-tail; remove from head, tail, middle, and sole element |
-| `tests/test_state` | `src/state.c` + support | File and dir CRUD; `blocks_for_size`; position-index binary search; round-robin drive selection |
+| `tests/test_state` | `src/state.c` + support | File and dir CRUD; `blocks_for_size`; position-index binary search (files with no blocks are not indexed); round-robin drive selection |
 | `tests/test_metadata` | `src/metadata.c` + support | Save/load roundtrip (all 11 file fields, all dir fields); fresh-start with no content file; file records with missing fields are skipped; allocator state persistence across save/load; names containing `|`, newline or backslash; records longer than `PATH_MAX` |
 | `tests/test_config` | `src/config.c` | Valid configs; default values; all placement policies; parity levels and gap detection; error paths (no drives, no content, no mountpoint, bad blocksize, bad parity_threads, bad bitmap_interval); unknown directives (non-fatal); comments and blank lines |
-| `tests/test_journal` | `src/journal.c` + support | Flush drains the bitmap; flush, shutdown and scrub requests made while the worker is busy are handled at once rather than after the next sleep interval (prints expected `scrub:` lines on stderr) |
+| `tests/test_journal` | `src/journal.c` + support | Flush drains the bitmap; flush, shutdown and scrub requests made while the worker is busy are handled at once rather than after the next sleep interval (prints expected `scrub:` lines on stderr); the split of positions across drain threads; a journal whose worker never started |
+| `tests/test_parity` | `src/parity.c` + support | Encoding matrix (coefficients independent of drive and level counts; every combination of lost drives decodable); update and recovery on real files, including two drives lost; an unreadable or short block leaves parity untouched; partial last block; parity survives an added drive and level; stale positions are refused |
 
 ### Unit test conventions
 
@@ -55,7 +56,7 @@ exercises end-to-end behaviour. Prerequisites: `fusermount3` (`apt install fuse3
 bash tests/integration.sh   # run from repo root
 ```
 
-The script creates 4 data drives + 2 parity levels, runs 26 test sections, and
+The script creates 4 data drives + 2 parity levels, runs 31 test sections, and
 prints a `PASS`/`FAIL` summary. Each section calls `wipe_data` to start clean.
 
 | # | Section | What is exercised |
@@ -86,6 +87,11 @@ prints a `PASS`/`FAIL` summary. Each section calls `wipe_data` to start clean.
 | 24 | setuid/setgid | Cleared by write, truncate and open with `O_TRUNC` (setgid kept without group-exec); the content file records the cleared mode |
 | 25 | Open with `O_TRUNC` | Truncating an existing file through `open` updates its size and parity positions; the other drive's file still recovers |
 | 26 | Write path | 200 writes cause at most a handful of `security.capability` lookups (needs kernel support for `FUSE_CAP_HANDLE_KILLPRIV_V2`) |
+| 27 | Background mount | Mounted without `-f`: `fsync` returns, parity is written, the control socket answers, a lost file recovers, and unmount saves the content file and removes the bitmap |
+| 28 | Parallel drain split | Drains of 1 to 12 dirty positions on 4 threads (5 on 4 used to crash); scrub clean |
+| 29 | Empty file in range | A truncated file whose old start position lies inside another file's range does not hide that file from parity |
+| 30 | Adding a data drive | Parity written for two drives still matches, and still recovers a file, after a third drive is appended; a file on the new drive recovers |
+| 31 | Missing drive | Parity is left alone while a file is unreadable: fsync of another file changes nothing; a real change makes the position stale (reported, `EIO` on read, refused by live and offline rebuild, saved in the bitmap at unmount) and it is brought up to date when the data returns; a failed rebuild leaves the existing file untouched |
 
 ## Architecture
 
@@ -103,7 +109,8 @@ prints a `PASS`/`FAIL` summary. Each section calls `wipe_data` to start clean.
 │   ├── test_state.c
 │   ├── test_metadata.c
 │   ├── test_config.c
-│   └── test_journal.c
+│   ├── test_journal.c
+│   └── test_parity.c
 └── src/
     ├── main.c          # Entry point: arg parse, rebuild dispatch,
     │                   # SIGUSR1/USR2 handlers, fuse_main
@@ -134,12 +141,13 @@ prints a `PASS`/`FAIL` summary. Each section calls `wipe_data` to start clean.
 **Symlink Model**: Each `lr_symlink` stores vpath, target, mtime, uid, and gid. Metadata-only — no real file on any drive, no parity coverage. Persisted as `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID` records in the content file.
 
 **Parity Engine** (`src/parity.c`):
-- Uses Intel ISA-L: `gf_gen_cauchy1_matrix`, `ec_init_tables`, `ec_encode_data`, `gf_invert_matrix`
-- `parity_update_position` — reads all drive blocks at a position, encodes, writes parity; takes rdlock so safe to call from multiple threads concurrently
-- `parity_recover_block` — multi-drive recovery via matrix inversion
+- Uses Intel ISA-L: `gf_inv`, `ec_init_tables`, `ec_encode_data`, `gf_invert_matrix`
+- `parity_gen_matrix` — Cauchy coefficients fixed per (parity level, drive index), so appending a drive or level keeps existing parity valid
+- `parity_update_position` — reads all drive blocks at a position, encodes, writes parity; takes rdlock so safe to call from multiple threads concurrently; fails without writing when a block that should exist is unreadable
+- `parity_recover_block` — multi-drive recovery via matrix inversion; refuses positions the journal reports stale (`LR_RECOVER_STALE`)
 - `parity_scrub(s, result, repair)` — full scan; if repair=1, rewrites mismatched blocks
 
-**Write-Back Journal** (`src/journal.c`): Dirty-position bitmap. Background worker wakes on a timer (every `min(5 s, bitmap_interval)`); `journal_mark_dirty_range` does NOT signal — drain is timer-driven so dirty positions are still present when the periodic save fires. `fsync` (`lr_fsync`) and unmount call `journal_flush`, which wakes the worker and waits; file close does not flush (`lr_flush` is a no-op). Requests made while the worker is busy set `wake_pending` so they are not lost. Bitmap is saved BEFORE the drain swap-out so the on-disk file captures dirty positions for crash recovery. When `parity_threads > 1`, positions are collected into an array and divided across N threads (each with its own scratch vector).
+**Write-Back Journal** (`src/journal.c`): Dirty-position bitmap. Background worker wakes on a timer (every `min(5 s, bitmap_interval)`); `journal_mark_dirty_range` does NOT signal — drain is timer-driven so dirty positions are still present when the periodic save fires. `fsync` (`lr_fsync`) and unmount call `journal_flush`, which wakes the worker and waits; file close does not flush (`lr_flush` is a no-op). Requests made while the worker is busy set `wake_pending` so they are not lost. Bitmap is saved BEFORE the drain swap-out so the on-disk file captures dirty positions for crash recovery. When `parity_threads > 1`, positions are collected into an array and divided across N threads (each with its own scratch vector). Positions the drain cannot update (unreadable data, failed parity write) are kept in a `stale` bitmap: retried every 60 s and after a live rebuild, saved with the dirty bitmap (also at unmount), and reported by `journal_position_stale`. `fsync` does not mark positions dirty. The worker and control threads are started from the FUSE `init` callback, not `main`.
 
 **Control Server** (`src/ctrl.c`): Unix domain socket at `<content_path>.ctrl`. Commands: `rebuild DRIVE\n`, `scrub\n`, `scrub repair\n`.
 

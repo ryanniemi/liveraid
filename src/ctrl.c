@@ -102,9 +102,15 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     /* --- Create parent dirs --- */
     ctrl_mkdirs(real_path);
 
-    /* --- Open/truncate output file --- */
+    /* --- Open the output file ---
+     * The file is built under a temporary name and renamed into place once
+     * complete: a file that is still there is not destroyed by a rebuild
+     * that fails, and nothing ever sees a partly written file. */
+    char tmp_path[PATH_MAX + 16];
+    snprintf(tmp_path, sizeof(tmp_path), "%s" LR_REBUILD_SUFFIX, real_path);
+
     mode_t create_mode = (mode & 07777) ? (mode & 07777) : 0644;
-    int fd = open(real_path, O_WRONLY | O_CREAT | O_TRUNC, create_mode);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, create_mode);
     if (fd < 0) {
         ctrl_send(conn, "fail %s cannot create: %s\n", vpath, strerror(errno));
         return -1;
@@ -113,7 +119,7 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     void *block_buf = malloc(bs);
     if (!block_buf) {
         close(fd);
-        unlink(real_path);
+        unlink(tmp_path);
         ctrl_send(conn, "fail %s out of memory\n", vpath);
         return -1;
     }
@@ -128,7 +134,10 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
         pthread_rwlock_unlock(&s->state_lock);
 
         if (rc != 0) {
-            ctrl_send(conn, "fail %s parity error at block %u\n", vpath, blk);
+            ctrl_send(conn, rc == LR_RECOVER_STALE
+                                ? "fail %s parity not current at block %u\n"
+                                : "fail %s parity error at block %u\n",
+                      vpath, blk);
             ok = 0;
             break;
         }
@@ -153,21 +162,28 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     close(fd);
 
     if (!ok) {
-        unlink(real_path);
+        unlink(tmp_path);
         return -1;
     }
 
     /* --- Restore metadata --- */
     if (mode & 07777)
-        chmod(real_path, mode & 07777);
+        chmod(tmp_path, mode & 07777);
     /* Best-effort: may fail if not running as root */
-    int chown_rc = lchown(real_path, uid, gid);
+    int chown_rc = lchown(tmp_path, uid, gid);
     (void)chown_rc;
     if (mtime_sec != 0) {
         struct timespec ts[2];
         ts[0].tv_sec  = mtime_sec;  ts[0].tv_nsec = mtime_nsec;
         ts[1].tv_sec  = mtime_sec;  ts[1].tv_nsec = mtime_nsec;
-        utimensat(AT_FDCWD, real_path, ts, 0);
+        utimensat(AT_FDCWD, tmp_path, ts, 0);
+    }
+
+    if (rename(tmp_path, real_path) != 0) {
+        ctrl_send(conn, "fail %s cannot rename into place: %s\n",
+                  vpath, strerror(errno));
+        unlink(tmp_path);
+        return -1;
     }
 
     ctrl_send(conn, "ok %s\n", vpath);
@@ -226,6 +242,11 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *drive_name)
     }
     pthread_rwlock_unlock(&s->state_lock);
 
+    /* Bring parity up to date before decoding with it.  Positions that
+     * cannot be updated stay stale and are refused by the recovery. */
+    if (s->journal)
+        journal_flush(s->journal);
+
     ctrl_send(conn, "progress 0 %u (starting)\n", total);
 
     unsigned rebuilt = 0, failed = 0, skipped = 0;
@@ -241,6 +262,11 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *drive_name)
     }
 
     free(vpaths);
+
+    /* Data may be back: parity that could not be updated without it is
+     * tried again now rather than at the next periodic retry. */
+    if (s->journal)
+        journal_retry_stale(s->journal);
 
     ctrl_send(conn, "done %u %u skipped=%u\n", rebuilt, failed, skipped);
 }
@@ -335,10 +361,11 @@ static void *ctrl_thread(void *arg)
  * Public API
  *------------------------------------------------------------------*/
 
-int ctrl_start(lr_ctrl *c, struct lr_state *s)
+int ctrl_open(lr_ctrl *c, struct lr_state *s)
 {
     c->state   = s;
     c->running = 1;
+    c->started = 0;
     c->sock_fd = -1;
 
     if (s->cfg.content_count == 0)
@@ -369,13 +396,18 @@ int ctrl_start(lr_ctrl *c, struct lr_state *s)
         return -1;
     }
 
-    if (pthread_create(&c->thread, NULL, ctrl_thread, c) != 0) {
-        close(c->sock_fd);
-        c->sock_fd = -1;
-        unlink(c->sock_path);
-        return -1;
-    }
+    return 0;
+}
 
+int ctrl_start(lr_ctrl *c)
+{
+    if (c->sock_fd < 0)
+        return -1;
+    if (c->started)
+        return 0;
+    if (pthread_create(&c->thread, NULL, ctrl_thread, c) != 0)
+        return -1;
+    c->started = 1;
     return 0;
 }
 
@@ -389,6 +421,9 @@ void ctrl_stop(lr_ctrl *c)
     close(c->sock_fd);
     c->sock_fd = -1;
 
-    pthread_join(c->thread, NULL);
+    if (c->started) {
+        pthread_join(c->thread, NULL);
+        c->started = 0;
+    }
     unlink(c->sock_path);
 }

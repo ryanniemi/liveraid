@@ -86,7 +86,7 @@ make
 The binary `liveraid` is placed in the current directory.
 
 ```sh
-make test                  # build and run the unit test suite (69 tests, no extra deps)
+make test                  # build and run the unit test suite (79 tests, no extra deps)
 bash tests/integration.sh  # live FUSE integration tests (requires fusermount3, ~500 MiB /tmp)
 make clean                 # remove objects, binary, and test binaries
 ```
@@ -193,7 +193,8 @@ file. Changing it requires rebuilding the array from scratch.
 # Unmount
 fusermount3 -u /srv/array
 
-# Verify parity (read-only, reports mismatches to stderr)
+# Verify parity (read-only, reports mismatches to stderr; a background mount
+# has no stderr, so use the control socket below to see the result)
 kill -USR1 $(pidof liveraid)
 
 # Repair parity (rewrite any mismatched blocks — use after a crash or after
@@ -269,9 +270,17 @@ rebuild: complete — 2 rebuilt, 1 failed
 ### Common to both modes
 
 1. Loads the content file to find all files assigned to the named drive.
-2. For each file, reconstructs every block via `parity_recover_block`.
-3. Creates the real file at `<drive_dir>/<virtual_path>` with recovered data.
-4. Restores the file's mode, uid, gid, and mtime from stored metadata.
+2. For each file, reconstructs every block via `parity_recover_block` into a
+   temporary file (`<name>.lr-rebuild`) next to its final location.
+3. Restores the file's mode, uid, gid, and mtime from stored metadata.
+4. Renames the temporary file to `<drive_dir>/<virtual_path>`.
+
+A file that cannot be reconstructed is reported as failed and nothing is put
+in its place; a file already there is left as it is. A block whose parity is
+not current is one such case (`fail PATH parity not current at block N` live,
+`parity is not current at pos N` offline): see [Limitations](#limitations).
+A live rebuild first waits for pending parity updates; an offline rebuild
+honours the bitmap file left by a crash or by an unmount with a drive missing.
 
 After a successful rebuild, remount (if needed) — the drive is fully
 operational.
@@ -280,9 +289,16 @@ operational.
 
 ### Adding a data drive
 
-1. Register the new drive in the config: `data N /mnt/diskN/`
+1. Register the new drive in the config by adding `data N /mnt/diskN/` **after
+   the existing `data` lines**.
 2. Unmount and remount. New files will be placed on the new drive according to
    the placement policy; existing files are unaffected.
+
+Existing parity stays valid: a drive's weight in each parity level depends only
+on its position among the `data` lines, and the new drive holds nothing yet.
+For the same reason, do not reorder the `data` lines or insert one in the
+middle: that changes which weight each drive has, and every parity block would
+have to be recomputed with a repair (`scrub repair`) before it could be used.
 
 ### Removing a data drive
 
@@ -331,11 +347,23 @@ Only the highest-numbered level can be removed (levels must remain contiguous).
   (default every 5 minutes; configurable with `bitmap_interval`). Writes in
   the window between two saves are not recorded; after a crash those positions
   may have stale parity that is not flagged for recomputation. A clean unmount
-  always flushes parity and deletes the bitmap file.
-- Read recovery requires parity to be current for the affected position. A
-  crash before the background sweep can leave parity stale, resulting in
-  silently wrong recovered data. A post-crash repair (`kill -USR2`) detects
-  and fixes such mismatches.
+  flushes parity and deletes the bitmap file, unless parity could not be
+  brought up to date somewhere (a drive was missing); the file then lists
+  those positions for the next mount.
+- Read recovery requires parity to be current for the affected position.
+  Positions that liveraid knows are not current (waiting to be recomputed, or
+  recorded in the bitmap file) are refused: reads return `EIO` and rebuild
+  reports the file as failed. Positions written after the last bitmap save
+  before a crash are not recorded, and recovering them gives silently wrong
+  data until a post-crash repair (`kill -USR2`) has fixed the parity.
+- While a drive is missing, parity cannot be recomputed at the positions its
+  files occupy. If data on another drive at one of those positions is changed
+  or deleted in the meantime, the missing drive's block there can no longer be
+  recovered, and the changed data is not protected until the drive is back.
+  liveraid reports this (`journal: parity is stale at N position(s)`), leaves
+  the old parity alone, and retries once the data returns; the affected
+  positions survive an unmount in the bitmap file. Rebuild a failed drive
+  before writing much to the array.
 - Multi-drive recovery is limited to *np* simultaneous failures (one per
   configured parity level). With a single parity file, at most one drive can
   be reconstructed at a time.
