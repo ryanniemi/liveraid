@@ -15,6 +15,41 @@
 #define META_VERSION 1
 
 /* ------------------------------------------------------------------ */
+/* Field escaping                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Names may contain any byte except NUL and '/', including the record
+ * delimiters.  Written form: "\\" = backslash, "\p" = '|', "\n" = newline.
+ * The escaped text contains neither '|' nor newline, so records can still be
+ * split on those before unescaping.
+ */
+static void put_escaped(FILE *f, const char *str)
+{
+    for (; *str; str++) {
+        switch (*str) {
+        case '\\': fputs("\\\\", f); break;
+        case '|':  fputs("\\p",  f); break;
+        case '\n': fputs("\\n",  f); break;
+        default:   fputc(*str, f);  break;
+        }
+    }
+}
+
+/* Reverse put_escaped in place.  Unknown sequences are kept verbatim. */
+static void unescape(char *str)
+{
+    char *out = str;
+    for (const char *in = str; *in; in++) {
+        if (in[0] == '\\' && in[1] == '\\')     { *out++ = '\\'; in++; }
+        else if (in[0] == '\\' && in[1] == 'p')  { *out++ = '|';  in++; }
+        else if (in[0] == '\\' && in[1] == 'n')  { *out++ = '\n'; in++; }
+        else                                     *out++ = *in;
+    }
+    *out = '\0';
+}
+
+/* ------------------------------------------------------------------ */
 /* CRC32 (IEEE 802.3 / zlib polynomial)                                */
 /* ------------------------------------------------------------------ */
 
@@ -47,9 +82,11 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len)
 
 int metadata_load(lr_state *s)
 {
-    FILE *f = NULL;
-    char  line[PATH_MAX + 256];
-    int   lineno = 0;
+    FILE  *f = NULL;
+    char  *line = NULL;     /* getline buffer: escaped records can exceed PATH_MAX */
+    size_t line_cap = 0;
+    ssize_t nread;
+    int    lineno = 0;
     unsigned i;
 
     /* Try each content path in order; load the first one found */
@@ -68,9 +105,9 @@ int metadata_load(lr_state *s)
     uint32_t running_crc = 0xFFFFFFFFU;
     unsigned content_idx = i; /* save index of loaded content path for CRC message */
 
-    while (fgets(line, sizeof(line), f)) {
+    while ((nread = getline(&line, &line_cap, f)) != -1) {
         lineno++;
-        size_t raw_len = strlen(line);  /* includes '\n' if present */
+        size_t raw_len = (size_t)nread;  /* includes '\n' if present */
         char *p = line;
 
         /* CRC footer check: done before stripping newline */
@@ -119,25 +156,14 @@ int metadata_load(lr_state *s)
             }
             continue;
         }
-        /* old global format: next_free_pos / free_extent — ignored on upgrade;
-         * per-drive next_free is derived from file records below instead */
-        if (strncmp(p, "# next_free_pos:", 16) == 0)
-            continue;
-        if (strncmp(p, "# free_extent:", 14) == 0)
-            continue;
-
         /* Skip remaining comments/empty lines */
         if (p[0] == '#' || p[0] == '\0')
             continue;
 
         /* Directory records: dir|VPATH|MODE|UID|GID|MTIME_SEC|MTIME_NSEC */
         if (strncmp(p, "dir|", 4) == 0) {
-            char buf[PATH_MAX + 256];
-            strncpy(buf, p + 4, sizeof(buf) - 1);
-            buf[sizeof(buf)-1] = '\0';
-
             char *tok;
-            char *vpath    = buf;
+            char *vpath    = p + 4;
             tok = strchr(vpath, '|'); if (!tok) continue; *tok++ = '\0';
             char *mode_s   = tok;
             tok = strchr(mode_s, '|'); if (!tok) continue; *tok++ = '\0';
@@ -149,6 +175,7 @@ int metadata_load(lr_state *s)
             tok = strchr(mtime_s, '|'); if (!tok) continue; *tok++ = '\0';
             char *mtime_ns_s = tok;
 
+            unescape(vpath);
             if (strlen(vpath) >= PATH_MAX) {
                 fprintf(stderr, "metadata: dir vpath too long at line %d, skipping\n",
                         lineno);
@@ -156,7 +183,7 @@ int metadata_load(lr_state *s)
             }
 
             lr_dir *dir = calloc(1, sizeof(lr_dir));
-            if (!dir) { fclose(f); return -1; }
+            if (!dir) { free(line); fclose(f); return -1; }
 
             snprintf(dir->vpath, PATH_MAX, "%s", vpath);
             dir->mode       = (mode_t)strtoul(mode_s,    NULL, 8);
@@ -173,12 +200,8 @@ int metadata_load(lr_state *s)
 
         /* Symlink records: symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID */
         if (strncmp(p, "symlink|", 8) == 0) {
-            char buf[PATH_MAX * 2 + 256];
-            strncpy(buf, p + 8, sizeof(buf) - 1);
-            buf[sizeof(buf)-1] = '\0';
-
             char *tok;
-            char *vpath      = buf;
+            char *vpath      = p + 8;
             tok = strchr(vpath, '|'); if (!tok) continue; *tok++ = '\0';
             char *target     = tok;
             tok = strchr(target, '|'); if (!tok) continue; *tok++ = '\0';
@@ -190,6 +213,8 @@ int metadata_load(lr_state *s)
             tok = strchr(uid_s, '|'); if (!tok) continue; *tok++ = '\0';
             char *gid_s      = tok;
 
+            unescape(vpath);
+            unescape(target);
             if (strlen(vpath) >= PATH_MAX || strlen(target) >= PATH_MAX) {
                 fprintf(stderr,
                         "metadata: symlink vpath/target too long at line %d, skipping\n",
@@ -198,7 +223,7 @@ int metadata_load(lr_state *s)
             }
 
             lr_symlink *sl = calloc(1, sizeof(lr_symlink));
-            if (!sl) { fclose(f); return -1; }
+            if (!sl) { free(line); fclose(f); return -1; }
             snprintf(sl->vpath,  PATH_MAX, "%s", vpath);
             snprintf(sl->target, PATH_MAX, "%s", target);
             sl->mtime_sec  = (time_t)strtoll(mtime_s,    NULL, 10);
@@ -209,16 +234,13 @@ int metadata_load(lr_state *s)
             continue;
         }
 
-        /* File records: file|DRIVE|VPATH|SIZE|POS_START|BLOCKS|MTIME_SEC|MTIME_NSEC */
+        /* File records:
+         * file|DRIVE|VPATH|SIZE|POS_START|BLOCKS|MTIME_SEC|MTIME_NSEC|MODE|UID|GID */
         if (strncmp(p, "file|", 5) != 0)
             continue;
 
         char *tok;
-        char  buf[PATH_MAX + 256];
-        strncpy(buf, p + 5, sizeof(buf) - 1);
-        buf[sizeof(buf)-1] = '\0';
-
-        char *drive_name = buf;
+        char *drive_name = p + 5;
         tok = strchr(drive_name, '|'); if (!tok) continue;
         *tok++ = '\0';
         char *vpath = tok;
@@ -237,6 +259,17 @@ int metadata_load(lr_state *s)
         tok = strchr(mtime_s, '|'); if (!tok) continue;
         *tok++ = '\0';
         char *mtime_ns_s = tok;
+        tok = strchr(mtime_ns_s, '|'); if (!tok) continue;
+        *tok++ = '\0';
+        char *mode_s = tok;
+        tok = strchr(mode_s, '|'); if (!tok) continue;
+        *tok++ = '\0';
+        char *uid_s = tok;
+        tok = strchr(uid_s, '|'); if (!tok) continue;
+        *tok++ = '\0';
+        char *gid_s = tok;
+
+        unescape(vpath);
 
         /* Find drive index */
         unsigned drive_idx = UINT32_MAX;
@@ -259,6 +292,7 @@ int metadata_load(lr_state *s)
 
         lr_file *file = calloc(1, sizeof(lr_file));
         if (!file) {
+            free(line);
             fclose(f);
             return -1;
         }
@@ -272,28 +306,10 @@ int metadata_load(lr_state *s)
         file->parity_pos_start = (uint32_t)strtoul(pos_s, NULL, 10);
         file->block_count      = (uint32_t)strtoul(cnt_s, NULL, 10);
         file->mtime_sec        = (time_t)strtoll(mtime_s, NULL, 10);
-        /* mtime_ns_s may have trailing fields: |MODE|UID|GID (v2 format) */
-        tok = strchr(mtime_ns_s, '|');
-        if (tok) {
-            *tok++ = '\0';
-            char *mode_s = tok;
-            tok = strchr(mode_s, '|');
-            if (tok) {
-                *tok++ = '\0';
-                char *uid_s = tok;
-                tok = strchr(uid_s, '|');
-                if (tok) {
-                    *tok++ = '\0';
-                    char *gid_s = tok;
-                    file->mode = (mode_t)strtoul(mode_s, NULL, 8); /* octal */
-                    file->uid  = (uid_t) strtoul(uid_s,  NULL, 10);
-                    file->gid  = (gid_t) strtoul(gid_s,  NULL, 10);
-                }
-            }
-        }
-        file->mtime_nsec = strtol(mtime_ns_s, NULL, 10);
-        if (!file->mode)
-            file->mode = S_IFREG | 0644; /* default for old-format files */
+        file->mtime_nsec       = strtol(mtime_ns_s, NULL, 10);
+        file->mode             = (mode_t)strtoul(mode_s, NULL, 8); /* octal */
+        file->uid              = (uid_t) strtoul(uid_s,  NULL, 10);
+        file->gid              = (gid_t) strtoul(gid_s,  NULL, 10);
 
         /* Validate block_count against size */
         uint32_t expected = blocks_for_size((uint64_t)file->size, file_block_size);
@@ -311,6 +327,7 @@ int metadata_load(lr_state *s)
         state_insert_file(s, file);
     }
 
+    free(line);
     fclose(f);
 
     /* Rebuild position indexes */
@@ -375,9 +392,9 @@ static int write_to_path(lr_state *s, const char *path)
     lr_list_node *node = lr_list_head(&s->file_list);
     while (node) {
         lr_file *file = (lr_file *)node->data;
-        fprintf(mf, "file|%s|%s|%lld|%u|%u|%lld|%ld|%o|%u|%u\n",
-                s->drives[file->drive_idx].name,
-                file->vpath,
+        fprintf(mf, "file|%s|", s->drives[file->drive_idx].name);
+        put_escaped(mf, file->vpath);
+        fprintf(mf, "|%lld|%u|%u|%lld|%ld|%o|%u|%u\n",
                 (long long)file->size,
                 file->parity_pos_start,
                 file->block_count,
@@ -392,8 +409,9 @@ static int write_to_path(lr_state *s, const char *path)
     node = lr_list_head(&s->dir_list);
     while (node) {
         lr_dir *dir = (lr_dir *)node->data;
-        fprintf(mf, "dir|%s|%o|%u|%u|%lld|%ld\n",
-                dir->vpath,
+        fputs("dir|", mf);
+        put_escaped(mf, dir->vpath);
+        fprintf(mf, "|%o|%u|%u|%lld|%ld\n",
                 (unsigned)dir->mode,
                 (unsigned)dir->uid,
                 (unsigned)dir->gid,
@@ -405,8 +423,11 @@ static int write_to_path(lr_state *s, const char *path)
     node = lr_list_head(&s->symlink_list);
     while (node) {
         lr_symlink *sl = (lr_symlink *)node->data;
-        fprintf(mf, "symlink|%s|%s|%lld|%ld|%u|%u\n",
-                sl->vpath, sl->target,
+        fputs("symlink|", mf);
+        put_escaped(mf, sl->vpath);
+        fputc('|', mf);
+        put_escaped(mf, sl->target);
+        fprintf(mf, "|%lld|%ld|%u|%u\n",
                 (long long)sl->mtime_sec, sl->mtime_nsec,
                 (unsigned)sl->uid, (unsigned)sl->gid);
         node = node->next;

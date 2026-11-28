@@ -126,27 +126,28 @@ static void test_roundtrip_dir(void)
     cleanup();
 }
 
-/* Old 8-field file record (no |MODE|UID|GID) → defaults applied. */
-static void test_old_format_compat(void)
+/* A file record missing any of its 11 fields is skipped, not half-loaded. */
+static void test_short_record_skipped(void)
 {
     FILE *raw = fopen(CONTENT_PATH, "w");
     ASSERT(raw != NULL);
-    /* format: file|DRIVE|VPATH|SIZE|POS_START|BLOCKS|MTIME_SEC|MTIME_NSEC */
-    fprintf(raw, "file|d0|/old.txt|4096|0|1|1000000|500000000\n");
+    fprintf(raw, "file|d0|/short.txt|4096|0|1|1000000|500000000\n");
+    fprintf(raw, "file|d0|/full.txt|4096|1|1|1000000|500000000|100600|7|8\n");
     fclose(raw);
 
     lr_config cfg; make_config(&cfg);
     lr_state  s;   state_init(&s, &cfg);
     ASSERT_INT_EQ(metadata_load(&s), 0);
 
-    lr_file *f = state_find_file(&s, "/old.txt");
+    ASSERT_INT_EQ(s.file_list.count, 1);
+    ASSERT(state_find_file(&s, "/short.txt") == NULL);
+    lr_file *f = state_find_file(&s, "/full.txt");
     ASSERT(f != NULL);
-    ASSERT_INT_EQ(f->size,       4096);
-    ASSERT_INT_EQ(f->mode,       (int)(S_IFREG | 0644));
-    ASSERT_INT_EQ(f->uid,        0);
-    ASSERT_INT_EQ(f->gid,        0);
-    ASSERT_INT_EQ(f->mtime_sec,  1000000);
-    ASSERT_INT_EQ(f->mtime_nsec, 500000000);
+    if (f) {
+        ASSERT_INT_EQ(f->mode, (int)(S_IFREG | 0600));
+        ASSERT_INT_EQ(f->uid,  7);
+        ASSERT_INT_EQ(f->gid,  8);
+    }
 
     state_done(&s);
     cleanup();
@@ -219,6 +220,129 @@ static void test_roundtrip_symlink(void)
     cleanup();
 }
 
+/* Names containing the record delimiters ('|', newline) or the escape
+ * character survive a save/load round-trip, and the saved file keeps one
+ * record per line. */
+static void test_roundtrip_special_names(void)
+{
+    unlink(CONTENT_PATH);
+    lr_config cfg; make_config(&cfg);
+
+    static const char *names[] = {
+        "/a|b.txt", "/new\nline", "/back\\slash", "/lit\\n", "/lit\\p",
+        "/trail\\", "/||\n\n\\\\",
+    };
+    const int n = (int)(sizeof(names) / sizeof(names[0]));
+
+    /* --- save --- */
+    {
+        lr_state s; state_init(&s, &cfg);
+        for (int i = 0; i < n; i++) {
+            lr_file *f = calloc(1, sizeof(lr_file));
+            snprintf(f->vpath,     PATH_MAX, "%s", names[i]);
+            snprintf(f->real_path, PATH_MAX, "/tmp%s", names[i]);
+            f->size             = 65536;
+            f->parity_pos_start = (uint32_t)i;
+            f->block_count      = 1;
+            f->mode             = S_IFREG | 0600;
+            state_insert_file(&s, f);
+        }
+        lr_dir *d = calloc(1, sizeof(lr_dir));
+        snprintf(d->vpath, PATH_MAX, "/dir|one\ntwo");
+        d->mode = S_IFDIR | 0750;
+        state_insert_dir(&s, d);
+
+        lr_symlink *sl = calloc(1, sizeof(lr_symlink));
+        snprintf(sl->vpath,  PATH_MAX, "/l|nk");
+        snprintf(sl->target, PATH_MAX, "tar|get\\x\ny");
+        sl->uid = 7;
+        state_insert_symlink(&s, sl);
+
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+    }
+
+    /* Every record is still exactly one line: header lines + n files +
+     * 1 dir + 1 symlink + CRC footer. */
+    {
+        FILE *raw = fopen(CONTENT_PATH, "r");
+        ASSERT(raw != NULL);
+        int records = 0, c, at_line_start = 1;
+        while ((c = fgetc(raw)) != EOF) {
+            if (at_line_start && c != '#')
+                records++;
+            at_line_start = (c == '\n');
+        }
+        fclose(raw);
+        ASSERT_INT_EQ(records, n + 2);
+    }
+
+    /* --- load --- */
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.file_list.count, n);
+        for (int i = 0; i < n; i++) {
+            lr_file *f = state_find_file(&s, names[i]);
+            ASSERT(f != NULL);
+            if (f) {
+                ASSERT_INT_EQ(f->size,             65536);
+                ASSERT_INT_EQ(f->parity_pos_start, i);
+                ASSERT_INT_EQ(f->mode,             (int)(S_IFREG | 0600));
+            }
+        }
+        ASSERT_INT_EQ(s.dir_list.count, 1);
+        lr_dir *d = state_find_dir(&s, "/dir|one\ntwo");
+        ASSERT(d != NULL);
+        if (d)
+            ASSERT_INT_EQ(d->mode, (int)(S_IFDIR | 0750));
+
+        ASSERT_INT_EQ(s.symlink_list.count, 1);
+        lr_symlink *sl = state_find_symlink(&s, "/l|nk");
+        ASSERT(sl != NULL);
+        if (sl) {
+            ASSERT(strcmp(sl->target, "tar|get\\x\ny") == 0);
+            ASSERT_INT_EQ(sl->uid, 7);
+        }
+        state_done(&s);
+    }
+    cleanup();
+}
+
+/* Records longer than PATH_MAX (long vpath + long symlink target) load intact. */
+static void test_long_symlink_record(void)
+{
+    unlink(CONTENT_PATH);
+    lr_config cfg; make_config(&cfg);
+
+    char vpath[PATH_MAX], target[PATH_MAX];
+    memset(vpath, 'v', sizeof(vpath));   vpath[0] = '/';  vpath[PATH_MAX - 1] = '\0';
+    memset(target, '|', sizeof(target)); target[PATH_MAX - 1] = '\0';
+
+    {
+        lr_state s; state_init(&s, &cfg);
+        lr_symlink *sl = calloc(1, sizeof(lr_symlink));
+        memcpy(sl->vpath,  vpath,  PATH_MAX);
+        memcpy(sl->target, target, PATH_MAX);
+        sl->gid = 9;
+        state_insert_symlink(&s, sl);
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+    }
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        lr_symlink *sl = state_find_symlink(&s, vpath);
+        ASSERT(sl != NULL);
+        if (sl) {
+            ASSERT(strcmp(sl->target, target) == 0);
+            ASSERT_INT_EQ(sl->gid, 9);
+        }
+        state_done(&s);
+    }
+    cleanup();
+}
+
 int main(void)
 {
     printf("test_metadata\n");
@@ -226,7 +350,9 @@ int main(void)
     RUN(test_roundtrip_file);
     RUN(test_roundtrip_dir);
     RUN(test_roundtrip_symlink);
-    RUN(test_old_format_compat);
+    RUN(test_short_record_skipped);
+    RUN(test_roundtrip_special_names);
+    RUN(test_long_symlink_record);
     RUN(test_allocator_persisted);
     REPORT();
 }
