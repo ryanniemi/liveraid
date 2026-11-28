@@ -46,6 +46,9 @@ typedef struct lr_file {
     uid_t    uid;
     gid_t    gid;
     int      open_count;        /* number of open FUSE file handles, guarded by state_lock */
+    int      unlinked;          /* removed from the namespace while handles were still open:
+                                 * no longer in file_table/file_list, owns no parity positions,
+                                 * freed when the last handle is released */
 
     lr_hash_node  vpath_node;       /* embedded node for file_table */
     lr_list_node  list_node;        /* embedded node for file_list */

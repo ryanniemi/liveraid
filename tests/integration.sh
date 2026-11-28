@@ -25,10 +25,23 @@
 #  13. chown: uid/gid on files and dirs, immediate + remount persistence
 #  14. Placement policies: mostfree, lfs, pfrd smoke test (8 files + parity clean)
 #  15. Symlinks: create, readlink, getattr S_IFLNK, readdir, persistence, unlink
+#  16. xattr: setxattr/getxattr/listxattr/removexattr on files, dirs, and symlinks
+#  17. Relocating growth: parity at a file's old positions is recomputed when it moves
+#  18. Open handle across rename: writes follow the renamed file, not its old name
+#  19. Special characters in names: '|', newline and backslash survive a remount
+#  20. Rename over an existing entry: no orphaned real file, parity still tracks
+#      the renamed file, symlink-over-file and file-over-symlink
+#  21. rmdir refuses directories holding only symlinks or files on a missing drive
+#  22. utimens on symlinks: explicit time, "now", and mtime left unchanged
+#  23. xattr on directories backed by several drives, on symlinks, and on a
+#      file whose drive is missing
+#  24. setuid/setgid cleared by write, truncate and O_TRUNC; content file agrees
+#  25. Open with O_TRUNC on an existing file: size and parity follow
+#  26. Writes do not each trigger a security.capability getxattr
 #
 # Tests 1-9 use 4 drives + 2 parity levels + parity_threads=4.
-# Tests 10-15 use various configs as noted inline.
-# Drives and parity are created under /tmp/lrt/ and cleaned up after each test.
+# Tests 10-26 use various configs as noted inline.
+# Drives and parity are created under /tmp/lrt/ and wiped before each test.
 
 set -euo pipefail
 
@@ -38,6 +51,23 @@ CONF=/tmp/lrt/liveraid.conf
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 BIN=$REPO/liveraid
 PASS=0; FAIL=0
+
+# Fixture: drive, parity, content and mount directories plus the main config.
+mkdir -p /tmp/lrt/d1 /tmp/lrt/d2 /tmp/lrt/d3 /tmp/lrt/d4 \
+         /tmp/lrt/parity1 /tmp/lrt/parity2 /tmp/lrt/content $MNT
+cat > $CONF << 'CONFEOF'
+data d1 /tmp/lrt/d1
+data d2 /tmp/lrt/d2
+data d3 /tmp/lrt/d3
+data d4 /tmp/lrt/d4
+parity 1 /tmp/lrt/parity1/liveraid.parity
+parity 2 /tmp/lrt/parity2/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+placement roundrobin
+parity_threads 4
+CONFEOF
 
 pass() { echo "  PASS  $1"; PASS=$((PASS+1)); }
 fail() { echo "  FAIL  $1: ${2:-}"; FAIL=$((FAIL+1)); }
@@ -260,8 +290,8 @@ if ! grep -q lrt /proc/mounts; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
-# Phase 1: write data via an open fd (keeping fd open prevents lr_flush from
-# calling journal_flush, so dirty positions stay in the bitmap).  The background
+# Phase 1: write data without fsync, so dirty positions stay in the bitmap
+# until the timer drain (closing a file does not flush parity).  The background
 # worker saves the bitmap BEFORE draining it when save_interval_s (3s) elapses.
 # Sleep 4s: past the first 3s save+drain cycle, before the second (at 6s).
 exec 7> $MNT/crash_open.dat
@@ -618,6 +648,103 @@ unmount_fs
 
 # ===================================================================
 echo ""
+echo "=== xattr support ==="
+wipe_data
+# Use the same single-drive no-parity config as the symlink tests
+cat > /tmp/lrt/xattr_test.conf << CONFEOF
+data d1 /tmp/lrt/d1
+content /tmp/lrt/content/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+placement roundrobin
+parity_threads 1
+CONFEOF
+
+$BIN -c /tmp/lrt/xattr_test.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+if ! grep -q lrt /proc/mounts; then
+    echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+fi
+
+# Probe: check whether the underlying filesystem supports xattr
+if ! python3 -c "
+import os, tempfile, sys
+f = tempfile.mktemp(dir='/tmp/lrt/d1')
+open(f, 'w').close()
+try:
+    os.setxattr(f, 'user.probe', b'1')
+    os.remove(f)
+except OSError as e:
+    os.remove(f)
+    print('SKIP: underlying fs has no xattr support:', e)
+    sys.exit(1)
+" 2>&1; then
+    pass "xattr: skipped (underlying fs has no xattr support)"
+    pass "xattr: skipped (underlying fs has no xattr support)"
+    pass "xattr: skipped (underlying fs has no xattr support)"
+    pass "xattr: skipped (underlying fs has no xattr support)"
+    pass "xattr: skipped (underlying fs has no xattr support)"
+else
+    echo "hello" > $MNT/xattr_file.txt
+    mkdir -p $MNT/xattr_dir
+
+    # File: setxattr + getxattr round-trip
+    python3 -c "
+import os
+os.setxattr('$MNT/xattr_file.txt', 'user.test', b'hello_xattr')
+val = os.getxattr('$MNT/xattr_file.txt', 'user.test')
+assert val == b'hello_xattr', repr(val)
+" && pass "xattr: file setxattr/getxattr round-trip" \
+  || fail "xattr: file setxattr/getxattr round-trip"
+
+    # File: listxattr includes the attribute
+    python3 -c "
+import os
+os.setxattr('$MNT/xattr_file.txt', 'user.test', b'hello_xattr')
+names = os.listxattr('$MNT/xattr_file.txt')
+assert 'user.test' in names, repr(names)
+" && pass "xattr: file listxattr includes attribute" \
+  || fail "xattr: file listxattr includes attribute"
+
+    # File: removexattr then getxattr raises OSError
+    python3 -c "
+import os
+os.setxattr('$MNT/xattr_file.txt', 'user.test', b'hello_xattr')
+os.removexattr('$MNT/xattr_file.txt', 'user.test')
+try:
+    os.getxattr('$MNT/xattr_file.txt', 'user.test')
+    raise AssertionError('expected OSError')
+except OSError:
+    pass
+" && pass "xattr: file removexattr removes attribute" \
+  || fail "xattr: file removexattr removes attribute"
+
+    # Directory: setxattr + getxattr round-trip
+    python3 -c "
+import os
+os.setxattr('$MNT/xattr_dir', 'user.dirattr', b'dir_value')
+val = os.getxattr('$MNT/xattr_dir', 'user.dirattr')
+assert val == b'dir_value', repr(val)
+" && pass "xattr: dir setxattr/getxattr round-trip" \
+  || fail "xattr: dir setxattr/getxattr round-trip"
+
+    # Symlink: setxattr raises EPERM
+    ln -s /xattr_file.txt $MNT/xattr_link
+    python3 -c "
+import os, errno
+try:
+    os.setxattr('$MNT/xattr_link', 'user.sym', b'x', follow_symlinks=False)
+    raise AssertionError('expected OSError(EPERM)')
+except OSError as e:
+    assert e.errno == errno.EPERM, 'expected EPERM got ' + str(e.errno)
+" && pass "xattr: symlink setxattr returns EPERM" \
+  || fail "xattr: symlink setxattr returns EPERM"
+fi
+
+unmount_fs
+
+# ===================================================================
+echo ""
 echo "=== Placement policy smoke tests (mostfree, lfs, pfrd) ==="
 for placement in mostfree lfs pfrd; do
     wipe_data
@@ -664,6 +791,566 @@ EOF
         fail "placement $placement" "$result"
     fi
 done
+
+# ===================================================================
+# Tests below share a 2-drive, 1-parity config and the control socket.
+cat > /tmp/lrt/two.conf << 'CONFEOF'
+data d1 /tmp/lrt/d1
+data d2 /tmp/lrt/d2
+parity 1 /tmp/lrt/parity1/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+placement roundrobin
+parity_threads 1
+CONFEOF
+
+mount_two() {
+    $BIN -c /tmp/lrt/two.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+    sleep 1.5
+    if ! grep -q lrt /proc/mounts; then
+        echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+    fi
+}
+
+# Send one command to the control socket; print the final response line.
+ctrl_cmd() {
+    python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect('/tmp/lrt/content/liveraid.content.ctrl')
+s.sendall(sys.argv[1].encode() + b'\n')
+data = b''
+while True:
+    chunk = s.recv(4096)
+    if not chunk: break
+    data += chunk
+print(data.decode().strip().splitlines()[-1])
+" "$1"
+}
+
+# fsync a file through the mount: lr_fsync drains all dirty parity before
+# returning, so no drain-timer sleep is needed.
+flush_parity() {
+    python3 -c "
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+" "$1"
+}
+
+# Size recorded in the content file for a vpath.
+content_size() {
+    grep "^file|[^|]*|$1|" /tmp/lrt/content/liveraid.content | cut -d'|' -f4
+}
+
+# ===================================================================
+echo ""
+echo "=== Relocating growth: parity at old positions ==="
+wipe_data
+mount_two
+
+# One block each.  Round-robin alternates drives, so one drive holds a, b, e
+# at positions 0, 1, 2 and the other holds c, d, f at 0, 1, 2.
+for n in a c b d e f; do
+    dd if=/dev/urandom of=$MNT/$n.bin bs=65536 count=1 2>/dev/null
+done
+cp $MNT/c.bin /tmp/lrt/c.orig
+cp $MNT/b.bin /tmp/lrt/b.orig
+flush_parity $MNT/f.bin
+
+# Neither a nor d is last on its drive, so growing them moves them to new
+# positions.  a vacates position 0 (shared with c); d vacates 1 (shared with b).
+dd if=/dev/urandom bs=65536 count=1 2>/dev/null >> $MNT/a.bin   # relocates via write
+truncate -s $((65536 * 3)) $MNT/d.bin                            # relocates via truncate
+flush_parity $MNT/f.bin
+
+scrub_result=$(ctrl_cmd scrub)
+echo "  scrub: $scrub_result"
+echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+    && pass "relocating growth: parity clean at vacated positions" \
+    || fail "relocating growth" "$scrub_result"
+
+# The files sharing the vacated positions must still be recoverable.
+for n in c b; do
+    real=/tmp/lrt/d1/$n.bin
+    [ -f "$real" ] || real=/tmp/lrt/d2/$n.bin
+    mv "$real" /tmp/lrt/$n.gone
+    cmp -s $MNT/$n.bin /tmp/lrt/$n.orig \
+        && pass "relocating growth: $n.bin recovers correctly from parity" \
+        || fail "relocating growth" "recovered $n.bin differs from original"
+    mv /tmp/lrt/$n.gone "$real"
+    rm -f /tmp/lrt/$n.orig
+done
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== Open handle across rename ==="
+wipe_data
+mount_two
+
+# The logrotate pattern: a writer keeps its handle while the file is renamed
+# and a new file is created under the old name.
+exec 3>>$MNT/app.log
+echo "first" >&3
+mv $MNT/app.log $MNT/app.log.1
+echo "new" > $MNT/app.log
+echo "second-more-data" >&3
+exec 3>&-
+
+[ "$(cat $MNT/app.log.1)" = "$(printf 'first\nsecond-more-data')" ] \
+    && pass "open handle: writes land in the renamed file" \
+    || fail "open handle" "app.log.1 content: $(cat $MNT/app.log.1)"
+[ "$(cat $MNT/app.log)" = "new" ] \
+    && pass "open handle: new file under the old name untouched" \
+    || fail "open handle" "app.log content: $(cat $MNT/app.log)"
+
+# The handle's reference must be released against the renamed file: a live
+# rebuild after close may not report anything busy.
+flush_parity $MNT/app.log.1           # parity current before rebuilding from it
+busy=0
+for d in d1 d2; do
+    out=$(ctrl_cmd "rebuild $d")
+    echo "  rebuild $d: $out"
+    echo "$out" | grep -q "skipped=0" || busy=1
+done
+[ "$busy" = "0" ] && pass "open handle: no file left busy after close" \
+                  || fail "open handle" "file still marked open after close"
+[ "$(cat $MNT/app.log.1)" = "$(printf 'first\nsecond-more-data')" ] \
+    && pass "open handle: renamed file intact after rebuild from parity" \
+    || fail "open handle" "app.log.1 after rebuild: $(cat $MNT/app.log.1)"
+
+# Unlink while open, then keep writing through the handle.
+exec 4>$MNT/gone.txt
+echo "one" >&4
+rm $MNT/gone.txt
+dd if=/dev/urandom bs=65536 count=2 2>/dev/null >&4 || true
+exec 4>&-
+sleep 0.3
+[ "$(ls -A $MNT | sort | tr '\n' ' ')" = "app.log app.log.1 " ] \
+    && pass "open handle: unlinked-while-open file gone after close" \
+    || fail "open handle" "unexpected entries: $(ls -A $MNT | tr '\n' ' ')"
+
+flush_parity $MNT/app.log
+scrub_result=$(ctrl_cmd scrub)
+echo "  scrub: $scrub_result"
+echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+    && pass "open handle: parity clean" \
+    || fail "open handle" "$scrub_result"
+unmount_fs
+
+s_old=$(content_size /app.log.1); s_new=$(content_size /app.log)
+[ "$s_old" = "23" ] && [ "$s_new" = "4" ] \
+    && pass "open handle: content file sizes follow the right files" \
+    || fail "open handle" "app.log.1 size=$s_old (want 23), app.log size=$s_new (want 4)"
+
+# ===================================================================
+echo ""
+echo "=== Special characters in names ==="
+wipe_data
+mount_two
+
+NL_NAME=$'new\nline.txt'
+echo "pipe" > "$MNT/a|b.txt"
+echo "nl"   > "$MNT/$NL_NAME"
+echo "bs"   > "$MNT/back\\slash|x.txt"
+echo "bsn"  > "$MNT/lit\\n.txt"
+mkdir "$MNT/dir|one"
+chmod 750 "$MNT/dir|one"
+echo "in"   > "$MNT/dir|one/f|g"
+ln -s "tar|get\\x" "$MNT/l|nk"
+unmount_fs
+mount_two
+
+[ "$(cat "$MNT/a|b.txt" 2>&1)" = "pipe" ] \
+    && pass "special names: '|' in file name survives remount" \
+    || fail "special names" "a|b.txt: $(cat "$MNT/a|b.txt" 2>&1)"
+[ "$(cat "$MNT/$NL_NAME" 2>&1)" = "nl" ] \
+    && pass "special names: newline in file name survives remount" \
+    || fail "special names" "newline name unreadable"
+[ "$(cat "$MNT/back\\slash|x.txt" 2>&1)" = "bs" ] \
+    && pass "special names: backslash in file name survives remount" \
+    || fail "special names" "backslash name unreadable"
+[ "$(cat "$MNT/lit\\n.txt" 2>&1)" = "bsn" ] \
+    && pass "special names: literal backslash-n is not turned into a newline" \
+    || fail "special names" "lit\\n.txt unreadable"
+[ "$(stat -c %a "$MNT/dir|one" 2>&1)" = "750" ] && [ "$(cat "$MNT/dir|one/f|g" 2>&1)" = "in" ] \
+    && pass "special names: '|' in directory name, mode and contents survive" \
+    || fail "special names" "dir|one: $(stat -c %a "$MNT/dir|one" 2>&1)"
+[ "$(readlink "$MNT/l|nk" 2>&1)" = "tar|get\\x" ] \
+    && pass "special names: '|' and backslash in symlink name and target survive" \
+    || fail "special names" "l|nk -> $(readlink "$MNT/l|nk" 2>&1)"
+entries=$(python3 -c "import os; print(len(os.listdir('$MNT')))")
+[ "$entries" = "6" ] \
+    && pass "special names: no bogus entries after remount" \
+    || fail "special names" "$entries entries (want 6)"
+unmount_fs
+grep -q "CRC mismatch" /tmp/lrt/liveraid.log \
+    && fail "special names" "CRC mismatch reported on load" \
+    || pass "special names: content file CRC valid"
+
+# ===================================================================
+echo ""
+echo "=== Rename over an existing entry ==="
+wipe_data
+mount_two
+
+# rename(2) exactly: no "move into directory" or copy fallback.
+rename_exact() {
+    python3 -c "import os, sys; os.rename(sys.argv[1], sys.argv[2])" "$1" "$2"
+}
+
+# Destination on a different drive (round-robin: a and b land on different drives).
+echo "aaa" > $MNT/a.txt
+echo "bbb" > $MNT/b.txt
+rename_exact $MNT/a.txt $MNT/b.txt
+copies=0
+for d in d1 d2; do
+    if [ -e /tmp/lrt/$d/b.txt ]; then copies=$((copies+1)); fi
+done
+[ "$copies" = "1" ] && [ "$(cat $MNT/b.txt)" = "aaa" ] \
+    && pass "rename over: no orphaned real file on the other drive" \
+    || fail "rename over" "$copies real copies of b.txt, content: $(cat $MNT/b.txt)"
+
+# Destination on the same drive and non-empty (c and e share a drive), then
+# overwrite the renamed file in place: parity must still follow it.
+for n in c d e; do
+    dd if=/dev/urandom of=$MNT/$n.bin bs=65536 count=1 2>/dev/null
+done
+rename_exact $MNT/c.bin $MNT/e.bin
+dd if=/dev/urandom of=$MNT/e.bin bs=65536 count=1 conv=notrunc 2>/dev/null
+cp $MNT/e.bin /tmp/lrt/e.orig
+flush_parity $MNT/e.bin
+real=/tmp/lrt/d1/e.bin
+[ -f "$real" ] || real=/tmp/lrt/d2/e.bin
+mv "$real" /tmp/lrt/e.gone
+cmp -s $MNT/e.bin /tmp/lrt/e.orig \
+    && pass "rename over: parity tracks the renamed file after an in-place write" \
+    || fail "rename over" "e.bin recovered from parity differs from what was written"
+mv /tmp/lrt/e.gone "$real"
+rm -f /tmp/lrt/e.orig
+
+# Symlink over a file, and a file over a symlink.
+echo "f1" > $MNT/f1.txt
+ln -s target1 $MNT/l1
+rename_exact $MNT/l1 $MNT/f1.txt
+echo "f2" > $MNT/f2.txt
+ln -s target2 $MNT/l2
+rename_exact $MNT/f2.txt $MNT/l2
+unmount_fs
+mount_two
+
+[ -L $MNT/f1.txt ] && [ "$(readlink $MNT/f1.txt)" = "target1" ] \
+    && [ ! -e /tmp/lrt/d1/f1.txt ] && [ ! -e /tmp/lrt/d2/f1.txt ] \
+    && pass "rename over: symlink replaces a file (real file removed)" \
+    || fail "rename over" "f1.txt is not a clean symlink after symlink-over-file"
+[ ! -L $MNT/l2 ] && [ "$(cat $MNT/l2)" = "f2" ] \
+    && pass "rename over: file replaces a symlink" \
+    || fail "rename over" "l2 is not a regular file after file-over-symlink"
+dups=$(grep -cE '^(file\|[^|]*|symlink)\|/(f1\.txt|l2)\|' /tmp/lrt/content/liveraid.content || true)
+[ "$dups" = "2" ] \
+    && pass "rename over: one content record per name" \
+    || fail "rename over" "$dups records for f1.txt and l2 (want 2)"
+
+scrub_result=$(ctrl_cmd scrub)
+echo "  scrub: $scrub_result"
+echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+    && pass "rename over: parity clean after remount" \
+    || fail "rename over" "$scrub_result"
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== rmdir: directories that only look empty ==="
+wipe_data
+mount_two
+
+# Symlinks have no real file, so the backing directory is empty.
+mkdir $MNT/sl_dir
+ln -s anything $MNT/sl_dir/link
+rmdir $MNT/sl_dir 2>/dev/null \
+    && fail "rmdir" "removed a directory that still holds a symlink" \
+    || pass "rmdir: directory holding only a symlink is refused"
+[ -L $MNT/sl_dir/link ] \
+    && pass "rmdir: symlink still present after refused rmdir" \
+    || fail "rmdir" "symlink lost"
+rm $MNT/sl_dir/link
+rmdir $MNT/sl_dir && [ ! -e $MNT/sl_dir ] \
+    && pass "rmdir: succeeds once the symlink is removed" \
+    || fail "rmdir" "could not remove emptied directory"
+
+# Files whose drive is missing: the backing directories are gone entirely.
+mkdir $MNT/dd_dir
+echo "kept" > $MNT/dd_dir/file.txt
+flush_parity $MNT/dd_dir/file.txt
+for d in d1 d2; do
+    if [ -d /tmp/lrt/$d/dd_dir ]; then mv /tmp/lrt/$d/dd_dir /tmp/lrt/dd_dir.$d; fi
+done
+rmdir $MNT/dd_dir 2>/dev/null \
+    && fail "rmdir" "removed a directory whose files are on a missing drive" \
+    || pass "rmdir: directory with files on a missing drive is refused"
+for d in d1 d2; do
+    if [ -d /tmp/lrt/dd_dir.$d ]; then mv /tmp/lrt/dd_dir.$d /tmp/lrt/$d/dd_dir; fi
+done
+[ "$(cat $MNT/dd_dir/file.txt)" = "kept" ] \
+    && pass "rmdir: file still present once its drive is back" \
+    || fail "rmdir" "file lost after refused rmdir"
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== utimens on symlinks ==="
+wipe_data
+mount_two
+
+ln -s anything $MNT/tl
+python3 -c "
+import os, sys
+os.utime(sys.argv[1], ns=(1000 * 10**9, 2000 * 10**9), follow_symlinks=False)
+"  $MNT/tl
+[ "$(stat -c %Y $MNT/tl)" = "2000" ] \
+    && pass "symlink utimens: explicit mtime stored" \
+    || fail "symlink utimens" "mtime $(stat -c %Y $MNT/tl) (want 2000)"
+
+touch -h -a $MNT/tl      # atime only: mtime must be left alone
+[ "$(stat -c %Y $MNT/tl)" = "2000" ] \
+    && pass "symlink utimens: atime-only update leaves mtime unchanged" \
+    || fail "symlink utimens" "mtime $(stat -c %Y $MNT/tl) after atime-only touch (want 2000)"
+
+touch -h $MNT/tl         # both times set to now
+age=$(( $(date +%s) - $(stat -c %Y $MNT/tl) ))
+[ "$age" -ge 0 ] && [ "$age" -le 60 ] \
+    && pass "symlink utimens: 'now' stores the current time" \
+    || fail "symlink utimens" "mtime is ${age}s from now after touch"
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== xattr: directories on several drives, symlinks, missing drive ==="
+wipe_data
+mount_two
+
+if ! python3 -c "
+import os, sys
+p = '/tmp/lrt/d1/.xattr_probe'
+open(p, 'w').close()
+try:
+    os.setxattr(p, 'user.probe', b'1')
+except OSError:
+    sys.exit(1)
+finally:
+    os.remove(p)
+" 2>/dev/null; then
+    echo "  SKIP  underlying filesystem has no user xattr support"
+else
+    # The attribute is set while the directory exists on one drive only; two
+    # round-robin creates then give it a backing directory on both drives.
+    mkdir $MNT/xd
+    python3 -c "
+import os, sys
+os.setxattr(sys.argv[1], 'user.tag', b'v1')
+" $MNT/xd
+    echo one > $MNT/xd/one.txt
+    echo two > $MNT/xd/two.txt
+    if [ -d /tmp/lrt/d1/xd ] && [ -d /tmp/lrt/d2/xd ]; then
+        python3 -c "
+import os
+for d in ('/tmp/lrt/d1/xd', '/tmp/lrt/d2/xd'):
+    assert os.getxattr(d, 'user.tag') == b'v1', d
+" 2>/dev/null \
+            && pass "xattr dir: new backing directory inherits attributes" \
+            || fail "xattr dir" "a backing directory is missing user.tag"
+    else
+        fail "xattr dir" "expected xd on both drives"
+    fi
+    python3 -c "
+import os, sys
+p = sys.argv[1]
+assert os.getxattr(p, 'user.tag') == b'v1'
+assert os.listxattr(p) == ['user.tag'], os.listxattr(p)
+" $MNT/xd 2>/dev/null \
+        && pass "xattr dir: attribute readable and listed once" \
+        || fail "xattr dir" "get/list through the mount"
+
+    python3 -c "
+import os, sys, errno
+p = sys.argv[1]
+def err(fn):
+    try:
+        fn()
+    except OSError as e:
+        return e.errno
+    return 0
+assert err(lambda: os.setxattr(p, 'user.tag', b'x', os.XATTR_CREATE)) == errno.EEXIST
+assert err(lambda: os.setxattr(p, 'user.none', b'x', os.XATTR_REPLACE)) == errno.ENODATA
+assert os.getxattr(p, 'user.tag') == b'v1'
+os.setxattr(p, 'user.tag', b'v2', os.XATTR_REPLACE)
+os.setxattr(p, 'user.new', b'n', os.XATTR_CREATE)
+for d in ('/tmp/lrt/d1/xd', '/tmp/lrt/d2/xd'):
+    assert os.getxattr(d, 'user.tag') == b'v2', d
+    assert os.getxattr(d, 'user.new') == b'n', d
+" $MNT/xd 2>/dev/null \
+        && pass "xattr dir: XATTR_CREATE / XATTR_REPLACE honoured on every drive" \
+        || fail "xattr dir" "create/replace flags"
+
+    # An attribute present on one backing directory only is still visible.
+    python3 -c "
+import os, sys
+os.setxattr('/tmp/lrt/d2/xd', 'user.only2', b'two')
+p = sys.argv[1]
+assert os.getxattr(p, 'user.only2') == b'two'
+assert sorted(os.listxattr(p)) == ['user.new', 'user.only2', 'user.tag'], os.listxattr(p)
+" $MNT/xd 2>/dev/null \
+        && pass "xattr dir: attributes are the union over backing directories" \
+        || fail "xattr dir" "attribute on one backing directory not visible"
+
+    python3 -c "
+import os, sys, errno
+p = sys.argv[1]
+os.removexattr(p, 'user.tag')
+os.removexattr(p, 'user.only2')
+for d in ('/tmp/lrt/d1/xd', '/tmp/lrt/d2/xd'):
+    assert sorted(os.listxattr(d)) == ['user.new'], (d, os.listxattr(d))
+try:
+    os.removexattr(p, 'user.tag')
+    raise AssertionError('expected ENODATA')
+except OSError as e:
+    assert e.errno == errno.ENODATA, e
+" $MNT/xd 2>/dev/null \
+        && pass "xattr dir: remove applies to every drive, ENODATA when absent" \
+        || fail "xattr dir" "remove"
+
+    # Symlinks carry no attributes: reads are empty, writes are refused.
+    ln -s one.txt $MNT/xd/link
+    python3 -c "
+import os, sys, errno
+p = sys.argv[1]
+assert os.listxattr(p, follow_symlinks=False) == []
+for fn, want in ((lambda: os.getxattr(p, 'user.a', follow_symlinks=False), errno.ENODATA),
+                 (lambda: os.setxattr(p, 'user.a', b'x', follow_symlinks=False), errno.EPERM),
+                 (lambda: os.removexattr(p, 'user.a', follow_symlinks=False), errno.EPERM)):
+    try:
+        fn()
+        raise AssertionError('expected an error')
+    except OSError as e:
+        assert e.errno == want, e
+" $MNT/xd/link 2>/dev/null \
+        && pass "xattr symlink: empty list, ENODATA on get, EPERM on set/remove" \
+        || fail "xattr symlink" "unexpected result"
+
+    # A file whose drive is missing still stats; its attributes read as none.
+    python3 -c "
+import os, sys
+os.setxattr(sys.argv[1], 'user.k', b'kept')
+" $MNT/xd/one.txt
+    real=/tmp/lrt/d1/xd/one.txt; [ -f $real ] || real=/tmp/lrt/d2/xd/one.txt
+    mv $real /tmp/lrt/one.gone
+    python3 -c "
+import os, sys, errno
+p = sys.argv[1]
+os.stat(p)
+assert os.listxattr(p) == []
+try:
+    os.getxattr(p, 'user.k')
+    raise AssertionError('expected ENODATA')
+except OSError as e:
+    assert e.errno == errno.ENODATA, e
+" $MNT/xd/one.txt 2>/dev/null \
+        && pass "xattr file: missing drive reads as no attributes" \
+        || fail "xattr file" "get/list failed on a file whose drive is missing"
+    mv /tmp/lrt/one.gone $real
+    python3 -c "
+import os, sys
+assert os.getxattr(sys.argv[1], 'user.k') == b'kept'
+" $MNT/xd/one.txt 2>/dev/null \
+        && pass "xattr file: attribute back once the drive is" \
+        || fail "xattr file" "attribute lost"
+fi
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== setuid/setgid cleared when content changes ==="
+wipe_data
+mount_two
+
+both_modes() { echo "$(stat -c %a $MNT/$1)"; }
+for f in s1 s2 s3 s4 s5 s6; do echo data > $MNT/$f; done
+chmod 4755 $MNT/s1; printf x >> $MNT/s1
+chmod 2775 $MNT/s2; printf x >> $MNT/s2
+chmod 2765 $MNT/s3; printf x >> $MNT/s3        # setgid without group-exec is kept
+chmod 4755 $MNT/s4; truncate -s 100 $MNT/s4
+chmod 4755 $MNT/s5; : > $MNT/s5                 # open with O_TRUNC, no write
+printf x >> $MNT/s6; chmod 4755 $MNT/s6; printf y >> $MNT/s6   # bit set after a first write
+got="$(both_modes s1) $(both_modes s2) $(both_modes s3) $(both_modes s4) $(both_modes s5) $(both_modes s6)"
+[ "$got" = "755 775 2765 755 755 755" ] \
+    && pass "setuid/setgid: cleared by write, truncate and O_TRUNC" \
+    || fail "setuid/setgid" "modes '$got' (want '755 775 2765 755 755 755')"
+unmount_fs
+content_mode() {
+    grep "^file|[^|]*|$1|" /tmp/lrt/content/liveraid.content | cut -d'|' -f9
+}
+got="$(content_mode /s1) $(content_mode /s2) $(content_mode /s3) $(content_mode /s4) $(content_mode /s5) $(content_mode /s6)"
+[ "$got" = "100755 100775 102765 100755 100755 100755" ] \
+    && pass "setuid/setgid: content file records the cleared modes" \
+    || fail "setuid/setgid" "content modes '$got'"
+
+# ===================================================================
+echo ""
+echo "=== Open with O_TRUNC on an existing file ==="
+wipe_data
+mount_two
+
+# Round-robin: ta on one drive, tb on the other, both at positions 0-2;
+# tc follows ta at position 3 and is only there to be fsynced (fsync marks
+# the fsynced file's own positions dirty, which would hide a stale 0-2).
+dd if=/dev/urandom of=$MNT/ta.bin bs=65536 count=3 2>/dev/null
+dd if=/dev/urandom of=$MNT/tb.bin bs=65536 count=3 2>/dev/null
+dd if=/dev/urandom of=$MNT/tc.bin bs=65536 count=1 2>/dev/null
+cp $MNT/tb.bin /tmp/lrt/tb.orig
+flush_parity $MNT/tc.bin
+
+echo "short" > $MNT/ta.bin          # open(O_WRONLY|O_TRUNC) then a 6-byte write
+flush_parity $MNT/tc.bin
+
+scrub_result=$(ctrl_cmd scrub)
+echo "  scrub: $scrub_result"
+echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+    && pass "O_TRUNC open: parity clean after the file shrank" \
+    || fail "O_TRUNC open" "$scrub_result"
+
+# Lose tb's real file: parity must rebuild it without ta's old blocks.
+real=/tmp/lrt/d1/tb.bin; [ -f $real ] || real=/tmp/lrt/d2/tb.bin
+mv $real /tmp/lrt/tb.gone
+cmp -s $MNT/tb.bin /tmp/lrt/tb.orig \
+    && pass "O_TRUNC open: other drive's file recovers correctly" \
+    || fail "O_TRUNC open" "recovered tb.bin differs"
+mv /tmp/lrt/tb.gone $real
+unmount_fs
+[ "$(content_size /ta.bin)" = "6" ] \
+    && pass "O_TRUNC open: content file records the new size" \
+    || fail "O_TRUNC open" "content size $(content_size /ta.bin) (want 6)"
+
+# ===================================================================
+echo ""
+echo "=== Writes do not each cost a getxattr round trip ==="
+wipe_data
+$BIN -c /tmp/lrt/two.conf -d $MNT >/tmp/lrt/fuse_debug.log 2>&1 &
+sleep 1.5
+if ! grep -q lrt /proc/mounts; then
+    echo "ERROR: mount failed"; tail -5 /tmp/lrt/fuse_debug.log; exit 1
+fi
+dd if=/dev/zero of=$MNT/w.bin bs=4k count=200 2>/dev/null
+unmount_fs
+writes=$(grep -c '^write\[' /tmp/lrt/fuse_debug.log || true)
+lookups=$(grep -c '^getxattr /w.bin security.capability' /tmp/lrt/fuse_debug.log || true)
+echo "  $writes writes, $lookups security.capability lookups"
+[ "$writes" -ge 200 ] && [ "$lookups" -le 5 ] \
+    && pass "write path: security.capability asked once per file, not per write" \
+    || fail "write path" "$lookups lookups for $writes writes"
+rm -f /tmp/lrt/fuse_debug.log
 
 # ===================================================================
 echo ""

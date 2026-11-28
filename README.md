@@ -66,6 +66,7 @@ storage where total array loss is a worse outcome than partial file loss.
 - **CRC32 integrity**: content file footer detects corruption at load time
 - **Drive selection**: `mostfree` (default), `lfs`, `pfrd`, or `roundrobin`
 - **Symlink support**: create and read symlinks; metadata-only (no parity)
+- **Extended attributes**: `setxattr`/`getxattr`/`listxattr`/`removexattr` delegated to the underlying drive filesystem; a directory's attributes are kept on every drive that holds that directory
 
 ## Requirements
 
@@ -85,7 +86,7 @@ make
 The binary `liveraid` is placed in the current directory.
 
 ```sh
-make test                  # build and run the unit test suite (63 tests, no extra deps)
+make test                  # build and run the unit test suite (69 tests, no extra deps)
 bash tests/integration.sh  # live FUSE integration tests (requires fusermount3, ~500 MiB /tmp)
 make clean                 # remove objects, binary, and test binaries
 ```
@@ -341,12 +342,16 @@ Only the highest-numbered level can be removed (levels must remain contiguous).
 
 **Filesystem**
 - No hard link support.
-- No xattr support.
 - Virtual directory `mtime`/`ctime` is only tracked for directories that have been explicitly created or had a metadata operation applied. Directories that exist implicitly because files were placed in them always report epoch mtime.
-- Write access to a file whose drive is missing returns `EIO`; use `rebuild`
-  to restore the drive before writing.
+- A file whose drive is missing cannot be opened for writing, truncated, or
+  have its mode or owner changed (`ENOENT`); use `rebuild` to restore the
+  drive first.
 - Live rebuild skips files that are currently open; a subsequent `rebuild` run
   (or remount) is needed to recover them.
+- Extended attributes are not reconstructed by `rebuild`; run `rsync --xattrs`
+  or equivalent after rebuild to restore them. While a drive is missing, its
+  files report no extended attributes.
+- Symlinks cannot carry extended attributes.
 
 **Allocator**
 - Free extents are persisted in the content file as `# drive_free_extent:`

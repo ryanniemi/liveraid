@@ -58,7 +58,9 @@ The following operations mark parity positions dirty:
 |-----------|------------------------|
 | `write` | Blocks touched by the write, plus any newly allocated blocks |
 | `truncate` (grow) | Newly allocated blocks |
+| `write` / `truncate` growth that relocates the file | All blocks at the old positions (so parity there no longer includes the file) and all blocks at the new positions |
 | `truncate` (shrink) | Freed blocks (so they are zeroed in parity) |
+| `open` or `create` with `O_TRUNC` on an existing file | All blocks the file occupied (the open empties the real file, so they are freed) |
 | `unlink` | All blocks the deleted file occupied |
 
 Dirty positions are recorded in a per-bit bitmap (one bit per position).
@@ -68,9 +70,13 @@ periodic save if the save interval has elapsed (see [Crash journal](#crash-journ
 below), then atomically swaps out the current bitmap, replaces it with an empty
 one, and drains the old bitmap. `journal_mark_dirty_range` does not signal the
 worker; drain is timer-driven so that dirty positions are still in the bitmap
-when the periodic save fires. Explicit flushes — file close (`lr_flush` →
-`journal_flush`) and unmount — signal the worker directly and block until the
-bitmap is empty.
+when the periodic save fires. Explicit flushes — `fsync` (`lr_fsync` →
+`journal_flush`) and unmount — wake the worker directly and block until the
+bitmap is empty. Closing a file does not flush: `lr_flush` is a no-op, so
+parity for a just-closed file becomes current at the next timer drain.
+A flush, scrub, repair or stop request made while the worker is busy sets
+`wake_pending`, which the worker checks before sleeping, so the request is
+handled at once instead of after the next timeout.
 
 If `parity_threads` is 1 (default), dirty positions are processed serially.
 If `parity_threads` is greater than 1, the dirty positions are collected into
@@ -209,8 +215,41 @@ the drive were healthy.
 file. These values are populated at `create` time via `fstat` and updated when
 `chmod`, `chown`, or `utimens` is called on the virtual path.
 
-**Write access:** Writes to a dead drive return `EIO`; the file must be
-rebuilt before it can be written again.
+**Write access:** Opening a file on a dead drive for writing fails with the
+underlying error (`ENOENT` when its real file is gone), as do `truncate`,
+`chmod` and `chown`; the file must be rebuilt before it can be changed.
+
+**Extended attributes:** Xattrs are stored on the underlying drive filesystem
+and are not recorded in the content file. `rebuild` reconstructs file data and
+metadata (mode, uid, gid, mtime) but not xattrs; use `rsync --xattrs` or
+equivalent after rebuild to restore them. Until then `getxattr` on a file whose
+drive is missing returns `ENODATA` and `listxattr` returns an empty list, so
+tools that copy attributes still work on a degraded array.
+
+A directory can have a backing directory on several drives. Its attributes are
+the union over them: `getxattr` returns the first drive's value that exists,
+`listxattr` merges the names, and `setxattr`/`removexattr` apply to every
+backing directory under the write lock (`XATTR_CREATE`/`XATTR_REPLACE` are
+checked against the union first). When a file create, rename or `mkdir` makes
+a directory on another drive, `make_backing_dir` copies the mode and the
+attributes from an existing backing directory. A failed `setxattr` stops at
+the drive that refused, so earlier drives may already hold the new value.
+
+Symlinks exist only in the content file: reads report no attributes, and
+writes fail with `EPERM` for `user.*` (as on any Linux filesystem) and
+`EOPNOTSUPP` otherwise.
+
+**setuid/setgid and file capabilities:** once `getxattr` is implemented the
+kernel asks for `security.capability` before every write, one extra round trip
+per write. `lr_init` therefore enables `FUSE_CAP_HANDLE_KILLPRIV_V2`, after
+which the kernel asks once per file and the filesystem clears privileges
+itself: `drop_suid_sgid` runs on write, truncate and open with `O_TRUNC`,
+clearing setuid (and setgid on group-executable files) on the real file and in
+the stored mode unless both the caller and liveraid are root. `chown` re-reads
+the mode, since the underlying filesystem clears the bits there.
+`security.capability` is dropped by the underlying filesystem whenever the
+real file is written or truncated. On a kernel or libfuse without the
+capability the per-write lookup remains and the kernel clears the bits.
 
 ### Metadata
 
@@ -246,6 +285,9 @@ Directory fields: `dir|VPATH|MODE|UID|GID|MTIME_SEC|MTIME_NSEC`
 
 Symlink fields: `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID`
 
+- `VPATH` and `TARGET` are escaped so a name can never be mistaken for a field
+  or record delimiter: backslash is written as `\\`, `|` as `\p`, and newline
+  as `\n`.
 - `MODE` is the full `st_mode` value in octal (e.g. `100644` = regular file, `40755` = directory).
 - `UID` / `GID` are decimal owner and group IDs.
 - Directory records are written for directories that have been explicitly created
@@ -254,10 +296,7 @@ Symlink fields: `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID`
   are not recorded and report mode `0755`, uid/gid `0`, and epoch mtime.
 - Symlink records carry no drive or parity fields; `getattr` always reports
   `S_IFLNK | 0777` with `st_size` equal to `strlen(target)`.
-- Content files from older versions that omit the last three `file` fields
-  default to mode `100644`, uid `0`, gid `0` on load — backward compatible.
-- Old-format `# next_free_pos:` / `# free_extent:` global headers are silently
-  ignored on load; per-drive allocator state is derived from file records instead.
+- A record with missing fields is skipped on load.
 
 The `# crc32:` footer is the IEEE 802.3 CRC32 of everything before that line.
 A mismatch on load prints a warning to stderr but parsing continues.
@@ -288,8 +327,10 @@ liveraid/
 │   ├── test_hash.c     # lr_hash: insert/find/remove, growth, chain removal
 │   ├── test_list.c     # lr_list: insert/remove (head, tail, middle, sole)
 │   ├── test_state.c    # lr_state: file/dir CRUD, pos-index, drive selection
-│   ├── test_metadata.c # metadata_load/save: roundtrip, old format, allocator state
-│   └── test_config.c   # config_load: valid configs, error paths, defaults
+│   ├── test_metadata.c # metadata_load/save: roundtrip, short records, allocator state,
+│   │                   # name escaping, long records
+│   ├── test_config.c   # config_load: valid configs, error paths, defaults
+│   └── test_journal.c  # journal worker: flush drains; requests are not lost while busy
 └── src/
     ├── main.c          # Entry point: arg parse, rebuild dispatch,
     │                   # init sequence, SIGUSR1/USR2 handlers, fuse_main
@@ -306,10 +347,16 @@ liveraid/
     ├── lr_list.h/c     # Intrusive doubly-linked list
     ├── alloc.h/c       # Per-drive parity-position allocator (sorted free extents + high-water mark)
     ├── metadata.h/c    # Content-file load/save (atomic write, CRC32)
-    │                   # 11-field format with mode/uid/gid; backward-compat load
+    │                   # 11-field file records with mode/uid/gid; escaped names
     ├── fuse_ops.h/c    # FUSE3 high-level operation callbacks
-    │                   # lr_fh_t per-open struct (fd + vpath) in fi->fh
+    │                   # lr_fh_t per-open struct (fd + lr_file pointer) in fi->fh;
+    │                   # the pointer follows the file across renames, and a record
+    │                   # unlinked while open is freed on the last release
     │                   # lr_do_symlink / lr_readlink: symlink support
+    │                   # lr_getxattr / lr_listxattr / lr_setxattr / lr_removexattr:
+    │                   # delegated to the real file; directories use every
+    │                   # backing directory (dir_*xattr, make_backing_dir)
+    │                   # lr_init: FUSE_CAP_HANDLE_KILLPRIV_V2; drop_suid_sgid
     ├── parity.h/c      # Parity file I/O, ISA-L encode/recover wrappers,
     │                   # lr_alloc_vector, parity_update_position,
     │                   # parity_recover_block (multi-drive), parity_scrub
