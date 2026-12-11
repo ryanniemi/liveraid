@@ -23,9 +23,9 @@
 #  11. Control socket: scrub and scrub repair return 0 mismatches
 #  12. Position reuse: parity position freed by unlink is reused by next alloc
 #  13. chown: uid/gid on files and dirs, immediate + remount persistence
-#  14. Placement policies: mostfree, lfs, pfrd smoke test (8 files + parity clean)
-#  15. Symlinks: create, readlink, getattr S_IFLNK, readdir, persistence, unlink
-#  16. xattr: setxattr/getxattr/listxattr/removexattr on files, dirs, and symlinks
+#  14. Symlinks: create, readlink, getattr S_IFLNK, times, readdir, persistence, unlink
+#  15. xattr: setxattr/getxattr/listxattr/removexattr on files, dirs, and symlinks
+#  16. Placement policies: mostfree, lfs, pfrd smoke test (8 files + parity clean)
 #  17. Relocating growth: parity at a file's old positions is recomputed when it moves
 #  18. Open handle across rename: writes follow the renamed file, not its old name
 #  19. Special characters in names: '|', newline and backslash survive a remount
@@ -81,9 +81,35 @@
 #      elsewhere is refused; 250-byte names; no content file
 #  48. A drive that hangs (a FIFO in place of a real file): create, write,
 #      rename, stat and readdir go on while the drain waits on it
+#  49. drive_timeout: a call that hangs under the file table lock gives up
+#      after the limit and the drive is treated as missing (reads through
+#      parity, new files elsewhere) until the call finishes; fsync and
+#      unmount finish while the drain waits on a hung drive (exit status 2)
+#  50. statfs: drives that share a filesystem count it once; inodes reported
+#  51. Deletes and shrinks keep parity; rebuild restores mode and mtime, and
+#      flushes first; a new backing directory takes the directory's mode;
+#      chown drops setuid in the record; system.* xattrs on a symlink
+#  52. Under load: scrub, repair, a degraded read and a live rebuild while
+#      three writers churn files; their files intact and parity clean after;
+#      unmount during a scrub stops it, tells the client and exits
+#  53. utimens with UTIME_NOW/UTIME_OMIT on a directory without backing
+#      directories; a drive whose backing directory refuses a new file
+#  54. A data drive on a FUSE mount (a second liveraid): stopped, every call
+#      into it hangs and stat, listing, statfs, fsync, xattrs and new files
+#      wait drive_timeout at most; it answers again and is taken back;
+#      killed (every call fails) and then an empty mountpoint, its files
+#      are read through parity; unmount is quick
+#  55. Scale: 100,000 files in one directory (records added to the content
+#      file): mount, listing, stat, create, rename, delete and unmount stay
+#      within bounds; memory per file reported
+#  56. Writes that fail (a file size limit on a FUSE drive's daemon, EFBIG):
+#      a parity level whose writes keep failing is parked and the other
+#      recovers; a data write across the limit is cut short and one past it
+#      fails, parity clean; once the limit is lifted the write works, and the
+#      next mount rewrites the parked level
 #
 # Tests 1-9 use 4 drives + 2 parity levels + parity_threads=4.
-# Tests 10-48 use various configs as noted inline.
+# Tests 10-56 use various configs as noted inline.
 # Drives and parity are created under /tmp/lrt/ and wiped before each test.
 
 set -euo pipefail
@@ -92,8 +118,37 @@ MNT=/tmp/lrt/mount
 CONF=/tmp/lrt/liveraid.conf
 # Resolve the binary relative to the repo root (script lives in tests/)
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-BIN=$REPO/liveraid
-PASS=0; FAIL=0
+BIN=${LIVERAID_BIN:-$REPO/liveraid}     # another build: LIVERAID_BIN=/path
+PASS=0; FAIL=0; SKIP=0
+
+# A command that fails outside a check ends the run (set -e): say where, and
+# still stop the daemons, unmount and print the summary.
+SUMMARY_DONE=0
+on_err() { echo "  FAIL  run aborted at line $1: $2"; FAIL=$((FAIL+1)); }
+on_exit() {
+    [ "$SUMMARY_DONE" = 1 ] && return
+    inner_stop                          # section 54's drive, if it is up
+    fusermount3 -u $MNT 2>/dev/null || true
+    for p in $(lr_pids); do kill "$p" 2>/dev/null || true; done
+    echo ""
+    echo "========================================"
+    echo "  $PASS passed,  $FAIL failed,  $SKIP skipped  (run aborted)"
+    echo "========================================"
+}
+# Section 54's second liveraid (a FUSE data drive): resumed if stopped,
+# killed, and its mountpoint let go.  Harmless when it is not running.
+inner_pid=""
+inner_stop() {
+    if [ -n "$inner_pid" ]; then
+        kill -CONT "$inner_pid" 2>/dev/null || true
+        kill -9 "$inner_pid" 2>/dev/null || true
+        wait "$inner_pid" 2>/dev/null || true
+        inner_pid=""
+    fi
+    fusermount3 -u -z /tmp/lrt/inner/mnt 2>/dev/null || true
+}
+trap 'on_err $LINENO "$BASH_COMMAND"' ERR
+trap on_exit EXIT
 
 # Fixture: drive, parity, content and mount directories plus the main config.
 mkdir -p /tmp/lrt/d1 /tmp/lrt/d2 /tmp/lrt/d3 /tmp/lrt/d4 \
@@ -114,27 +169,51 @@ CONFEOF
 
 pass() { echo "  PASS  $1"; PASS=$((PASS+1)); }
 fail() { echo "  FAIL  $1: ${2:-}"; FAIL=$((FAIL+1)); }
+skip() { echo "  SKIP  $1"; SKIP=$((SKIP+1)); }
+
+# Is this suite's filesystem mounted at $MNT (not just anything under
+# /tmp/lrt)?
+is_mounted() { grep -q " $MNT fuse" /proc/mounts; }
 
 # The daemons this suite started: its own binary with a config under
 # /tmp/lrt, one PID per line.  Never `pidof liveraid` or `pkill liveraid`:
 # they would signal (or kill) any other array running on the machine.
-lr_pids() { pgrep -f -- "^$BIN -c /tmp/lrt/" || true; }
+lr_pids() { pgrep -f -- "^$BIN (-c )?/tmp/lrt/" || true; }
 
-# Check a repair/scrub result line for zero mismatches and zero errors.
-# Handles both signal format ("0 mismatches, 0 fixed, 0 read errors")
-# and socket format ("0 mismatches, fixed=0 errors=0").
+# fsync a file through the mount: lr_fsync drains all dirty parity before
+# returning, so no drain-timer sleep is needed.
+flush_parity() {
+    python3 -c "
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+" "$1"
+}
+
+# Send signal $1 (USR1 scrub, USR2 repair) to the daemon and wait, up to
+# 15 s, for one more log line matching $2: its result.  The daemon's signal
+# thread wakes the worker at once; the wait bounds a slow machine.
+signal_and_wait() {
+    local before; before=$(grep -cP "$2" /tmp/lrt/liveraid.log || true)
+    kill -"$1" $(lr_pids) 2>/dev/null || true
+    for _ in $(seq 1 150); do
+        [ "$(grep -cP "$2" /tmp/lrt/liveraid.log || true)" -gt "$before" ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+# Is a repair result line from the log (signal format) clean: positions
+# were checked, and none mismatched, was fixed or failed to read?
 check_clean_parity() {
-    local line="$1"
-    echo "$line" | grep -qP "0 mismatches" || return 1
-    echo "$line" | grep -qP "(0 fixed|fixed=0)" || return 1
-    echo "$line" | grep -qP "(0 read errors|errors=0)" || return 1
-    return 0
+    echo "$1" | grep -qP "^repair: [1-9]\d* positions checked, 0 mismatches, 0 fixed, 0 read errors$"
 }
 
 mount_fs() {
     $BIN -c $CONF -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
     sleep 1.5
-    if ! grep -q lrt /proc/mounts; then
+    if ! is_mounted; then
         echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
     fi
 }
@@ -160,9 +239,9 @@ wipe_data() {
 }
 
 # The bitmap file is kept at every save; with nothing out of date it is just
-# its 8-byte header and 4-byte checksum.
-bitmap_clean() { [ "$(stat -c %s "$1" 2>/dev/null)" = "12" ]; }
-bitmap_dirty() { [ "$(stat -c %s "$1" 2>/dev/null || echo 0)" -gt 12 ]; }
+# its 40-byte header (magic, word count, array ID) and 4-byte checksum.
+bitmap_clean() { [ "$(stat -c %s "$1" 2>/dev/null)" = "44" ]; }
+bitmap_dirty() { [ "$(stat -c %s "$1" 2>/dev/null || echo 0)" -gt 44 ]; }
 
 # Parity files start with a 4096-byte header.
 PHDR=4096
@@ -176,10 +255,9 @@ mount_fs
 for i in $(seq 1 20); do
     dd if=/dev/urandom of=$MNT/file${i}.bin bs=65536 count=3 2>/dev/null
 done
-sleep 11   # two drain cycles
+flush_parity $MNT/file1.bin
 
-kill -USR2 $(lr_pids)
-sleep 4
+signal_and_wait USR2 '^repair: \d+ positions checked' || true
 unmount_fs
 
 result=$(grep "repair:" /tmp/lrt/liveraid.log | tail -1 || true)
@@ -238,7 +316,7 @@ d1_files=$(ls /tmp/lrt/d1/*.txt 2>/dev/null | xargs -I{} basename {} || true)
 d2_files=$(ls /tmp/lrt/d2/*.txt 2>/dev/null | xargs -I{} basename {} || true)
 echo "  d1: $(echo $d1_files)   d2: $(echo $d2_files)"
 
-sleep 11   # parity drain
+flush_parity $MNT/f1.txt
 
 rm -f /tmp/lrt/d1/*.txt /tmp/lrt/d2/*.txt
 echo "  d1 and d2 wiped"
@@ -251,9 +329,9 @@ for f in $d1_files $d2_files; do
     if [ "$actual" = "$expected" ]; then echo "    $f: OK"
     else echo "    $f: FAIL got='$actual'"; all_ok=0; fi
 done
-[ "$all_ok" = "1" ] \
+[ "$all_ok" = "1" ] && [ -n "$d1_files" ] && [ -n "$d2_files" ] \
     && pass "2-drive failure: all files recovered from 2-level parity" \
-    || fail "2-drive failure" "some files not recovered"
+    || fail "2-drive failure" "some files not recovered, or none on d1 or d2"
 unmount_fs
 
 # ===================================================================
@@ -283,7 +361,9 @@ for f in $d2_files; do
     got=$(cat /tmp/lrt/d2/$f 2>/dev/null || echo "MISSING")
     [ "$got" = "rebuild file $num" ] || { echo "  d2/$f: got='$got'"; all_ok=0; }
 done
-[ "$all_ok" = "1" ] && pass "offline rebuild of d1 and d2" || fail "offline rebuild" "content mismatch"
+[ "$all_ok" = "1" ] && [ -n "$d1_files" ] && [ -n "$d2_files" ] \
+    && pass "offline rebuild of d1 and d2" \
+    || fail "offline rebuild" "content mismatch, or no file on d1 or d2"
 
 # ===================================================================
 echo ""
@@ -297,7 +377,7 @@ for i in 1 2 3 4 5; do printf "live file %d" "$i" > $MNT/live${i}.txt; done
 d1_files=$(ls /tmp/lrt/d1/live*.txt 2>/dev/null | xargs -I{} basename {} || true)
 echo "  d1 files: $d1_files"
 
-sleep 11   # parity drain
+flush_parity $MNT/live1.txt
 
 # Hold live5.txt open (it's on d1, second file there)
 exec 5< $MNT/live5.txt
@@ -350,28 +430,32 @@ CONFEOF
 
 $BIN -c /tmp/lrt/crash_recovery.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
 # Phase 1: write data without fsync, so dirty positions stay in the bitmap
 # until the timer drain (closing a file does not flush parity).  The background
-# worker saves the bitmap BEFORE draining it when save_interval_s (3s) elapses.
-# Sleep 4s: past the first 3s save+drain cycle, before the second (at 6s).
+# worker saves the bitmap BEFORE draining it when save_interval_s (3s) elapses;
+# the daemon is killed as soon as that bitmap is on disk, before the next
+# cycle (3 s later) saves it empty.
 exec 7> $MNT/crash_open.dat
 for i in $(seq 1 8); do
     dd if=/dev/urandom bs=65536 count=2 >&7 2>/dev/null
 done
 
-sleep 4   # > bitmap_interval=3; first timer fires at ~3s, saves bitmap BEFORE drain
-
 bitmap_path=/tmp/lrt/content/liveraid.content.bitmap
-bitmap_dirty "$bitmap_path" \
-    && pass "crash recovery: bitmap saved before drain (bitmap_interval=3)" \
-    || fail "crash recovery" "bitmap not present after 4s"
-
-# kill -9 while bitmap is on disk (before next 3s cycle overwrites with empty bitmap)
+saved=0
+for _ in $(seq 1 100); do
+    if bitmap_dirty "$bitmap_path"; then saved=1; break; fi
+    sleep 0.05
+done
+sleep 0.5      # the checkpoint goes on to take the positions out of the log
 kill -9 $(lr_pids) 2>/dev/null || true
+[ "$saved" = 1 ] \
+    && pass "crash recovery: bitmap saved before drain (bitmap_interval=3)" \
+    || fail "crash recovery" "no bitmap with dirty positions within 5 s"
+
 exec 7>&- 2>/dev/null || true   # close fd (daemon already dead, ignore errors)
 sleep 0.5
 fusermount3 -u $MNT 2>/dev/null || true   # detach orphaned FUSE endpoint
@@ -381,22 +465,30 @@ bitmap_dirty "$bitmap_path" \
     && pass "crash recovery: bitmap persists after kill -9" \
     || fail "crash recovery" "bitmap gone after kill -9"
 
-# Phase 2: remount with standard config, drain, repair
+# Phase 2: spoil the parity at the file's 16 positions (after the 4096-byte
+# header) in both parity files.  The checkpoint took those positions out of
+# the intent log, so only the bitmap says they are out of date: the drain
+# after the remount puts them right only if the bitmap is used.  A scrub
+# (read-only) then finds nothing.
+for pf in /tmp/lrt/parity1/liveraid.parity /tmp/lrt/parity2/liveraid.parity; do
+    dd if=/dev/urandom of=$pf bs=4096 seek=1 count=$((16 * 16)) conv=notrunc 2>/dev/null
+done
 > /tmp/lrt/liveraid.log
 mount_fs
-sleep 11   # drain dirty blocks loaded from bitmap
+flush_parity $MNT/crash_open.dat    # drains the positions loaded from the bitmap
 
-kill -USR2 $(lr_pids)
-sleep 4
+grep -q "restored the positions with out-of-date parity from the bitmap file" /tmp/lrt/liveraid.log \
+    && pass "crash recovery: the remount used the bitmap" \
+    || fail "crash recovery" "no bitmap restore in the log"
+
+signal_and_wait USR1 '^scrub: \d+ positions checked' || true
 unmount_fs
 
-result=$(grep "repair:" /tmp/lrt/liveraid.log | tail -1 || true)
+result=$(grep "^scrub: .* positions checked" /tmp/lrt/liveraid.log | tail -1 || true)
 echo "  $result"
-if [ -n "$result" ] && check_clean_parity "$result"; then
-    pass "crash recovery: parity clean after remount + drain"
-else
-    fail "crash recovery" "$result"
-fi
+echo "$result" | grep -qP "^scrub: (1[6-9]|[2-9]\d|\d{3,}) positions checked, 0 parity mismatches, 0 read errors$" \
+    && pass "crash recovery: parity spoiled at the bitmap's positions is right again after the drain" \
+    || fail "crash recovery" "$result"
 
 # Phase 3: verify pre-crash data is accessible (16 blocks × 64 KiB = 1 MiB)
 mount_fs
@@ -473,15 +565,29 @@ mode=$(stat -c '%a' $MNT/mdtest)
 
 touch -d "2024-06-01 00:00:00 UTC" $MNT/mdtest
 mtime_set=$(stat -c '%Y' $MNT/mdtest)
-unmount_fs; mount_fs
+[ "$mtime_set" = "1717200000" ] \
+    && pass "dir metadata: utimens sets the mtime" \
+    || fail "dir metadata" "mtime $mtime_set after touch, want 1717200000"
+unmount_fs
+
+# The content file holds the record, and the record (not the backing
+# directories, changed here behind the array's back) answers after the
+# remount.
+grep -q "^dir|/mdtest|40750|[0-9]*|[0-9]*|1717200000|0$" /tmp/lrt/content/liveraid.content \
+    && pass "dir metadata: record saved in the content file" \
+    || fail "dir metadata" "record: $(grep '^dir|/mdtest|' /tmp/lrt/content/liveraid.content)"
+for b in /tmp/lrt/d?/mdtest; do
+    [ -d "$b" ] && chmod 755 "$b" && touch -d "2001-01-01 UTC" "$b"
+done
+mount_fs
 
 mode=$(stat -c '%a' $MNT/mdtest)
 [ "$mode" = "750" ] && pass "dir metadata: chmod survives remount" || fail "dir metadata" "mode=$mode after remount"
 
 mtime_got=$(stat -c '%Y' $MNT/mdtest)
-[ "$mtime_set" = "$mtime_got" ] \
+[ "$mtime_got" = "1717200000" ] \
     && pass "dir metadata: utimens survives remount" \
-    || fail "dir metadata" "set=$mtime_set got=$mtime_got"
+    || fail "dir metadata" "mtime $mtime_got after remount, want 1717200000"
 unmount_fs
 
 # ===================================================================
@@ -491,7 +597,7 @@ wipe_data
 mount_fs
 
 for i in $(seq 1 5); do printf "scrub data %d" "$i" > $MNT/sd${i}.txt; done
-sleep 11  # drain parity
+flush_parity $MNT/sd1.txt
 
 ctrl=/tmp/lrt/content/liveraid.content.ctrl
 scrub_result=$(python3 -c "
@@ -507,7 +613,7 @@ while True:
 print(data.decode().strip())
 ")
 echo "  scrub: $scrub_result"
-echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+echo "$scrub_result" | grep -qP "^done [1-9]\d* 0 errors=0$" \
     && pass "socket scrub: 0 mismatches" \
     || fail "socket scrub" "$scrub_result"
 
@@ -524,7 +630,7 @@ while True:
 print(data.decode().strip())
 ")
 echo "  scrub repair: $repair_result"
-echo "$repair_result" | grep -qP "^done \d+ 0 fixed=0 errors=0$" \
+echo "$repair_result" | grep -qP "^done [1-9]\d* 0 fixed=0 errors=0$" \
     && pass "socket scrub repair: 0 mismatches, 0 fixed" \
     || fail "socket scrub repair" "$repair_result"
 unmount_fs
@@ -546,20 +652,22 @@ CONFEOF
 
 $BIN -c /tmp/lrt/single.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
-printf "x" > $MNT/pos_a.txt   # allocates 1 block at position 0 on d1
-rm $MNT/pos_a.txt              # frees position 0 back to d1 allocator (first-fit)
-printf "x" > $MNT/pos_b.txt   # should reuse position 0
+printf "x" > $MNT/pos_a.txt   # 1 block at position 0 on d1
+printf "x" > $MNT/pos_b.txt   # position 1
+rm $MNT/pos_a.txt              # frees position 0, below the high-water mark:
+printf "x" > $MNT/pos_c.txt   # the free list (first fit) gives it out again
 unmount_fs
 
-pos=$(grep "|/pos_b.txt|" /tmp/lrt/content/liveraid.content | cut -d'|' -f5)
-echo "  pos_b.txt at parity position $pos"
-[ "$pos" = "0" ] \
-    && pass "position reuse: freed position reused by next allocation" \
-    || fail "position reuse" "pos=$pos (expected 0)"
+pos_b=$(grep "|/pos_b.txt|" /tmp/lrt/content/liveraid.content | cut -d'|' -f5)
+pos_c=$(grep "|/pos_c.txt|" /tmp/lrt/content/liveraid.content | cut -d'|' -f5)
+echo "  pos_b.txt at parity position $pos_b, pos_c.txt at $pos_c"
+[ "$pos_b" = "1" ] && [ "$pos_c" = "0" ] \
+    && pass "position reuse: a position freed below the high-water mark is reused" \
+    || fail "position reuse" "pos_b=$pos_b pos_c=$pos_c (expected 1 and 0)"
 
 # ===================================================================
 echo ""
@@ -578,16 +686,18 @@ CONFEOF
 
 $BIN -c /tmp/lrt/chown_test.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
 myuid=$(id -u)
 mygid=$(id -g)
-# Use a secondary group if available; otherwise fall back to primary gid
+# A secondary group to change to; without one a chown changes nothing and
+# the checks below could not fail.
 alt_gid=$(id -G | tr ' ' '\n' | grep -v "^${mygid}$" | head -1 || true)
-[ -z "$alt_gid" ] && alt_gid=$mygid
-
+if [ -z "$alt_gid" ]; then
+    skip "chown: no secondary group to change to (6 checks)"
+else
 echo "chown_file.txt" > $MNT/chown_file.txt
 chown ${myuid}:${alt_gid} $MNT/chown_file.txt
 got_uid=$(stat -c '%u' $MNT/chown_file.txt)
@@ -604,11 +714,15 @@ got_gid=$(stat -c '%g' $MNT/chown_dir)
     && pass "chown dir: uid/gid set immediately" \
     || fail "chown dir" "uid=$got_uid gid=$got_gid (expected $myuid:$alt_gid)"
 
-# Remount and verify persistence
-fusermount3 -u $MNT; sleep 0.3
+# The records hold the new group; then remount and verify persistence.
+unmount_fs
+grep -q "^file|d1|/chown_file.txt|.*|${myuid}|${alt_gid}$" /tmp/lrt/content/liveraid.content \
+    && grep -q "^dir|/chown_dir|[0-7]*|${myuid}|${alt_gid}|" /tmp/lrt/content/liveraid.content \
+    && pass "chown: file and dir records saved with the new group" \
+    || fail "chown records" "$(grep 'chown_' /tmp/lrt/content/liveraid.content)"
 $BIN -c /tmp/lrt/chown_test.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: remount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
@@ -623,6 +737,7 @@ got_gid=$(stat -c '%g' $MNT/chown_dir)
 [ "$got_uid" = "$myuid" ] && [ "$got_gid" = "$alt_gid" ] \
     && pass "chown dir: uid/gid persists after remount" \
     || fail "chown dir remount" "uid=$got_uid gid=$got_gid (expected $myuid:$alt_gid)"
+fi
 
 unmount_fs
 
@@ -642,7 +757,7 @@ CONFEOF
 
 $BIN -c /tmp/lrt/symlink_test.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
@@ -671,6 +786,14 @@ mode=$(stat -c '%f' $MNT/link_to_file.txt)
     && pass "symlink: getattr S_IFLNK" \
     || fail "symlink: getattr S_IFLNK" "mode=$mode"
 
+# Only mtime is stored (to the nanosecond): atime and ctime report it too,
+# not 1970.
+read -r la lm lc <<< "$(stat -c '%.9X %.9Y %.9Z' $MNT/link_to_file.txt)"
+[ "$la" = "$lm" ] && [ "$lc" = "$lm" ] && [ "${lm%%.*}" -gt 1000000000 ] \
+    && [ "${lm#*.}" != "000000000" ] \
+    && pass "symlink: atime and ctime are its mtime, which has nanoseconds" \
+    || fail "symlink: times" "atime $la mtime $lm ctime $lc"
+
 # readdir lists the symlink
 ls $MNT | grep -q "link_to_file.txt" \
     && pass "symlink: readdir lists symlink" \
@@ -680,7 +803,7 @@ ls $MNT | grep -q "link_to_file.txt" \
 fusermount3 -u $MNT; sleep 0.3
 $BIN -c /tmp/lrt/symlink_test.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: remount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
@@ -726,7 +849,7 @@ CONFEOF
 
 $BIN -c /tmp/lrt/xattr_test.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
@@ -743,11 +866,7 @@ except OSError as e:
     print('SKIP: underlying fs has no xattr support:', e)
     sys.exit(1)
 " 2>&1; then
-    pass "xattr: skipped (underlying fs has no xattr support)"
-    pass "xattr: skipped (underlying fs has no xattr support)"
-    pass "xattr: skipped (underlying fs has no xattr support)"
-    pass "xattr: skipped (underlying fs has no xattr support)"
-    pass "xattr: skipped (underlying fs has no xattr support)"
+    skip "xattr: underlying fs has no xattr support (5 checks)"
 else
     echo "hello" > $MNT/xattr_file.txt
     mkdir -p $MNT/xattr_dir
@@ -829,7 +948,7 @@ EOF
 
     $BIN -c /tmp/lrt/pl_${placement}.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
     sleep 1.5
-    if ! grep -q lrt /proc/mounts; then
+    if ! is_mounted; then
         fail "placement $placement" "mount failed"; continue
     fi
 
@@ -842,9 +961,8 @@ EOF
     [ "$all_ok" = "1" ] && pass "placement $placement: 8 files written and read back" \
                          || fail "placement $placement" "file content mismatch"
 
-    sleep 11  # drain parity
-    kill -USR2 $(lr_pids) 2>/dev/null || true
-    sleep 4
+    flush_parity $MNT/pl1.txt
+    signal_and_wait USR2 '^repair: \d+ positions checked' || true
     unmount_fs
 
     result=$(grep "repair:" /tmp/lrt/liveraid.log | tail -1 || true)
@@ -872,7 +990,7 @@ CONFEOF
 mount_two() {
     $BIN -c /tmp/lrt/two.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
     sleep 1.5
-    if ! grep -q lrt /proc/mounts; then
+    if ! is_mounted; then
         echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
     fi
 }
@@ -890,17 +1008,6 @@ while True:
     if not chunk: break
     data += chunk
 print(data.decode().strip().splitlines()[-1])
-" "$1"
-}
-
-# fsync a file through the mount: lr_fsync drains all dirty parity before
-# returning, so no drain-timer sleep is needed.
-flush_parity() {
-    python3 -c "
-import os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
-os.fsync(fd)
-os.close(fd)
 " "$1"
 }
 
@@ -932,7 +1039,7 @@ flush_parity $MNT/f.bin
 
 scrub_result=$(ctrl_cmd scrub)
 echo "  scrub: $scrub_result"
-echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+echo "$scrub_result" | grep -qP "^done [1-9]\d* 0 errors=0$" \
     && pass "relocating growth: parity clean at vacated positions" \
     || fail "relocating growth" "$scrub_result"
 
@@ -975,11 +1082,12 @@ exec 3>&-
 # rebuild after close may not report anything busy.  (Overwrite: the files
 # are there, and a plain rebuild would leave them alone.)
 flush_parity $MNT/app.log.1           # parity current before rebuilding from it
+rm /tmp/lrt/d?/app.log.1              # so its contents below come from parity
 busy=0
 for d in d1 d2; do
     out=$(ctrl_cmd "rebuild-overwrite $d")
     echo "  rebuild $d: $out"
-    echo "$out" | grep -q "skipped=0" || busy=1
+    echo "$out" | grep -qP "^done [1-9]\d* 0 skipped=0$" || busy=1
 done
 [ "$busy" = "0" ] && pass "open handle: no file left busy after close" \
                   || fail "open handle" "file still marked open after close"
@@ -995,16 +1103,51 @@ dd if=/dev/urandom bs=65536 count=2 2>/dev/null >&4 || true
 exec 4>&-
 sleep 0.3
 [ "$(ls -A $MNT | sort | tr '\n' ' ')" = "app.log app.log.1 " ] \
-    && pass "open handle: unlinked-while-open file gone after close" \
+    && [ -z "$(ls /tmp/lrt/d?/gone.txt 2>/dev/null)" ] \
+    && pass "open handle: unlinked-while-open file gone after close, from every drive too" \
     || fail "open handle" "unexpected entries: $(ls -A $MNT | tr '\n' ' ')"
+
+# The name goes at once, not at the last close (libfuse's .fuse_hidden
+# rename is taken as the unlink), the handle keeps working, and the
+# directory that held the file can be removed while it is still open
+# (libfuse then passes the handle's calls no path).
+mkdir $MNT/held
+if python3 -c "
+import os, sys
+mnt = sys.argv[1]
+fd = os.open(mnt + '/held/f', os.O_CREAT | os.O_RDWR, 0o644)
+os.write(fd, b'abc')
+os.unlink(mnt + '/held/f')
+assert os.listdir(mnt + '/held') == [], os.listdir(mnt + '/held')
+os.rmdir(mnt + '/held')
+assert not os.path.exists(mnt + '/held')
+os.write(fd, b'def')
+assert os.pread(fd, 6, 0) == b'abcdef'
+os.ftruncate(fd, 2)
+assert os.fstat(fd).st_size == 2
+os.close(fd)
+try:
+    os.close(os.open(mnt + '/.fuse_hidden0000000100000002', os.O_CREAT | os.O_WRONLY, 0o644))
+    sys.exit('a hidden-form name was created')
+except PermissionError:
+    pass
+" "$MNT" 2>&1 | sed 's/^/  /'; [ "${PIPESTATUS[0]}" = "0" ]; then
+    pass "open handle: unlink of an open file removes its name at once"
+else
+    fail "open handle" "unlink while open (see above)"
+fi
 
 flush_parity $MNT/app.log
 scrub_result=$(ctrl_cmd scrub)
 echo "  scrub: $scrub_result"
-echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+echo "$scrub_result" | grep -qP "^done [1-9]\d* 0 errors=0$" \
     && pass "open handle: parity clean" \
     || fail "open handle" "$scrub_result"
 unmount_fs
+! grep -q 'fuse_hidden' /tmp/lrt/content/liveraid.content \
+    && [ -z "$(find /tmp/lrt/d? -name '.fuse_hidden*' 2>/dev/null)" ] \
+    && pass "open handle: no hidden file left in the content file or on a drive" \
+    || fail "open handle" "hidden file left behind"
 
 s_old=$(content_size /app.log.1); s_new=$(content_size /app.log)
 [ "$s_old" = "23" ] && [ "$s_new" = "4" ] \
@@ -1121,7 +1264,7 @@ dups=$(grep -cE '^(file\|[^|]*|symlink)\|/(f1\.txt|l2)\|' /tmp/lrt/content/liver
 
 scrub_result=$(ctrl_cmd scrub)
 echo "  scrub: $scrub_result"
-echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+echo "$scrub_result" | grep -qP "^done [1-9]\d* 0 errors=0$" \
     && pass "rename over: parity clean after remount" \
     || fail "rename over" "$scrub_result"
 unmount_fs
@@ -1208,7 +1351,7 @@ except OSError:
 finally:
     os.remove(p)
 " 2>/dev/null; then
-    echo "  SKIP  underlying filesystem has no user xattr support"
+    skip "xattr: underlying filesystem has no user xattr support"
 else
     # The attribute is set while the directory exists on one drive only; two
     # round-robin creates then give it a backing directory on both drives.
@@ -1381,7 +1524,7 @@ flush_parity $MNT/tc.bin
 
 scrub_result=$(ctrl_cmd scrub)
 echo "  scrub: $scrub_result"
-echo "$scrub_result" | grep -qP "^done \d+ 0 errors=0$" \
+echo "$scrub_result" | grep -qP "^done [1-9]\d* 0 errors=0$" \
     && pass "O_TRUNC open: parity clean after the file shrank" \
     || fail "O_TRUNC open" "$scrub_result"
 
@@ -1403,7 +1546,7 @@ echo "=== Writes do not each cost a getxattr round trip ==="
 wipe_data
 $BIN -c /tmp/lrt/two.conf -d $MNT >/tmp/lrt/fuse_debug.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/fuse_debug.log; exit 1
 fi
 dd if=/dev/zero of=$MNT/w.bin bs=4k count=200 2>/dev/null
@@ -1424,7 +1567,7 @@ wipe_data
 # the filesystem is mounted.
 $BIN -c /tmp/lrt/two.conf $MNT >>/tmp/lrt/liveraid.log 2>&1
 sleep 1
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: background mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
@@ -1556,7 +1699,7 @@ unmount_fs
 sed 's|^data d2 .*|&\ndata d3 /tmp/lrt/d3|' /tmp/lrt/two.conf > /tmp/lrt/three.conf
 $BIN -c /tmp/lrt/three.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
-if ! grep -q lrt /proc/mounts; then
+if ! is_mounted; then
     echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
 fi
 
@@ -1645,7 +1788,8 @@ echo "$out" | grep -q "^fail /F parity not current at block 1$" && [ ! -e $realF
 mv /tmp/lrt/F.gone $realF
 out=$($BIN rebuild -c /tmp/lrt/two.conf -d $driveG -o 2>&1 || true)
 echo "$out" | grep -q "^fail /G parity not current at block 1$" \
-    && cmp -s $realG /tmp/lrt/G.orig && [ -z "$(ls /tmp/lrt/$driveG | grep -v '^G$')" ] \
+    && cmp -s $realG /tmp/lrt/G.orig \
+    && [ -z "$(ls -A /tmp/lrt/$driveG | grep -v '^G$' | grep -v '^\.liveraid-drive$')" ] \
     && pass "missing drive: a failed rebuild leaves the existing file untouched" \
     || fail "missing drive" "rebuild of $driveG said: $(echo "$out" | tr '\n' ';')"
 # Without -o a file that is present is not touched at all.
@@ -1666,6 +1810,7 @@ echo "  scrub after the drive returned: $scrub_result"
 mv $realF /tmp/lrt/F.gone
 dd if=/dev/urandom of=$MNT/G bs=65536 count=1 seek=2 conv=notrunc 2>/dev/null
 flush_parity $MNT/G
+cp $MNT/G /tmp/lrt/G.orig
 unmount_fs
 bitmap_dirty /tmp/lrt/content/liveraid.content.bitmap \
     && pass "missing drive: stale positions are saved at unmount" \
@@ -1677,6 +1822,15 @@ echo "$out" | grep -q "parity is not current at pos 2" \
     || fail "missing drive" "offline rebuild said: $(echo "$out" | tr '\n' ';')"
 
 mv /tmp/lrt/F.gone $realF
+# With F back, the offline rebuild of G's drive, told to overwrite, also stops
+# at the stale position, and leaves the G that is there as it was (it builds
+# into a temporary name, which it removes).
+out=$($BIN rebuild -c /tmp/lrt/two.conf -d $driveG -o 2>&1 || true)
+echo "$out" | grep -q "parity is not current at pos 2" \
+    && echo "$out" | grep -q "FAIL /G" && cmp -s $realG /tmp/lrt/G.orig \
+    && [ -z "$(ls -A /tmp/lrt/$driveG | grep -v '^G$' | grep -v '^\.liveraid-drive$')" ] \
+    && pass "missing drive: a failed offline rebuild leaves the existing file untouched" \
+    || fail "missing drive" "offline rebuild of $driveG said: $(echo "$out" | tr '\n' ';'); $(ls -A /tmp/lrt/$driveG | tr '\n' ' ')"
 mount_two
 flush_parity $MNT/G
 scrub_result=$(ctrl_cmd scrub)
@@ -1705,7 +1859,7 @@ try_mount() {
     timeout 10 $BIN -c $conf -f $MNT 2>&1 &
     local pid=$!
     sleep 1.5
-    if grep -q lrt /proc/mounts; then
+    if is_mounted; then
         fusermount3 -u $MNT 2>/dev/null || true
         wait $pid 2>/dev/null || true
         return 0
@@ -1837,7 +1991,7 @@ rm -f /tmp/lrt/one.before
 echo two > $MNT/two.txt
 fusermount3 -u $MNT
 $BIN -c /tmp/lrt/two.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
-for i in $(seq 1 50); do grep -q lrt /proc/mounts && break; sleep 0.1; done
+for i in $(seq 1 50); do is_mounted && break; sleep 0.1; done
 sleep 0.3
 [ "$(cat $MNT/one.txt 2>/dev/null)" = "one" ] && [ "$(cat $MNT/two.txt 2>/dev/null)" = "two" ] \
     && [ "$(lr_pids | wc -l)" = "1" ] \
@@ -1902,7 +2056,7 @@ echo four > $MNT/four.txt
 kill -TERM $(lr_pids)
 gone=0
 for i in $(seq 1 50); do [ -n "$(lr_pids)" ] || { gone=1; break; }; sleep 0.1; done
-[ "$gone" = "1" ] && ! grep -q lrt /proc/mounts \
+[ "$gone" = "1" ] && ! is_mounted \
     && grep -q "^file|[^|]*|/four.txt|" $CONTENT && [ ! -e $CONTENT.log ] \
     && pass "signals: SIGTERM unmounts and saves" \
     || fail "signals" "after SIGTERM: gone=$gone, content has four.txt: $(grep -c four.txt $CONTENT)"
@@ -2367,7 +2521,7 @@ out=$($BIN -c /tmp/lrt/two.conf --help 2>&1) && rc=0 || rc=$?
 # strict umask of its own, which must not narrow the caller's modes.
 (umask 077; exec $BIN -c /tmp/lrt/two.conf -f >>/tmp/lrt/liveraid.log 2>&1) &
 sleep 1.5
-grep -q lrt /proc/mounts \
+is_mounted \
     && pass "mountpoint: taken from the config when none is given" \
     || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
 grep -q "^name: d1$" /tmp/lrt/d1/.liveraid-drive && grep -q "^name: d2$" /tmp/lrt/d2/.liveraid-drive \
@@ -2390,6 +2544,15 @@ flush_parity $MNT/m2.bin
 unmount_fs
 drv1=$(basename $(dirname $(ls /tmp/lrt/d*/m1.bin)))
 drv2=$([ "$drv1" = "d1" ] && echo d2 || echo d1)
+
+# As mount.fuse3 runs it for an fstab line of type fuse.liveraid:
+# `liveraid CONFIG MOUNTPOINT -o OPTIONS`, with no -c.
+$BIN /tmp/lrt/two.conf $MNT -f -o noatime >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+is_mounted && cmp -s $MNT/m1.bin /tmp/lrt/m1.orig \
+    && pass "mount.fuse3 form: CONFIG MOUNTPOINT with no -c mounts the array" \
+    || fail "mount.fuse3 form" "$(tail -3 /tmp/lrt/liveraid.log)"
+unmount_fs
 
 # Two disks mounted at each other's places.
 sed 's|^data d1 /tmp/lrt/d1$|data d1 /tmp/lrt/d2|; t; s|^data d2 /tmp/lrt/d2$|data d2 /tmp/lrt/d1|' \
@@ -2513,7 +2676,7 @@ print(data.decode().strip().splitlines()[-1])
 mount_one() {
     $BIN -c /tmp/lrt/one.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
     sleep 1.5
-    if ! grep -q lrt /proc/mounts; then
+    if ! is_mounted; then
         echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
     fi
 }
@@ -2700,7 +2863,7 @@ CONFEOF
 mount_pos() {
     $BIN -c /tmp/lrt/pos.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
     sleep 1.5
-    if ! grep -q lrt /proc/mounts; then
+    if ! is_mounted; then
         echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
     fi
 }
@@ -2785,7 +2948,7 @@ mount_jrn() {
     $BIN -c /tmp/lrt/jrn.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
     jrn_pid=$!
     sleep 1.5
-    if ! grep -q lrt /proc/mounts; then
+    if ! is_mounted; then
         echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
     fi
 }
@@ -2798,7 +2961,7 @@ unmount_jrn() {
 
 mount_jrn
 out=$(ctrl_cmd status)
-[ "$out" = "status levels=1 valid=1 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- parity_full=0" ] \
+[ "$out" = "status levels=1 valid=1 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- hung=- busy=- scrub=0 scrub_pos=- parity_full=0" ] \
     && pass "status: an idle array with every level in use" \
     || fail "status" "said '$out'"
 
@@ -2871,7 +3034,7 @@ CONFEOF
 $BIN -c /tmp/lrt/rb.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 rb_pid=$!
 sleep 1.5
-grep -q lrt /proc/mounts || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
+is_mounted || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
 
 # Many files with long names (each reply line is long, so a client that
 # does not read soon holds up the rebuild), and one whose name is 250 bytes.
@@ -2931,17 +3094,37 @@ out=$($BIN rebuild -c /tmp/lrt/rb2.conf -d d1 2>&1) || rb_rc=$?
     && pass "rebuild: refused when the config has the drive at another directory" \
     || fail "moved drive" "rc $rb_rc: $out"
 
-# A 250-byte name is rebuilt, live and offline.
+# A 250-byte name is rebuilt, live and offline; so is a sparse file, which
+# comes back sparse (4 MiB long, one 64 KiB block of data, the last block
+# a hole).
+truncate -s 4M $MNT/sparse
+printf 'data' | dd of=$MNT/sparse bs=1 seek=1000000 conv=notrunc 2>/dev/null
+flush_parity $MNT/sparse
+sparsedrv=d1; [ -f /tmp/lrt/d2/sparse ] && sparsedrv=d2
+cp /tmp/lrt/$sparsedrv/sparse /tmp/lrt/sparse.orig
+sparse_ok() {
+    local f=/tmp/lrt/$sparsedrv/sparse
+    cmp -s $f /tmp/lrt/sparse.orig && [ "$(stat -c %s $f)" = 4194304 ] \
+        && [ "$(du -k $f | cut -f1)" -lt 512 ]
+}
 cp /tmp/lrt/$longdrv/$long /tmp/lrt/long.orig
 rm /tmp/lrt/$longdrv/$long
 $BIN rebuild -c /tmp/lrt/rb.conf -d $longdrv >/dev/null 2>&1 && cmp -s /tmp/lrt/$longdrv/$long /tmp/lrt/long.orig \
     && pass "rebuild: a file with a 250-byte name (live)" \
     || fail "long name live" "$(tail -3 /tmp/lrt/liveraid.log)"
+rm /tmp/lrt/$sparsedrv/sparse
+$BIN rebuild -c /tmp/lrt/rb.conf -d $sparsedrv >/dev/null 2>&1 && sparse_ok \
+    && pass "rebuild: a sparse file comes back sparse (live)" \
+    || fail "sparse live" "$(du -k /tmp/lrt/$sparsedrv/sparse 2>&1)"
 fusermount3 -u $MNT; wait $rb_pid || true
 rm /tmp/lrt/$longdrv/$long
 out=$($BIN rebuild -c /tmp/lrt/rb.conf -d $longdrv 2>&1) && cmp -s /tmp/lrt/$longdrv/$long /tmp/lrt/long.orig \
     && pass "rebuild: a file with a 250-byte name (offline)" \
     || fail "long name offline" "$out"
+rm /tmp/lrt/$sparsedrv/sparse
+out=$($BIN rebuild -c /tmp/lrt/rb.conf -d $sparsedrv 2>&1) && sparse_ok \
+    && pass "rebuild: a sparse file comes back sparse (offline)" \
+    || fail "sparse offline" "$out; $(du -k /tmp/lrt/$sparsedrv/sparse 2>&1)"
 
 # An offline rebuild of an array that has no content file does nothing.
 sed 's|liveraid.content$|none.content|' /tmp/lrt/rb.conf > /tmp/lrt/rb3.conf
@@ -2951,7 +3134,7 @@ out=$($BIN rebuild -c /tmp/lrt/rb3.conf -d d1 2>&1) || rb_rc=$?
     && pass "rebuild: refused when there is no content file" \
     || fail "no content" "rc $rb_rc: $out"
 rm -rf /tmp/lrt/rb.conf /tmp/lrt/rb2.conf /tmp/lrt/rb3.conf /tmp/lrt/rb.list /tmp/lrt/rb.save \
-       /tmp/lrt/long.orig /tmp/lrt/d3 /tmp/lrt/content/none.content*
+       /tmp/lrt/long.orig /tmp/lrt/sparse.orig /tmp/lrt/d3 /tmp/lrt/content/none.content*
 
 # ===================================================================
 echo ""
@@ -3021,7 +3204,895 @@ unmount_fs
 
 # ===================================================================
 echo ""
+echo "=== drive_timeout: a hung drive is treated as missing until it answers ==="
+wipe_data
+mkdir -p /tmp/lrt/d1 /tmp/lrt/d2 /tmp/lrt/d3 /tmp/lrt/d4   # an earlier section removes d3
+cp $CONF /tmp/lrt/dt.conf
+echo "drive_timeout 2" >> /tmp/lrt/dt.conf
+$BIN -c /tmp/lrt/dt.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+dt_pid=$!
+sleep 1.5
+
+# Round robin over four drives: dt.1 and dt.5 share a drive.
+for i in 1 2 3 4 5; do
+    dd if=/dev/urandom of=$MNT/dt.$i bs=65536 count=2 2>/dev/null
+done
+flush_parity $MNT/dt.5
+r1=$(ls /tmp/lrt/d[1-4]/dt.1); r5=$(ls /tmp/lrt/d[1-4]/dt.5)
+hung_dir=$(dirname "$r1")
+cp "$r1" /tmp/lrt/dt.1.orig; cp "$r5" /tmp/lrt/dt.5.orig
+
+# dt.1's real file becomes a FIFO.  Opening it to write waits for a reader:
+# a truncating open of dt.1 does so under the file table lock, as a call
+# into a drive that hangs would.
+rm "$r1"; mkfifo "$r1"; ln "$r1" /tmp/lrt/dt.fifo
+t0=$(date +%s.%N)
+( rc=0; sh -c ": > $MNT/dt.1" 2>/tmp/lrt/dt.err || rc=$?; echo $rc > /tmp/lrt/dt.rc ) &
+trunc_job=$!
+sleep 0.5
+touch $MNT/dt.new
+t_touch=$(echo "$(date +%s.%N) - $t0" | bc)
+for _ in $(seq 1 60); do [ -s /tmp/lrt/dt.rc ] && break; sleep 0.1; done
+t_trunc=$(echo "$(date +%s.%N) - $t0" | bc)
+grep -q "Input/output error" /tmp/lrt/dt.err \
+    && grep -q "drive '.*' did not finish the open of .*dt.1 within 2 s" /tmp/lrt/liveraid.log \
+    && [ "$(echo "$t_touch < 5" | bc)" = 1 ] && [ "$(echo "$t_trunc < 5" | bc)" = 1 ] \
+    && pass "drive_timeout: a call that hangs under the lock gives up (EIO) after 2 s; a create meanwhile waits at most that long" \
+    || fail "drive_timeout give up" "touch ${t_touch}s, truncate ${t_trunc}s: $(cat /tmp/lrt/dt.err 2>/dev/null)"
+
+# While hung: status names the drive; dt.5 (same drive) is read through
+# parity; a new file goes elsewhere.
+hung_name=$(basename "$hung_dir")
+dt_status=$(ctrl_cmd status)
+echo "$dt_status" | grep -Eq " absent=([^ ]*,)?$hung_name(,[^ ]*)? hung=$hung_name busy=- " \
+    && cmp -s $MNT/dt.5 /tmp/lrt/dt.5.orig \
+    && echo x > $MNT/dt.6 && [ ! -e "$hung_dir/dt.6" ] \
+    && pass "drive_timeout: while hung, status names it, its files are read through parity and new files go elsewhere" \
+    || fail "drive_timeout hung" "$dt_status; $(tail -3 /tmp/lrt/liveraid.log)"
+
+# The drive answers (the FIFO gets a reader): the late open is closed, and
+# the drive is used again.
+timeout 5 cat /tmp/lrt/dt.fifo >/dev/null || true
+wait $trunc_job 2>/dev/null || true
+back=0
+for _ in $(seq 1 50); do
+    if grep -q "answers again" /tmp/lrt/liveraid.log; then back=1; break; fi
+    sleep 0.1
+done
+rm -f "$r1" /tmp/lrt/dt.fifo; mv /tmp/lrt/dt.1.orig "$r1"
+[ "$back" = 1 ] && cmp -s $MNT/dt.1 "$r1" \
+    && pass "drive_timeout: once the call finishes the drive is back" \
+    || fail "drive_timeout back" "$(tail -3 /tmp/lrt/liveraid.log)"
+
+# fsync and unmount while the drain waits on a hung drive: dt.2 and dt.6
+# need a block from dt.1's drive, which is a FIFO again.
+r1=$(ls /tmp/lrt/d[1-4]/dt.1)
+rm "$r1"; mkfifo "$r1"
+dd if=/dev/urandom of=$MNT/dt.2 bs=65536 count=2 conv=notrunc 2>/dev/null
+t0=$(date +%s.%N)
+flush_parity $MNT/dt.2
+t_fsync=$(echo "$(date +%s.%N) - $t0" | bc)
+fusermount3 -u $MNT
+dt_rc=0
+for _ in $(seq 1 100); do kill -0 $dt_pid 2>/dev/null || break; sleep 0.1; done
+if kill -0 $dt_pid 2>/dev/null; then
+    dt_rc=hung
+    timeout 3 cat "$r1" >/dev/null || true
+fi
+wait $dt_pid || dt_rc=$?
+[ "$(echo "$t_fsync < 8" | bc)" = 1 ] && [ "$dt_rc" = 2 ] \
+    && grep -q "positions" /tmp/lrt/liveraid.log \
+    && pass "drive_timeout: fsync and unmount finish while the drain waits on a hung drive (exit 2)" \
+    || fail "drive_timeout unmount" "fsync ${t_fsync}s, exit $dt_rc"
+rm -f "$r1" /tmp/lrt/dt.conf /tmp/lrt/dt.err /tmp/lrt/dt.rc /tmp/lrt/dt.5.orig
+
+# ===================================================================
+echo ""
+echo "=== statfs: one filesystem counts once ==="
+wipe_data
+mkdir -p /tmp/lrt/d1 /tmp/lrt/d2 /tmp/lrt/d3 /tmp/lrt/d4
+mount_fs
+# All four drive directories are on the filesystem under /tmp/lrt.
+mnt_bytes=$(stat -f -c '%b %S' $MNT | awk '{print $1 * $2}')
+one_bytes=$(stat -f -c '%b %S' /tmp/lrt/d1 | awk '{print $1 * $2}')
+mnt_inodes=$(stat -f -c '%c' $MNT)
+one_inodes=$(stat -f -c '%c' /tmp/lrt/d1)
+[ "$mnt_bytes" = "$one_bytes" ] && [ "$mnt_inodes" = "$one_inodes" ] \
+    && pass "statfs: four drives on one filesystem report it once, inodes included" \
+    || fail "statfs" "mount $mnt_bytes bytes $mnt_inodes inodes, filesystem $one_bytes bytes $one_inodes inodes"
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== Deletes and shrinks keep parity; rebuild restores metadata ==="
+wipe_data
+mount_two
+
+# Round-robin over two drives: k1 and k3 on one, k2 and k4 on the other,
+# four blocks each (k1, k2 at positions 0-3; k3, k4 at 4-7).
+for f in k1 k2 k3 k4; do
+    dd if=/dev/urandom of=$MNT/$f.bin bs=65536 count=4 2>/dev/null
+done
+flush_parity $MNT/k4.bin
+cp $MNT/k4.bin /tmp/lrt/k4.orig
+k4drv=$(basename $(dirname $(ls /tmp/lrt/d?/k4.bin)))
+
+# A delete, a shrink to a block boundary and one into the middle of a
+# block: each frees positions whose parity still describes the old data
+# until it is recomputed.
+rm $MNT/k1.bin
+truncate -s 131072 $MNT/k2.bin
+truncate -s 100000 $MNT/k3.bin
+flush_parity $MNT/k4.bin
+out=$(ctrl_cmd scrub)
+echo "  scrub: $out"
+echo "$out" | grep -qP "^done [1-9]\d* 0 errors=0$" \
+    && pass "deletes and shrinks: parity clean afterwards" \
+    || fail "deletes and shrinks" "$out"
+
+# k4's drive lost: its blocks come back from parity, which covers k3's
+# shortened last block and the positions k1 and k3 gave up.
+mv /tmp/lrt/$k4drv/k4.bin /tmp/lrt/k4.moved
+cmp -s $MNT/k4.bin /tmp/lrt/k4.orig \
+    && pass "deletes and shrinks: a file beside them reads right through parity" \
+    || fail "deletes and shrinks" "degraded read of k4 differs"
+mv /tmp/lrt/k4.moved /tmp/lrt/$k4drv/k4.bin
+
+# A rebuild gives the file back its mode and mtime from the record.
+chmod 640 $MNT/k4.bin
+touch -d "2020-02-02 00:00:00 UTC" $MNT/k4.bin
+flush_parity $MNT/k4.bin
+rm /tmp/lrt/$k4drv/k4.bin
+out=$(ctrl_cmd "rebuild $k4drv")
+echo "  rebuild $k4drv: $out"
+echo "$out" | grep -qP "^done 1 0 skipped=\d+$" \
+    && cmp -s /tmp/lrt/$k4drv/k4.bin /tmp/lrt/k4.orig \
+    && [ "$(stat -c '%a %Y' /tmp/lrt/$k4drv/k4.bin)" = "640 1580601600" ] \
+    && pass "rebuild: contents, mode and mtime restored" \
+    || fail "rebuild metadata" "$out; real file $(stat -c '%a %Y' /tmp/lrt/$k4drv/k4.bin 2>&1)"
+
+# A rebuild straight after a write, with no fsync or wait: the rebuild's
+# own flush makes parity current first, or it would refuse the file.
+dd if=/dev/urandom of=$MNT/quick.bin bs=65536 count=3 2>/dev/null
+cp $MNT/quick.bin /tmp/lrt/quick.orig
+qdrv=$(basename $(dirname $(ls /tmp/lrt/d?/quick.bin)))
+out=$(ctrl_cmd "rebuild-overwrite $qdrv")
+echo "  rebuild-overwrite $qdrv: $out"
+echo "$out" | grep -qP "^done [1-9]\d* 0 skipped=0$" \
+    && cmp -s /tmp/lrt/$qdrv/quick.bin /tmp/lrt/quick.orig \
+    && pass "rebuild: a file written just before is rebuilt (the rebuild flushes first)" \
+    || fail "rebuild after write" "$out"
+
+# A directory's mode reaches the backing directory made later on the other
+# drive (round-robin puts the two files on different drives).
+mkdir $MNT/bd
+chmod 750 $MNT/bd
+echo 1 > $MNT/bd/one; echo 2 > $MNT/bd/two
+[ "$(stat -c %a /tmp/lrt/d1/bd)" = "750" ] && [ "$(stat -c %a /tmp/lrt/d2/bd)" = "750" ] \
+    && pass "directories: a new backing directory takes the directory's mode" \
+    || fail "backing dir mode" "d1 $(stat -c %a /tmp/lrt/d1/bd 2>&1), d2 $(stat -c %a /tmp/lrt/d2/bd 2>&1)"
+
+# A change of group clears setuid on the real file, and the record follows.
+k_gid=$(id -G | tr ' ' '\n' | grep -v "^$(id -g)$" | head -1 || true)
+if [ -n "$k_gid" ]; then
+    chmod 4755 $MNT/k2.bin
+    chgrp "$k_gid" $MNT/k2.bin
+fi
+
+# Symlink xattrs in a namespace the kernel passes on (user.* it refuses on
+# symlinks itself): liveraid's own symlink branches answer.
+ln -s /k4.bin $MNT/klink
+if python3 -c "
+import errno, os, sys
+p = sys.argv[1]
+try:
+    os.setxattr(p, 'system.lrtest', b'x', follow_symlinks=False)
+    sys.exit('setxattr succeeded')
+except OSError as e:
+    assert e.errno == errno.EOPNOTSUPP, e
+try:
+    os.getxattr(p, 'system.lrtest', follow_symlinks=False)
+    sys.exit('getxattr succeeded')
+except OSError as e:
+    assert e.errno == errno.ENODATA, e
+try:
+    os.removexattr(p, 'system.lrtest', follow_symlinks=False)
+    sys.exit('removexattr succeeded')
+except OSError as e:
+    assert e.errno == errno.EOPNOTSUPP, e
+" "$MNT/klink" 2>&1 | sed 's/^/  /'; [ "${PIPESTATUS[0]}" = "0" ]; then
+    pass "symlink xattr: system.* reaches liveraid: set and remove refused, get finds nothing"
+else
+    fail "symlink xattr" "(see above)"
+fi
+
+# scrub-stop with nothing to stop.
+out=$(ctrl_cmd scrub-stop)
+[ "$out" = "error no scrub is running" ] \
+    && pass "scrub-stop: refused when no scrub runs" \
+    || fail "scrub-stop" "$out"
+unmount_fs
+
+# The record keeps the mode and mtime set through the mount.
+grep -q "^file|[^|]*|/k4.bin|262144|[0-9]*|4|1580601600|0|100640|" /tmp/lrt/content/liveraid.content \
+    && pass "file metadata: mode and mtime saved in the record" \
+    || fail "file metadata" "$(grep '/k4.bin|' /tmp/lrt/content/liveraid.content)"
+if [ -n "$k_gid" ]; then
+    grep -q "^file|[^|]*|/k2.bin|.*|100755|[0-9]*|$k_gid$" /tmp/lrt/content/liveraid.content \
+        && pass "chown: the record drops setuid as the real file does" \
+        || fail "chown setuid" "$(grep '/k2.bin|' /tmp/lrt/content/liveraid.content)"
+else
+    skip "chown setuid: no secondary group to change to"
+fi
+rm -f /tmp/lrt/k4.orig /tmp/lrt/quick.orig
+
+# ===================================================================
+echo ""
+echo "=== Under load: scrub, repair, degraded read, rebuild, unmount ==="
+wipe_data
+cat > /tmp/lrt/load.conf << 'CONFEOF'
+data d1 /tmp/lrt/d1
+data d2 /tmp/lrt/d2
+parity 1 /tmp/lrt/parity1/liveraid.parity
+parity 2 /tmp/lrt/parity2/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+placement roundrobin
+parity_threads 4
+CONFEOF
+
+# Writers: three threads create, overwrite in place, truncate, rename and
+# delete files in directories of their own (fsync now and then) until the
+# stop file appears, then read every file they kept back through the mount
+# and compare it with what they wrote.
+cat > /tmp/lrt/load_writers.py << 'PYEOF'
+import os, random, sys, threading
+mnt, stopfile, outfile = sys.argv[1], sys.argv[2], sys.argv[3]
+BS = 65536
+lock = threading.Lock()
+errors, ops = [], [0]
+
+def write_all(fd, data, off):
+    done = 0
+    while done < len(data):
+        done += os.pwrite(fd, data[done:], off + done)
+
+def churn(tid):
+    rnd = random.Random(tid)
+    d = os.path.join(mnt, 'w%d' % tid)
+    os.mkdir(d)
+    files, n = {}, 0
+    try:
+        while not os.path.exists(stopfile):
+            op = rnd.random()
+            if op < 0.35 or not files:
+                name = 'f%d' % n; n += 1
+                data = bytearray(rnd.randbytes(rnd.randint(0, 6 * BS)))
+                fd = os.open(os.path.join(d, name),
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                write_all(fd, data, 0)
+                if rnd.random() < 0.5:
+                    os.fsync(fd)
+                os.close(fd)
+                files[name] = data
+            elif op < 0.6:
+                name = rnd.choice(list(files)); data = files[name]
+                off = rnd.randint(0, len(data) + BS)
+                chunk = rnd.randbytes(rnd.randint(1, 2 * BS))
+                fd = os.open(os.path.join(d, name), os.O_WRONLY)
+                write_all(fd, chunk, off)
+                if rnd.random() < 0.3:
+                    os.fsync(fd)
+                os.close(fd)
+                if off > len(data):
+                    data.extend(bytes(off - len(data)))
+                data[off:off + len(chunk)] = chunk
+            elif op < 0.75:
+                name = rnd.choice(list(files)); data = files[name]
+                size = rnd.randint(0, 4 * BS)
+                os.truncate(os.path.join(d, name), size)
+                if size < len(data):
+                    del data[size:]
+                else:
+                    data.extend(bytes(size - len(data)))
+            elif op < 0.88:
+                name = rnd.choice(list(files))
+                new = 'f%d' % n; n += 1
+                os.rename(os.path.join(d, name), os.path.join(d, new))
+                files[new] = files.pop(name)
+            else:
+                name = rnd.choice(list(files))
+                os.unlink(os.path.join(d, name))
+                del files[name]
+            with lock:
+                ops[0] += 1
+        for name, data in files.items():
+            with open(os.path.join(d, name), 'rb') as f:
+                got = f.read()
+            if got != bytes(data):
+                with lock:
+                    errors.append('w%d/%s: %d bytes read, %d written, contents differ'
+                                  % (tid, name, len(got), len(data)))
+    except Exception as e:
+        with lock:
+            errors.append('w%d: %r' % (tid, e))
+
+ts = [threading.Thread(target=churn, args=(i,)) for i in range(3)]
+for t in ts: t.start()
+for t in ts: t.join()
+with open(outfile, 'w') as f:
+    f.write('ops=%d\n' % ops[0])
+    for e in errors:
+        f.write('ERR %s\n' % e)
+PYEOF
+
+$BIN -c /tmp/lrt/load.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+if ! is_mounted; then
+    echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+fi
+
+# Stable files hold positions 0-31 on both drives (round-robin: s1 and s3 on
+# d1, s2 and s4 on d2); the writers' files all come after them, so the writes
+# never touch the positions the degraded read and the rebuild decode.
+for i in 1 2 3 4; do
+    head -c 1048576 /dev/urandom > /tmp/lrt/s$i.orig
+    cp /tmp/lrt/s$i.orig $MNT/s$i.bin
+done
+flush_parity $MNT/s4.bin
+[ -f /tmp/lrt/d1/s1.bin ] && [ -f /tmp/lrt/d2/s2.bin ] && \
+[ -f /tmp/lrt/d1/s3.bin ] && [ -f /tmp/lrt/d2/s4.bin ] \
+    && pass "load: four files, two on each drive" \
+    || fail "load layout" "d1: $(ls /tmp/lrt/d1 | tr '\n' ' ') d2: $(ls /tmp/lrt/d2 | tr '\n' ' ')"
+
+rm -f /tmp/lrt/load.stop /tmp/lrt/load.out
+python3 /tmp/lrt/load_writers.py $MNT /tmp/lrt/load.stop /tmp/lrt/load.out &
+load_wpid=$!
+sleep 2
+
+out=$(ctrl_cmd scrub)
+echo "  scrub under load: $out"
+echo "$out" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "load: a scrub while files are written finds no mismatch" \
+    || fail "load scrub" "$out"
+out=$(ctrl_cmd "scrub repair")
+echo "  repair under load: $out"
+echo "$out" | grep -qP '^done [1-9]\d* 0 fixed=0 errors=0$' \
+    && pass "load: a repair while files are written rewrites nothing" \
+    || fail "load repair" "$out"
+
+mv /tmp/lrt/d1/s1.bin /tmp/lrt/s1.away
+cmp -s $MNT/s1.bin /tmp/lrt/s1.orig \
+    && pass "load: a file whose real file is gone reads right through parity" \
+    || fail "load degraded read" "$(cmp $MNT/s1.bin /tmp/lrt/s1.orig 2>&1)"
+mv /tmp/lrt/s1.away /tmp/lrt/d1/s1.bin
+
+rm /tmp/lrt/d1/s3.bin
+out=$(ctrl_cmd "rebuild d1")
+echo "  rebuild d1 under load: $out"
+echo "$out" | grep -qP '^done [1-9]\d* 0 skipped=\d+$' \
+    && cmp -s /tmp/lrt/d1/s3.bin /tmp/lrt/s3.orig \
+    && pass "load: a live rebuild while files are written restores the lost file" \
+    || fail "load rebuild" "$out; s3 $(cmp /tmp/lrt/d1/s3.bin /tmp/lrt/s3.orig 2>&1)"
+
+sleep 2
+touch /tmp/lrt/load.stop
+wait $load_wpid
+ops=$(sed -n 's/^ops=//p' /tmp/lrt/load.out 2>/dev/null)
+echo "  writers: ${ops:-?} operations"
+[ "${ops:-0}" -gt 100 ] && ! grep -q '^ERR' /tmp/lrt/load.out \
+    && pass "load: the writers' files read back as written" \
+    || fail "load writers" "$(head -5 /tmp/lrt/load.out 2>&1 | tr '\n' ';')"
+
+flush_parity $MNT/s1.bin
+out=$(ctrl_cmd scrub)
+echo "  scrub after load: $out"
+echo "$out" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && cmp -s $MNT/s1.bin /tmp/lrt/s1.orig && cmp -s $MNT/s2.bin /tmp/lrt/s2.orig \
+    && cmp -s $MNT/s3.bin /tmp/lrt/s3.orig && cmp -s $MNT/s4.bin /tmp/lrt/s4.orig \
+    && pass "load: afterwards parity is clean and the files are intact" \
+    || fail "load after" "$out"
+
+# Unmount during a control command: a scrub of a large sparse file (holes
+# read and scrub as zeros) is stopped, its client told why, and the daemon
+# exits cleanly.
+truncate -s 16G $MNT/big.bin
+flush_parity $MNT/big.bin
+python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect('/tmp/lrt/content/liveraid.content.ctrl')
+s.sendall(b'scrub\n')
+data = b''
+while True:
+    chunk = s.recv(4096)
+    if not chunk: break
+    data += chunk
+open(sys.argv[1], 'w').write(data.decode())
+" /tmp/lrt/load.scrub &
+scrub_cpid=$!
+for _ in $(seq 1 50); do
+    ctrl_cmd status | grep -q 'busy=scrub' && break
+    sleep 0.1
+done
+st=$(ctrl_cmd status)
+lr=$(lr_pids)
+fusermount3 -u $MNT
+t0=$(date +%s)
+wait $scrub_cpid
+for _ in $(seq 1 100); do
+    [ -n "$(lr_pids)" ] || break
+    sleep 0.1
+done
+t1=$(date +%s)
+echo "  status during the scrub: $st"
+echo "  scrub client: $(cat /tmp/lrt/load.scrub 2>&1)"
+echo "$st" | grep -qP 'busy=scrub .*scrub_pos=\d+/\d+' \
+    && grep -qP '^error scrub stopped after \d+ positions: the filesystem is unmounting$' /tmp/lrt/load.scrub \
+    && [ -z "$(lr_pids)" ] && [ $((t1 - t0)) -le 5 ] \
+    && pass "load: unmount stops a running scrub, tells its client and exits" \
+    || fail "load unmount" "status: $st; client: $(cat /tmp/lrt/load.scrub 2>&1); pids before $lr, after $(lr_pids); $((t1 - t0)) s"
+grep -q 'unclean' /tmp/lrt/liveraid.log \
+    && fail "load unmount" "$(grep unclean /tmp/lrt/liveraid.log)" \
+    || true
+rm -f /tmp/lrt/s?.orig /tmp/lrt/load.stop /tmp/lrt/load.out /tmp/lrt/load.scrub
+
+# ===================================================================
+echo ""
+echo "=== Directory times without backing directories; a refusing drive ==="
+wipe_data
+mount_two
+
+# utimens on a directory whose backing directories are gone: the record
+# takes the current time for UTIME_NOW and keeps its time for UTIME_OMIT,
+# never the markers' raw values (2^30 - 1 and 2^30 - 2 nanoseconds).
+mkdir $MNT/vt
+touch -d '2021-03-04 05:06:07' $MNT/vt
+rm -rf /tmp/lrt/d1/vt /tmp/lrt/d2/vt
+if python3 - "$MNT/vt" << 'PYEOF'
+import ctypes, os, sys, time
+p = sys.argv[1]
+libc = ctypes.CDLL(None, use_errno=True)
+class TS(ctypes.Structure):
+    _fields_ = [('tv_sec', ctypes.c_long), ('tv_nsec', ctypes.c_long)]
+UTIME_NOW, UTIME_OMIT, AT_FDCWD = (1 << 30) - 1, (1 << 30) - 2, -100
+def utimensat(a, m):
+    ts = (TS * 2)(TS(*a), TS(*m))
+    if libc.utimensat(AT_FDCWD, p.encode(), ts, 0) != 0:
+        raise OSError(ctypes.get_errno(), 'utimensat')
+ok = True
+before = os.stat(p).st_mtime_ns
+utimensat((1600000000, 0), (0, UTIME_OMIT))         # atime only
+if os.stat(p).st_mtime_ns != before:
+    print('  UTIME_OMIT changed mtime: %d -> %d' % (before, os.stat(p).st_mtime_ns)); ok = False
+t0 = time.time()
+utimensat((0, UTIME_NOW), (0, UTIME_NOW))
+m = os.stat(p).st_mtime
+if abs(m - t0) > 5:
+    print('  UTIME_NOW gave mtime %f, now is %f' % (m, t0)); ok = False
+sys.exit(0 if ok else 1)
+PYEOF
+then
+    pass "directories: UTIME_NOW and UTIME_OMIT on a directory with no backing directory"
+else
+    fail "directory utimens" "(see above)"
+fi
+vt_now=$(stat -c %Y $MNT/vt)
+
+# A drive whose backing directory refuses the new file (EACCES): the file
+# goes to the other drive.  Round-robin would put f2 where f1 is not.
+mkdir $MNT/ro
+echo a > $MNT/ro/f1
+f1drv=$(basename $(dirname $(dirname $(ls /tmp/lrt/d?/ro/f1))))
+other=$([ "$f1drv" = d1 ] && echo d2 || echo d1)
+mkdir -p /tmp/lrt/$other/ro
+chmod 555 /tmp/lrt/$other/ro
+if echo b > $MNT/ro/f2 2>/dev/null && [ "$(cat $MNT/ro/f2)" = "b" ] \
+   && [ -f /tmp/lrt/$f1drv/ro/f2 ] && [ ! -e /tmp/lrt/$other/ro/f2 ]; then
+    pass "placement: a drive that refuses the new file is passed over for the next"
+else
+    fail "refusing drive" "f2 on: $(ls /tmp/lrt/d?/ro/f2 2>&1 | tr '\n' ' ')"
+fi
+chmod 755 /tmp/lrt/$other/ro
+flush_parity $MNT/ro/f2
+out=$(ctrl_cmd scrub)
+echo "$out" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "placement: parity clean after the retry" \
+    || fail "refusing drive parity" "$out"
+unmount_fs
+
+grep -qP "^dir\|/vt\|[0-9]+\|[0-9]+\|[0-9]+\|$vt_now\|[0-9]+$" /tmp/lrt/content/liveraid.content \
+    && ! grep -qP '^dir\|/vt\|.*\|107374182[23]$' /tmp/lrt/content/liveraid.content \
+    && pass "directories: the record keeps the resolved time" \
+    || fail "directory record" "$(grep '^dir|/vt|' /tmp/lrt/content/liveraid.content); stat said $vt_now"
+
+# ===================================================================
+echo ""
+echo "=== A data drive that hangs on every call, then dies (a FUSE drive) ==="
+wipe_data
+# d2 is a directory inside a second liveraid mount.  Stopped (SIGSTOP),
+# every call into it hangs, through open descriptors too, as a disk that
+# stops answering does; killed, every call fails (ENOTCONN); unmounted, an
+# empty mountpoint is left.  It runs through a link to the binary, so
+# lr_pids does not count it.  A client waiting on a FUSE call the daemon
+# has taken cannot be killed, so a watchdog resumes the drive: a call that
+# waits on it without a time limit shows up as a slow check, not a hung run.
+IN=/tmp/lrt/inner
+inner_stop
+rm -rf $IN
+mkdir -p $IN/d $IN/c $IN/p $IN/mnt
+ln -s $BIN $IN/inner-liveraid
+cat > $IN/inner.conf << EOF
+data i1 $IN/d
+parity 1 $IN/p/parity1
+content $IN/c/inner.content
+mountpoint $IN/mnt
+EOF
+$IN/inner-liveraid -c $IN/inner.conf -f $IN/mnt >> /tmp/lrt/inner.log 2>&1 &
+inner_pid=$!
+for _ in $(seq 1 50); do grep -q " $IN/mnt fuse" /proc/mounts && break; sleep 0.1; done
+mkdir $IN/mnt/drv
+cat > /tmp/lrt/hang.conf << EOF
+data d1 /tmp/lrt/d1
+data d2 $IN/mnt/drv
+data d3 /tmp/lrt/d3
+parity 1 /tmp/lrt/parity1/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint $MNT
+blocksize 64
+placement roundrobin
+drive_timeout 2
+EOF
+$BIN -c /tmp/lrt/hang.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+is_mounted || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
+mkdir $MNT/hd $MNT/hd/empty
+for i in 1 2 3 4 5 6; do
+    dd if=/dev/urandom of=$MNT/hd/h$i bs=65536 count=2 2>/dev/null
+done
+flush_parity $MNT/hd/h1
+on_d2=$(ls $IN/mnt/drv/hd/ | grep '^h' | head -1)
+want_sum=$(md5sum < $MNT/hd/$on_d2)
+
+# Time a command (output to /tmp/lrt/hd.out), adding "name=seconds" to times.
+times=""
+timed() {
+    local name=$1; shift
+    local t0; t0=$(date +%s.%N)
+    "$@" > /tmp/lrt/hd.out 2>&1 || true
+    times="$times $name=$(printf '%.1f' "$(echo "$(date +%s.%N) - $t0" | bc)")"
+}
+slowest() { echo "$times" | tr ' ' '\n' | grep . | cut -d= -f2 | sort -g | tail -1; }
+under() { [ "$(echo "$1 < $2" | bc)" = "1" ]; }
+
+# Stop the drive (with a watchdog), and resume it, waiting until it is
+# taken back: the call it hung on finishes and it is used again.
+hd_stop() {
+    kill -STOP $inner_pid
+    ( sleep 30; kill -CONT $inner_pid 2>/dev/null ) &
+    watchdog=$!
+}
+hd_resume() {
+    kill -CONT $inner_pid
+    kill $watchdog 2>/dev/null || true
+    wait $watchdog 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        ctrl_cmd status | grep -q " absent=- hung=- " && return 0
+        sleep 0.2
+    done
+    return 1
+}
+hd_xattr() { python3 -c "import os, sys; os.listxattr(sys.argv[1])" "$1"; }
+hd_fsyncdir() {
+    python3 -c "
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+os.fsync(fd)
+" "$1"
+}
+
+# Each kind of call on its own: the first call into a stopped drive gives
+# up after drive_timeout (2 s), whatever it is.  Each reaches its own code:
+# the listing is of a directory with no file records (so the drive's
+# directory is read, not a file's attributes), and the xattr read follows a
+# stat whose answer the kernel keeps for a second (so no lookup comes first).
+ok=1
+for op in stat read lsfiles lsdir df fsyncdir xattr create; do
+    [ $op = xattr ] && stat $MNT/hd/$on_d2 > /dev/null
+    hd_stop
+    case $op in
+    stat)     timed $op stat $MNT/hd/$on_d2 ;;
+    read)     timed $op sh -c "md5sum < $MNT/hd/$on_d2 > /tmp/lrt/hd.sum" ;;
+    lsfiles)  timed $op ls -l $MNT/hd ;;
+    lsdir)    timed $op sh -c "ls -A $MNT/hd/empty > /tmp/lrt/hd.ls" ;;
+    df)       timed $op df $MNT ;;
+    fsyncdir) timed $op hd_fsyncdir $MNT/hd ;;
+    xattr)    timed $op hd_xattr $MNT/hd/$on_d2 ;;
+    create)   timed $op sh -c "for i in 1 2 3; do echo n\$i > $MNT/hd/c\$i; done" ;;
+    esac
+    hd_resume || { ok=0; echo "  drive not taken back after $op"; }
+done
+echo "  times:$times"
+under "$(slowest)" 4 && [ "$ok" = 1 ] \
+    && [ "$(cat /tmp/lrt/hd.sum)" = "$want_sum" ] \
+    && [ "$(ls $MNT/hd | wc -l)" = "10" ] && [ "$(cat $MNT/hd/c2)" = "n2" ] \
+    && [ ! -s /tmp/lrt/hd.ls ] \
+    && pass "FUSE drive stopped: stat, read, listing, statfs, fsync of a directory, xattrs and create each wait drive_timeout at most" \
+    || fail "stopped drive" "times:$times; sum $(cat /tmp/lrt/hd.sum) want $want_sum; $(ls $MNT/hd | tr '\n' ' ')"
+
+# Once it is hung nothing else waits on it: its files read through parity,
+# new files go elsewhere, fsync finishes, and status names it.  (The first
+# call is an open, which always reaches the daemon; a stat may be answered
+# from the kernel's cache.)
+times=""
+hd_stop
+timed first  sh -c "md5sum < $MNT/hd/$on_d2 > /dev/null"
+first=$times
+times=""
+timed read   sh -c "md5sum < $MNT/hd/$on_d2 > /tmp/lrt/hd.sum"
+timed stat   stat $MNT/hd/$on_d2
+timed ls     ls -l $MNT/hd
+timed df     df $MNT
+timed create sh -c "echo new > $MNT/hd/n1"
+timed fsync  flush_parity $MNT/hd/n1
+timed fsyncd hd_fsyncdir $MNT/hd
+timed xattr  hd_xattr $MNT/hd/$on_d2
+hd_status=$(ctrl_cmd status)
+echo "  times:$first |$times"
+under "$(slowest)" 1 && [ "$(cat /tmp/lrt/hd.sum)" = "$want_sum" ] \
+    && [ "$(cat $MNT/hd/n1)" = "new" ] && [ ! -e $IN/d/drv/hd/n1 ] \
+    && echo "$hd_status" | grep -q " absent=d2 hung=d2 " \
+    && pass "FUSE drive hung: nothing else waits on it, its files read through parity, new files go elsewhere" \
+    || fail "hung drive" "times:$first |$times; sum $(cat /tmp/lrt/hd.sum) want $want_sum; $hd_status"
+
+hd_resume && [ "$(md5sum < $MNT/hd/$on_d2)" = "$want_sum" ] \
+    && grep -q "drive 'd2' answers again and is used again" /tmp/lrt/liveraid.log \
+    && pass "FUSE drive resumed: taken back once the call it hung on finishes" \
+    || fail "resumed drive" "$(ctrl_cmd status)"
+
+# It dies: every call fails at once (ENOTCONN), then its mountpoint is empty.
+kill -9 $inner_pid
+wait $inner_pid 2>/dev/null || true
+inner_pid=""
+times=""
+timed stat   stat $MNT/hd/$on_d2
+timed read   sh -c "md5sum < $MNT/hd/$on_d2 > /tmp/lrt/hd.sum"
+timed ls     ls -l $MNT/hd
+timed create sh -c "echo new > $MNT/hd/n2"
+dead_sum=$(cat /tmp/lrt/hd.sum)
+fusermount3 -u -z $IN/mnt 2>/dev/null || true
+timed read2  sh -c "md5sum < $MNT/hd/$on_d2 > /tmp/lrt/hd.sum"
+echo "  times:$times"
+under "$(slowest)" 1 && [ "$dead_sum" = "$want_sum" ] \
+    && [ "$(cat /tmp/lrt/hd.sum)" = "$want_sum" ] && [ "$(cat $MNT/hd/n2)" = "new" ] \
+    && ctrl_cmd status | grep -q " absent=d2 hung=- " \
+    && pass "FUSE drive killed, then an empty mountpoint: its files read through parity, at once" \
+    || fail "dead drive" "times:$times; sums $dead_sum / $(cat /tmp/lrt/hd.sum) want $want_sum; $(ctrl_cmd status)"
+
+t0=$(date +%s.%N)
+unmount_fs
+t_umount=$(echo "$(date +%s.%N) - $t0" | bc)
+[ -z "$(lr_pids)" ] && under "$t_umount" 5 \
+    && pass "FUSE drive gone: unmount finishes ($(printf '%.1f' $t_umount) s)" \
+    || fail "unmount with a dead drive" "took $t_umount s, pids: $(lr_pids)"
+inner_stop
+rm -rf $IN
+
+# ===================================================================
+echo ""
+echo "=== Scale: 100,000 files in one directory ==="
+wipe_data
+mount_fs
+echo seed > $MNT/seed.txt
+unmount_fs
+# Zero-length files (no positions, no parity), spread over the four drives:
+# the real files, and their records added to the content file with a new
+# footer (modes are octal).
+python3 - /tmp/lrt/content/liveraid.content << 'PYEOF2'
+import os, sys, zlib
+path = sys.argv[1]
+data = open(path, 'rb').read()
+body = data[:data.rindex(b'# crc32: ')]
+uid, gid = os.getuid(), os.getgid()
+recs = [b'dir|/big|40755|%d|%d|1600000000|0\n' % (uid, gid)]
+for d in range(1, 5):
+    os.makedirs('/tmp/lrt/d%d/big' % d, exist_ok=True)
+for k in range(100000):
+    recs.append(b'file|d%d|/big/f%06d|0|0|0|1600000000|0|100644|%d|%d\n'
+                % (k % 4 + 1, k, uid, gid))
+    os.close(os.open('/tmp/lrt/d%d/big/f%06d' % (k % 4 + 1, k),
+                     os.O_WRONLY | os.O_CREAT, 0o644))
+body += b''.join(recs)
+body += b'# crc32: %08X\n' % (zlib.crc32(body) & 0xffffffff)
+open(path + '.new', 'wb').write(body)
+os.rename(path + '.new', path)
+PYEOF2
+sc_t() { echo "$(date +%s.%N) - $1" | bc; }
+t0=$(date +%s.%N)
+$BIN -c $CONF -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+for _ in $(seq 1 300); do is_mounted && break; sleep 0.1; done
+t_mount=$(sc_t $t0)
+sc_pid=$(lr_pids)
+rss_kb=$(awk '/^VmRSS/ {print $2}' /proc/$sc_pid/status)
+t0=$(date +%s.%N); n_ls=$(ls $MNT/big | wc -l); t_ls=$(sc_t $t0)
+t0=$(date +%s.%N); n_lsl=$(ls -l $MNT/big | wc -l); t_lsl=$(sc_t $t0)
+t0=$(date +%s.%N)
+stat $MNT/big/f050000 > /dev/null
+echo x > $MNT/big/new.txt
+mv $MNT/big/f000001 $MNT/big/renamed
+rm $MNT/big/f000002
+t_ops=$(sc_t $t0)
+t0=$(date +%s.%N); unmount_fs; t_umount=$(sc_t $t0)
+saved=$(grep -c '^file|d[1-4]|/big/' /tmp/lrt/content/liveraid.content || true)
+echo "  mount ${t_mount}s, ls ${t_ls}s, ls -l ${t_lsl}s, 4 ops ${t_ops}s, unmount ${t_umount}s, RSS ${rss_kb} kB ($((rss_kb * 1024 / 100000)) bytes per file)"
+[ "$n_ls" = "100000" ] && [ "$n_lsl" = "100001" ] && [ "$saved" = "100000" ] \
+    && grep -q '^file|d[1-4]|/big/renamed|' /tmp/lrt/content/liveraid.content \
+    && ! grep -q '^file|d[1-4]|/big/f000002|' /tmp/lrt/content/liveraid.content \
+    && pass "scale: 100,000 files listed, changed and saved" \
+    || fail "scale" "ls $n_ls, ls -l $n_lsl, saved $saved"
+[ "$(echo "$t_mount < 10 && $t_ls < 10 && $t_lsl < 20 && $t_ops < 2 && $t_umount < 10" | bc)" = "1" ] \
+    && pass "scale: mount, listing, single operations and unmount within bounds" \
+    || fail "scale timing" "mount $t_mount, ls $t_ls, ls -l $t_lsl, ops $t_ops, unmount $t_umount"
+[ "$rss_kb" -lt 1000000 ] \
+    && pass "scale: memory under 10 kB per file ($((rss_kb * 1024 / 100000)) bytes)" \
+    || fail "scale memory" "RSS $rss_kb kB for 100,000 files"
+
+# ===================================================================
+echo ""
+echo "=== Writes that fail: a parity level parked, a data write refused ==="
+wipe_data
+# Level 1's parity file and data drive d4 are inside a second liveraid
+# mount (as in section 54) whose daemon runs with a file size limit (a soft
+# ulimit -f, which prlimit can lift) and SIGXFSZ ignored: a write there at or
+# past 256 KiB fails with EFBIG, as one to a full or failing disk fails.
+# Level 2 and the other drives are ordinary directories.
+IN=/tmp/lrt/inner
+inner_stop
+rm -rf $IN
+mkdir -p $IN/d $IN/c $IN/p $IN/mnt
+ln -s $BIN $IN/inner-liveraid
+cat > $IN/inner.conf << EOF
+data i1 $IN/d
+parity 1 $IN/p/parity1
+content $IN/c/inner.content
+mountpoint $IN/mnt
+EOF
+> /tmp/lrt/inner.log
+( trap '' XFSZ; ulimit -S -f 256; exec $IN/inner-liveraid -c $IN/inner.conf -f $IN/mnt ) \
+    >> /tmp/lrt/inner.log 2>&1 &
+inner_pid=$!
+for _ in $(seq 1 50); do grep -q " $IN/mnt fuse" /proc/mounts && break; sleep 0.1; done
+mkdir $IN/mnt/d4 $IN/mnt/p1
+cat > /tmp/lrt/fsz.conf << EOF
+data d1 /tmp/lrt/d1
+data d2 /tmp/lrt/d2
+data d3 /tmp/lrt/d3
+data d4 $IN/mnt/d4
+parity 1 $IN/mnt/p1/liveraid.parity
+parity 2 /tmp/lrt/parity2/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint $MNT
+blocksize 4
+placement roundrobin
+EOF
+fsz_mount() {
+    $BIN -c /tmp/lrt/fsz.conf -f $MNT >> /tmp/lrt/liveraid.log 2>&1 &
+    sleep 1.5
+    is_mounted || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
+}
+fsz_wait() {        # wait up to 15 s for a log line
+    for _ in $(seq 1 150); do
+        grep -q "$1" /tmp/lrt/liveraid.log && return 0
+        sleep 0.1
+    done
+    return 1
+}
+fsz_mount
+
+# 72 files of 256 KiB: over 1100 positions a drive, so level 1's writes
+# fail past position 62, more than the 1024 a level may fail.
+mkdir $MNT/fs
+python3 -c "
+import os, sys
+for i in range(72):
+    with open('%s/fs/f%02d' % (sys.argv[1], i), 'wb') as f:
+        f.write(os.urandom(262144))
+" $MNT
+flush_parity $MNT/fs/f00
+fsz_wait "parity level(s) 1: too many writes failed (File too large)" || true
+fsz_status=$(ctrl_cmd status)
+echo "$fsz_status" | grep -q "^status levels=2 valid=2 parked=1 " \
+    && grep -q "parity level(s) 1: too many writes failed (File too large)" /tmp/lrt/liveraid.log \
+    && pass "failing writes: a parity level whose writes keep failing (EFBIG) is parked" \
+    || fail "parked level" "$fsz_status; $(grep -i 'parity level' /tmp/lrt/liveraid.log | tail -2)"
+
+# Level 2 alone recovers a file whose real file is gone.
+lost=$(ls /tmp/lrt/d1/fs | head -1)
+want=$(md5sum < $MNT/fs/$lost)
+mv /tmp/lrt/d1/fs/$lost /tmp/lrt/lost.gone
+got=$(md5sum < $MNT/fs/$lost 2>/dev/null || echo unreadable)
+mv /tmp/lrt/lost.gone /tmp/lrt/d1/fs/$lost
+[ "$got" = "$want" ] \
+    && pass "failing writes: the level still in use recovers a lost file" \
+    || fail "recovery with a parked level" "md5 $got, want $want"
+
+# A write across the limit to a file on d4 is cut short: the part before
+# the limit lands, the rest fails (EFBIG); the size stays, and the parity
+# for what changed is brought up to date.
+on_d4=$(ls $IN/mnt/d4/fs | head -1)
+short=$(python3 - $MNT/fs/$on_d4 << 'PYEOF2'
+import os, sys
+p = sys.argv[1]
+before = open(p, 'rb').read()
+buf = os.urandom(131072)
+fd = os.open(p, os.O_WRONLY)
+try:
+    n = os.pwrite(fd, buf, 196608)
+    r = 'short %d' % n
+    try:
+        os.pwrite(fd, buf[n:], 196608 + n)
+        r += ' then written'
+    except OSError as e:
+        r += ' then ' + e.strerror
+except OSError as e:
+    r = 'refused ' + e.strerror
+os.close(fd)
+after = open(p, 'rb').read()
+same = (len(after) == 262144 and after[:196608] == before[:196608]
+        and after[196608:] == buf[:65536])
+print(r, 'as expected' if same else 'other contents')
+PYEOF2
+)
+flush_parity $MNT/fs/$on_d4
+fsz_scrub=$(ctrl_cmd scrub)
+[ "$short" = "short 65536 then File too large as expected" ] \
+    && echo "$fsz_scrub" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "failing writes: a write across the limit is cut short there; parity clean" \
+    || fail "short write" "$short; scrub $fsz_scrub"
+
+# A data write past the limit fails; the file and its record stay as they
+# were, and parity is clean.
+d4_sum=$(md5sum < $MNT/fs/$on_d4)
+if dd if=/dev/urandom of=$MNT/fs/$on_d4 bs=65536 count=4 seek=4 conv=notrunc \
+      2>/tmp/lrt/fsz.dd; then dd_rc=0; else dd_rc=1; fi
+d4_size=$(stat -c %s $MNT/fs/$on_d4)
+flush_parity $MNT/fs/$on_d4
+fsz_scrub=$(ctrl_cmd scrub)
+[ "$dd_rc" = 1 ] && grep -q "File too large" /tmp/lrt/fsz.dd \
+    && [ "$d4_size" = 262144 ] && [ "$(md5sum < $MNT/fs/$on_d4)" = "$d4_sum" ] \
+    && echo "$fsz_scrub" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "failing writes: a data write past the limit fails and leaves the file as it was; parity clean" \
+    || fail "data write failure" "dd rc $dd_rc ($(tail -1 /tmp/lrt/fsz.dd)), size $d4_size, scrub $fsz_scrub"
+
+# The limit lifted: the write works.
+prlimit --pid "$inner_pid" --fsize=unlimited
+dd if=/dev/urandom of=$MNT/fs/$on_d4 bs=65536 count=4 seek=4 conv=notrunc 2>/dev/null \
+    && [ "$(stat -c %s $MNT/fs/$on_d4)" = "524288" ] \
+    && pass "failing writes: once the limit is lifted the write works" \
+    || fail "write after the limit" "size $(stat -c %s $MNT/fs/$on_d4)"
+
+# The next mount rewrites the parked level; then both levels are clean.
+unmount_fs
+fsz_mount
+back=0
+for _ in $(seq 1 150); do
+    ctrl_cmd status | grep -q "^status levels=2 valid=1,2 parked=- resync=- " && { back=1; break; }
+    sleep 0.2
+done
+fsz_scrub=$(ctrl_cmd scrub)
+[ "$back" = 1 ] && echo "$fsz_scrub" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "failing writes: the next mount rewrites the parked level, parity clean" \
+    || fail "parked level rewritten" "$(ctrl_cmd status); scrub $fsz_scrub"
+unmount_fs
+inner_stop
+rm -rf $IN
+
+# ===================================================================
+echo ""
 echo "========================================"
-echo "  $PASS passed,  $FAIL failed"
+echo "  $PASS passed,  $FAIL failed,  $SKIP skipped"
 echo "========================================"
+SUMMARY_DONE=1
+trap - ERR                   # the exit status below is not an abort
 [ "$FAIL" = "0" ]

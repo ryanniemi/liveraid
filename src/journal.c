@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <time.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -131,15 +132,26 @@ static void journal_lost(lr_journal *j)
  * On-disk format (little-endian):
  *   magic[4]         "LRBM"
  *   bitmap_words[4]  uint32_t
+ *   array_id[32]     the array's ID as in the content file (zeros if none),
+ *                    so a file another array left here is not taken for
+ *                    this one's: an empty one would say nothing is stale
  *   bitmap data      uint64_t[bitmap_words]
  *   crc32[4]         uint32_t, of everything before it
  */
-#define BM_HDR   8
+#define BM_ID    32
+#define BM_HDR   (8 + BM_ID)
 #define BM_TRAIL 4
 
+static void bitmap_id(const lr_journal *j, uint8_t out[BM_ID])
+{
+    memset(out, 0, BM_ID);
+    if (j->state)
+        memcpy(out, j->state->array_id, strnlen(j->state->array_id, BM_ID));
+}
+
 /* Write one copy.  Returns 0 or an errno. */
-static int write_bitmap_copy(const char *path, const uint64_t *bm,
-                             uint32_t words)
+static int write_bitmap_copy(const lr_journal *j, const char *path,
+                             const uint64_t *bm, uint32_t words)
 {
     char tmp[PATH_MAX + 16];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -154,6 +166,7 @@ static int write_bitmap_copy(const char *path, const uint64_t *bm,
     uint8_t hdr[BM_HDR];
     memcpy(hdr, magic, 4);
     memcpy(hdr + 4, &words, 4);
+    bitmap_id(j, hdr + 8);
     uint32_t crc = metadata_crc32_update(0, hdr, BM_HDR);
     crc = metadata_crc32_update(crc, bm, bytes);
     if (write(fd, hdr, BM_HDR) != BM_HDR)
@@ -232,7 +245,7 @@ static int bitmap_write_files(lr_journal *j, const uint64_t *copy, uint32_t word
      * where no file at all would leave that unknown. */
     unsigned written = 0;
     for (unsigned i = 0; i < j->bitmap_npaths; i++) {
-        int err = write_bitmap_copy(j->bitmap_paths[i], copy, words);
+        int err = write_bitmap_copy(j, j->bitmap_paths[i], copy, words);
         if (err)
             fprintf(stderr, "journal: cannot save the bitmap file '%s': %s\n",
                     j->bitmap_paths[i], strerror(err));
@@ -334,7 +347,7 @@ static int load_bitmap_copy(lr_journal *j, const char *path)
 
     /* Positions are 32 bits wide, so the largest bitmap is 2^26 words.  The
      * word count must also agree with the size of the file. */
-    uint8_t     hdr[BM_HDR];
+    uint8_t     hdr[BM_HDR], id[BM_ID];
     uint32_t    words = 0, crc = 0;
     struct stat st;
     const char *why = NULL;
@@ -344,6 +357,8 @@ static int load_bitmap_copy(lr_journal *j, const char *path)
         why = "too short";
     else if (memcmp(hdr, "LRBM", 4) != 0)
         why = "bad magic";
+    else if (bitmap_id(j, id), memcmp(hdr + 8, id, BM_ID) != 0)
+        why = "written by another array";
     else if (memcpy(&words, hdr + 4, 4), words > 0x4000000u ||
              (uint64_t)st.st_size !=
                  BM_HDR + (uint64_t)words * sizeof(uint64_t) + BM_TRAIL)
@@ -488,6 +503,28 @@ static void drain_position(lr_journal *j, uint64_t *batch, uint32_t pos, void **
             bm_set(&j->lvl_stale[p], &j->lvl_words[p], pos) < 0)
             journal_lost(j);
     pthread_mutex_unlock(&j->bitmap_lock);
+}
+
+
+/* Seconds on the monotonic clock: the worker's intervals and retry times
+ * must not stretch when the wall clock is set back. */
+static time_t mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+/* A condition variable whose timed waits use the monotonic clock. */
+static int cond_init_mono(pthread_cond_t *c)
+{
+    pthread_condattr_t a;
+    if (pthread_condattr_init(&a) != 0)
+        return -1;
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    int r = pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+    return r;
 }
 
 static uint64_t now_ms(void)
@@ -640,7 +677,7 @@ static void resync_step(lr_journal *j, void **v, int *more)
     if (!j->resync_levels) {
         uint32_t valid = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED);
         uint32_t need  = parity_open_mask(s->parity) & ~valid & ~j->parked;
-        if (!need || time(NULL) < j->resync_next_try)
+        if (!need || mono_s() < j->resync_next_try)
             return;
 
         pthread_rwlock_rdlock(&s->state_lock);
@@ -675,7 +712,7 @@ static void resync_step(lr_journal *j, void **v, int *more)
                         j->resync_pos);
             j->resync_data_reported = 1;
             j->resync_levels   = 0;
-            j->resync_next_try = time(NULL) + LR_STALE_RETRY_S;
+            j->resync_next_try = mono_s() + LR_STALE_RETRY_S;
             return;
         }
         if (failed & j->resync_levels) {
@@ -684,7 +721,7 @@ static void resync_step(lr_journal *j, void **v, int *more)
                             "position %u (%s); not initialised, will be tried "
                             "again at the next mount\n",
                     level_list(lost, buf, sizeof(buf)), j->resync_pos,
-                    strerror(s->parity->write_errno[__builtin_ctz(lost)]));
+                    strerror(parity_errno(s->parity, __builtin_ctz(lost))));
             j->resync_levels &= ~lost;
             j->parked        |= lost;
             if (!j->resync_levels)
@@ -709,7 +746,7 @@ static void resync_step(lr_journal *j, void **v, int *more)
                         "not initialised, will be tried again at the next "
                         "mount\n",
                 level_list(sf, buf, sizeof(buf)),
-                strerror(s->parity->write_errno[__builtin_ctz(sf)]));
+                strerror(parity_errno(s->parity, __builtin_ctz(sf))));
         j->parked |= sf;
         done      &= ~sf;
         j->resync_levels = 0;
@@ -773,10 +810,11 @@ static void start_signal_scrub(lr_journal *j, int repair)
                 repair ? "repair" : "scrub");
         return;
     }
-    /* The slot was free, so an earlier thread has finished: reap it. */
-    if (j->scrub_thread_started) {
+    /* The slot was free, so an earlier thread has finished: reap it.
+     * (scrub_thread_started is the worker's; atomic so tests can watch.) */
+    if (__atomic_load_n(&j->scrub_thread_started, __ATOMIC_ACQUIRE)) {
         pthread_join(j->scrub_thread, NULL);
-        j->scrub_thread_started = 0;
+        __atomic_store_n(&j->scrub_thread_started, 0, __ATOMIC_RELEASE);
     }
     j->scrub_thread_repair = repair;
     if (lr_thread_create(&j->scrub_thread, scrub_thread_fn, j) != 0) {
@@ -785,7 +823,7 @@ static void start_signal_scrub(lr_journal *j, int repair)
         journal_scrub_end(j);
         return;
     }
-    j->scrub_thread_started = 1;
+    __atomic_store_n(&j->scrub_thread_started, 1, __ATOMIC_RELEASE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -913,7 +951,7 @@ static void drain_batch(lr_journal *j, uint64_t *old_bm, uint32_t old_words,
     if (par_ok) {
         drain_wait_t wait;
         pthread_mutex_init(&wait.lock, NULL);
-        pthread_cond_init(&wait.cond, NULL);
+        cond_init_mono(&wait.cond);
         wait.left = 0;
 
         /* Chunks 1..nt-1 on threads of their own; one whose thread could
@@ -945,7 +983,7 @@ static void drain_batch(lr_journal *j, uint64_t *old_bm, uint32_t old_words,
         pthread_mutex_lock(&wait.lock);
         while (wait.left > 0) {
             struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_sec += 1;
             pthread_cond_timedwait(&wait.cond, &wait.lock, &ts);
             pthread_mutex_unlock(&wait.lock);
@@ -996,8 +1034,8 @@ static void *worker_thread(void *arg)
 
     j->last_save_ms = now_ms();
     j->last_sync_ms = j->last_save_ms;
-    time_t   last_drive_chk = time(NULL);
-    time_t   last_space_chk = time(NULL);
+    time_t   last_drive_chk = mono_s();
+    time_t   last_space_chk = mono_s();
     uint32_t stale_reported = 0;
     int      resync_more    = 0;
 
@@ -1013,7 +1051,7 @@ static void *worker_thread(void *arg)
         if (j->save_interval_s > 0 && j->save_interval_s * 1000 < sleep_ms)
             sleep_ms = j->save_interval_s * 1000;
         struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(CLOCK_MONOTONIC, &ts);
         ts.tv_sec  += sleep_ms / 1000;
         ts.tv_nsec += (sleep_ms % 1000) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) {
@@ -1030,8 +1068,18 @@ static void *worker_thread(void *arg)
             pthread_cond_timedwait(&j->wake_cond, &j->bitmap_lock, &ts);
         j->wake_pending = 0;
         resync_more = 0;
+        /* A scrub or repair asked for, by signal or otherwise: started
+         * further down, after this cycle's drain. */
+        int want_repair = j->repair_pending;
+        int want_scrub  = j->scrub_pending;
+        j->scrub_pending  = 0;
+        j->repair_pending = 0;
 
         if (!j->running) {
+            if (want_repair || want_scrub)
+                fprintf(stderr, "journal: the %s asked for was not run: the "
+                                "filesystem is unmounting\n",
+                        want_repair ? "repair" : "scrub");
             pthread_cond_broadcast(&j->drain_cond);
             pthread_mutex_unlock(&j->bitmap_lock);
             break;
@@ -1047,12 +1095,14 @@ static void *worker_thread(void *arg)
 
         /* A drive treated as missing that has its marker again (its disk
          * was mounted) is taken back, and what it held up is retried. */
-        time_t cycle_time = time(NULL);
+        time_t cycle_time = mono_s();
         int    drives_back = 0;
         if (cycle_time - last_drive_chk >= LR_STALE_RETRY_S) {
             last_drive_chk = cycle_time;
             drives_back = drive_recheck_absent(s) > 0;
         }
+        if (__atomic_exchange_n(&s->drive_answered, 0, __ATOMIC_ACQ_REL))
+            drives_back = 1;        /* a hung drive answers again (dcall.c) */
 
         /* A parity volume that was full: has room been made? */
         int space_back = 0;
@@ -1223,7 +1273,7 @@ static void *worker_thread(void *arg)
                     "from them, and they are rewritten in full at the next "
                     "mount.\n",
                     level_list(parked, buf, sizeof(buf)),
-                    strerror(s->parity->write_errno[__builtin_ctz(parked)]));
+                    strerror(parity_errno(s->parity, __builtin_ctz(parked))));
         }
 
         /* Which levels are in use has changed: the content file must say so
@@ -1251,12 +1301,8 @@ static void *worker_thread(void *arg)
 
         /* Scrub / repair if requested: handed to its own thread, so drains,
          * saves and flushes go on while it runs. */
-        if (j->repair_pending || j->scrub_pending) {
-            int do_repair    = j->repair_pending;
-            j->scrub_pending  = 0;
-            j->repair_pending = 0;
-            start_signal_scrub(j, do_repair);
-        }
+        if (want_repair || want_scrub)
+            start_signal_scrub(j, want_repair);
     }
 
     free(freeptr);
@@ -1279,7 +1325,7 @@ int journal_init(lr_journal *j, struct lr_state *s, unsigned interval_ms,
 
     if (pthread_mutex_init(&j->bitmap_lock, NULL) != 0)
         return -1;
-    if (pthread_cond_init(&j->wake_cond, NULL) != 0) {
+    if (cond_init_mono(&j->wake_cond) != 0) {
         pthread_mutex_destroy(&j->bitmap_lock);
         return -1;
     }
@@ -1297,6 +1343,33 @@ int journal_init(lr_journal *j, struct lr_state *s, unsigned interval_ms,
     return 0;
 }
 
+/* Serves SIGUSR1 and SIGUSR2 (journal_serve_signals) until signal_stop. */
+static void *signal_thread_fn(void *arg)
+{
+    lr_journal *j = (lr_journal *)arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    for (;;) {
+        int sig;
+        if (sigwait(&set, &sig) != 0)
+            continue;
+        if (__atomic_load_n(&j->signal_stop, __ATOMIC_ACQUIRE))
+            break;
+        if (sig == SIGUSR2)
+            journal_repair_request(j);
+        else
+            journal_scrub_request(j);
+    }
+    return NULL;
+}
+
+void journal_serve_signals(lr_journal *j)
+{
+    j->serve_signals = 1;
+}
+
 int journal_start(lr_journal *j)
 {
     if (j->started)
@@ -1310,17 +1383,31 @@ int journal_start(lr_journal *j)
     if (lr_thread_create(&j->worker, worker_thread, j) != 0)
         return -1;
     j->started = 1;
+    if (j->serve_signals) {
+        if (lr_thread_create(&j->signal_thread, signal_thread_fn, j) == 0)
+            j->signal_thread_started = 1;
+        else
+            fprintf(stderr, "journal: warning: cannot start the thread that "
+                            "takes SIGUSR1 and SIGUSR2: they are ignored\n");
+    }
     return 0;
 }
 
 void journal_done(lr_journal *j)
 {
-    /* A scrub started by signal is not waited for: tell it to stop. */
-    if (j->scrub_thread_started) {
-        j->scrub_stop = 1;
-        pthread_join(j->scrub_thread, NULL);
-        j->scrub_thread_started = 0;
+    /* No more requests by signal. */
+    if (j->signal_thread_started) {
+        __atomic_store_n(&j->signal_stop, 1, __ATOMIC_RELEASE);
+        pthread_kill(j->signal_thread, SIGUSR1);
+        pthread_join(j->signal_thread, NULL);
+        j->signal_thread_started = 0;
     }
+
+    /* A scrub started by signal is not waited for: tell it to stop.  It
+     * is set before the worker goes so that a scrub the worker starts on
+     * its way out stops at once too; the thread is joined after the worker,
+     * which is the one that starts it. */
+    __atomic_store_n(&j->scrub_stop, 1, __ATOMIC_RELEASE);
 
     if (j->started) {
         /* Signal worker to stop */
@@ -1330,6 +1417,13 @@ void journal_done(lr_journal *j)
         pthread_mutex_unlock(&j->bitmap_lock);
 
         pthread_join(j->worker, NULL);
+    }
+    if (j->scrub_thread_started) {
+        pthread_join(j->scrub_thread, NULL);
+        j->scrub_thread_started = 0;
+    }
+
+    if (j->started) {
 
         /* Clean shutdown: the bitmap file is rewritten with whatever is
          * still out of date (nothing, normally; positions the drain could
@@ -1421,10 +1515,11 @@ void journal_status(lr_journal *j, lr_journal_status *st)
     free(u);
     st->stale = bm_count(j->stale, j->stale_words);
     if (j->stale && j->next_retry > 0) {
-        time_t now = time(NULL);
+        time_t now = mono_s();
         st->retry_in = j->next_retry > now ? (unsigned)(j->next_retry - now) : 0;
     }
     st->parked = j->parked;
+    st->scrub  = j->scrub_running;
     pthread_mutex_unlock(&j->bitmap_lock);
     /* Owned by the worker: a snapshot is good enough for a report. */
     st->resync_levels = __atomic_load_n(&j->resync_levels, __ATOMIC_RELAXED);

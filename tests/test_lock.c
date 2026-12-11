@@ -8,8 +8,7 @@
 #include <unistd.h>
 #include <pthread.h>
 
-#define CONTENT "/tmp/lr_test_lock.content"
-#define LOCKFILE CONTENT ".lock"
+static char CONTENT[512], LOCKFILE[600];     /* set in main (test_path) */
 
 static double now_s(void)
 {
@@ -115,6 +114,8 @@ static void test_grace_for_exiting_holder(void)
 int main(void)
 {
     printf("test_lock\n");
+    test_path(CONTENT, sizeof(CONTENT), "lock.content");
+    snprintf(LOCKFILE, sizeof(LOCKFILE), "%s.lock", CONTENT);
     RUN(test_exclusive);
     RUN(test_waits_for_stopping_holder);
     RUN(test_grace_for_exiting_holder);

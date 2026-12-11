@@ -39,7 +39,7 @@ enum {
 
 /* Read drive d's marker.  If `other` is not NULL it receives the name
  * found in a marker that is not this drive's (up to 63 bytes). */
-int  drive_marker_status(const lr_state *s, unsigned d, char *other);
+int  drive_marker_status(lr_state *s, unsigned d, char *other);
 
 /* Write drive d's marker (temp file, fsync, rename).  0 or -1. */
 int  drive_write_marker(const lr_state *s, unsigned d);
@@ -93,6 +93,10 @@ int  drive_prepare_rebuild(lr_state *s, unsigned d, int force_init, char *why);
  * enough for any file name, and recognisable for cleanup.
  */
 #define LR_REBUILD_PREFIX ".lr-rebuild."
+
+/* Is the block all zeros?  A rebuild leaves such a block a hole, so a
+ * sparse file comes back sparse. */
+int  drive_block_is_zero(const void *buf, size_t n);
 
 /* Create the missing directories between drive d's root and the parent of
  * real_path (never the root itself).  0, or -1 with errno set. */

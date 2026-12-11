@@ -76,3 +76,9 @@ mountpoint /srv/array
 # of this setting.  What it bounds is how long that log grows (it is cut
 # back at every save) and how much of it a mount after a crash replays.
 #bitmap_interval 300
+
+# Seconds a call into a data drive may take (default 30, range 0-3600).
+# A drive that takes longer is treated as missing until the call finishes:
+# its files are read through parity and new files go to other drives,
+# instead of the whole mount waiting for it.  0 waits without limit.
+#drive_timeout 30

@@ -1,7 +1,9 @@
 #define _GNU_SOURCE   /* pthread_rwlockattr_setkind_np */
 #include "state.h"
+#include "dcall.h"
 #include "drive.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -551,7 +553,7 @@ unsigned state_pick_drive(lr_state *s)
 
 unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip)
 {
-    unsigned i, best = UINT32_MAX;
+    unsigned i;
 
     if (s->drive_count == 0)
         return UINT32_MAX; /* caller must check */
@@ -566,7 +568,8 @@ unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip)
         usable[i]     = (!skip || !skip[i]) && drive_usable(s, i);
         free_bytes[i] = 0;
         if (usable[i]) {
-            if (statvfs(s->drives[i].dir, &sv) != 0 || (sv.f_flag & ST_RDONLY))
+            if (dc_statvfs(s, i, s->drives[i].dir, &sv) != 0 ||
+                (sv.f_flag & ST_RDONLY))
                 usable[i] = 0;
             else
                 free_bytes[i] = (uint64_t)sv.f_bavail * sv.f_frsize;
@@ -576,20 +579,41 @@ unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip)
     if (nusable == 0)
         return UINT32_MAX;
 
+    unsigned writers[LR_DRIVE_MAX];
+    for (i = 0; i < s->drive_count; i++)
+        writers[i] = s->drives[i].writers;
+    double r = 0.0;
+    if (s->cfg.placement_policy == LR_PLACE_PFRD) {
+        pthread_once(&s_rng_once, s_seed_rng);
+        r = (double)random() / ((double)RAND_MAX + 1.0);
+    }
+    return state_place(s->cfg.placement_policy,
+                       s->cfg.min_free_bytes > s->cfg.block_size
+                           ? s->cfg.min_free_bytes : s->cfg.block_size,
+                       s->drive_count, usable, free_bytes, writers, r,
+                       &s->rr_next);
+}
+
+unsigned state_place(int policy, uint64_t floor, unsigned n,
+                     const int *usable, const uint64_t *free_bytes,
+                     const unsigned *writers, double r, unsigned *rr_next)
+{
+    unsigned i, best = UINT32_MAX;
+
     /* Drives below the free-space floor take new files only when every
      * drive is below it; then the one with the most space left does. */
     int      ok[LR_DRIVE_MAX];
-    unsigned nok = 0;
-    uint64_t floor = s->cfg.min_free_bytes;
-    if (floor < s->cfg.block_size)
-        floor = s->cfg.block_size;
-    for (i = 0; i < s->drive_count; i++) {
-        ok[i] = usable[i] && free_bytes[i] >= floor;
-        nok  += ok[i];
+    unsigned nok = 0, nusable = 0;
+    for (i = 0; i < n; i++) {
+        ok[i]    = usable[i] && free_bytes[i] >= floor;
+        nok     += ok[i];
+        nusable += usable[i] != 0;
     }
+    if (nusable == 0)
+        return UINT32_MAX;
     if (nok == 0) {
         uint64_t most = 0;
-        for (i = 0; i < s->drive_count; i++)
+        for (i = 0; i < n; i++)
             if (usable[i] && (best == UINT32_MAX || free_bytes[i] > most)) {
                 most = free_bytes[i];
                 best = i;
@@ -597,19 +621,19 @@ unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip)
         return best;
     }
 
-    if (s->cfg.placement_policy == LR_PLACE_ROUNDROBIN) {
+    if (policy == LR_PLACE_ROUNDROBIN) {
         for (;;) {
-            unsigned idx = s->rr_next % s->drive_count;
-            s->rr_next++;
+            unsigned idx = *rr_next % n;
+            (*rr_next)++;
             if (ok[idx])
                 return idx;
         }
     }
 
-    if (s->cfg.placement_policy == LR_PLACE_LFS) {
+    if (policy == LR_PLACE_LFS) {
         /* Least free space above the floor: fill the fullest drive first. */
         uint64_t least = UINT64_MAX;
-        for (i = 0; i < s->drive_count; i++)
+        for (i = 0; i < n; i++)
             if (ok[i] && free_bytes[i] < least) {
                 least = free_bytes[i];
                 best  = i;
@@ -622,20 +646,18 @@ unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip)
      * the same figures and land on one drive, which then fills while the
      * others stay empty. */
     uint64_t weight[LR_DRIVE_MAX];
-    for (i = 0; i < s->drive_count; i++)
-        weight[i] = ok[i] ? free_bytes[i] / (1 + s->drives[i].writers) : 0;
+    for (i = 0; i < n; i++)
+        weight[i] = ok[i] ? free_bytes[i] / (1 + writers[i]) : 0;
 
-    if (s->cfg.placement_policy == LR_PLACE_PFRD) {
+    if (policy == LR_PLACE_PFRD) {
         /* Probabilistic: each drive's selection probability is proportional
          * to its weight. */
-        pthread_once(&s_rng_once, s_seed_rng);
         uint64_t total = 0;
-        for (i = 0; i < s->drive_count; i++)
+        for (i = 0; i < n; i++)
             total += weight[i];
-        uint64_t threshold = (uint64_t)(
-            (double)random() / ((double)RAND_MAX + 1.0) * (double)total);
+        uint64_t threshold = (uint64_t)(r * (double)total);
         uint64_t accum = 0;
-        for (i = 0; i < s->drive_count; i++) {
+        for (i = 0; i < n; i++) {
             if (!ok[i])
                 continue;
             best = i;
@@ -648,7 +670,7 @@ unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip)
 
     /* MOSTFREE (default) */
     uint64_t best_w = 0;
-    for (i = 0; i < s->drive_count; i++)
+    for (i = 0; i < n; i++)
         if (ok[i] && (best == UINT32_MAX || weight[i] > best_w)) {
             best_w = weight[i];
             best   = i;
@@ -718,6 +740,56 @@ void state_rebuild_pos_index(lr_state *s, unsigned drive_idx)
 
     qsort(arr, count, sizeof(lr_pos_entry), pos_entry_cmp);
     s->pos_index_count[drive_idx] = count;
+}
+
+void state_rebuild_pos_indexes(lr_state *s)
+{
+    /* One walk to count and one to fill, whatever the number of drives:
+     * calling state_rebuild_pos_index per drive walks the list twice per
+     * drive.  A drive whose array cannot be had falls back to that. */
+    uint32_t count[LR_DRIVE_MAX] = { 0 };
+    lr_list_node *node;
+    for (node = lr_list_head(&s->file_list); node; node = node->next) {
+        lr_file *f = (lr_file *)node->data;
+        if (f->block_count > 0 && f->drive_idx < s->drive_count)
+            count[f->drive_idx]++;
+    }
+
+    lr_pos_entry *arr[LR_DRIVE_MAX];
+    int failed = 0;
+    for (unsigned d = 0; d < s->drive_count; d++) {
+        uint32_t cap = count[d] < 16 ? 16 : count[d];
+        arr[d] = malloc(cap * sizeof(lr_pos_entry));
+        free(s->pos_index[d]);
+        s->pos_index[d]       = arr[d];
+        s->pos_index_count[d] = 0;
+        s->pos_index_cap[d]   = arr[d] ? cap : 0;
+        failed |= !arr[d];
+    }
+
+    uint32_t fill[LR_DRIVE_MAX] = { 0 };
+    for (node = lr_list_head(&s->file_list); node; node = node->next) {
+        lr_file *f = (lr_file *)node->data;
+        unsigned d = f->drive_idx;
+        if (f->block_count == 0 || d >= s->drive_count || !arr[d])
+            continue;
+        lr_pos_entry *e = &arr[d][fill[d]++];
+        e->pos_start   = f->parity_pos_start;
+        e->block_count = f->block_count;
+        e->file        = f;
+    }
+
+    for (unsigned d = 0; d < s->drive_count; d++) {
+        if (!arr[d])
+            continue;
+        qsort(arr[d], count[d], sizeof(lr_pos_entry), pos_entry_cmp);
+        s->pos_index_count[d] = count[d];
+        s->pos_index_bad[d]   = 0;
+    }
+    if (failed)
+        for (unsigned d = 0; d < s->drive_count; d++)
+            if (!arr[d])
+                state_rebuild_pos_index(s, d);  /* reports, marks it bad */
 }
 
 /* Index of the first entry whose pos_start is >= pos. */
@@ -880,92 +952,191 @@ static int in_tree(const char *vpath, const char *from, size_t from_len)
            (vpath[from_len] == '/' || vpath[from_len] == '\0');
 }
 
-int state_rename_tree(lr_state *s, const char *from, const char *to)
+/* The records at or below a directory, gathered before any is changed. */
+typedef struct {
+    lr_state *s;
+    void    **rec[3];           /* files, directory records, symlinks */
+    size_t    n[3], cap[3];
+    void    **todo;             /* directories (char *) still to look in */
+    size_t    ntodo, captodo;
+    int       oom;
+} tree_set;
+
+enum { TS_FILE, TS_DIR, TS_LINK };
+
+static int grow_push(void ***a, size_t *n, size_t *cap, void *x)
 {
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 16;
+        void **na = realloc(*a, nc * sizeof(*na));
+        if (!na)
+            return -1;
+        *a   = na;
+        *cap = nc;
+    }
+    (*a)[(*n)++] = x;
+    return 0;
+}
+
+static void tree_add(tree_set *t, int kind, void *r)
+{
+    if (r && grow_push(&t->rec[kind], &t->n[kind], &t->cap[kind], r) != 0)
+        t->oom = 1;
+}
+
+/* Whatever records are at exactly vpath; a directory with records below
+ * it is queued, taking vpath (freed otherwise). */
+static void tree_take(tree_set *t, char *vpath)
+{
+    tree_add(t, TS_FILE, state_find_file(t->s, vpath));
+    tree_add(t, TS_DIR,  state_find_dir(t->s, vpath));
+    tree_add(t, TS_LINK, state_find_symlink(t->s, vpath));
+    if (!t->oom && dnode_find(t->s, vpath)) {
+        if (grow_push(&t->todo, &t->ntodo, &t->captodo, vpath) == 0)
+            return;
+        t->oom = 1;
+    }
+    free(vpath);
+}
+
+typedef struct {
+    tree_set   *t;
+    const char *dir;
+} tree_child_ctx;
+
+static int tree_child(const char *name, void *arg)
+{
+    tree_child_ctx *c = arg;
+    size_t dl = strlen(c->dir), nl = strlen(name);
+    int    root = dl == 1;              /* "/" */
+    char  *p = malloc(dl + nl + 2);
+    if (!p)
+        return c->t->oom = 1;
+    memcpy(p, c->dir, dl);
+    size_t at = root ? dl : dl + 1;
+    p[dl] = '/';
+    memcpy(p + at, name, nl + 1);
+    tree_take(c->t, p);
+    return c->t->oom;
+}
+
+/* Gather the records at or below from: through the directory index, in
+ * time proportional to how many there are, or by walking every record when
+ * the index is not in use.  0, or -1 when memory ran out. */
+static int tree_gather(lr_state *s, const char *from, tree_set *t)
+{
+    memset(t, 0, sizeof(*t));
+    t->s = s;
     size_t from_len = strlen(from);
     lr_list_node *node;
 
+    if (s->dindex_bad) {
+        for (node = lr_list_head(&s->file_list); node; node = node->next)
+            if (in_tree(((lr_file *)node->data)->vpath, from, from_len))
+                tree_add(t, TS_FILE, node->data);
+        for (node = lr_list_head(&s->dir_list); node; node = node->next)
+            if (in_tree(((lr_dir *)node->data)->vpath, from, from_len))
+                tree_add(t, TS_DIR, node->data);
+        for (node = lr_list_head(&s->symlink_list); node; node = node->next)
+            if (in_tree(((lr_symlink *)node->data)->vpath, from, from_len))
+                tree_add(t, TS_LINK, node->data);
+        return t->oom ? -1 : 0;
+    }
+
+    char *start = strdup(from);
+    if (!start)
+        return -1;
+    tree_take(t, start);
+    while (!t->oom && t->ntodo > 0) {
+        char *dir = t->todo[--t->ntodo];
+        tree_child_ctx c = { t, dir };
+        state_dir_children(s, dir, tree_child, &c);
+        free(dir);
+    }
+    return t->oom ? -1 : 0;
+}
+
+static void tree_done(tree_set *t)
+{
+    for (size_t k = 0; k < t->ntodo; k++)
+        free(t->todo[k]);
+    free(t->todo);
+    for (int k = 0; k < 3; k++)
+        free(t->rec[k]);
+}
+
+int state_rename_tree(lr_state *s, const char *from, const char *to)
+{
+    size_t from_len = strlen(from);
+
     /* Every new path is made before anything changes: running out of
-     * memory part way must leave the tree as it was.  The second pass
-     * meets the records in the same order as the first. */
-    size_t n = 0;
-    for (node = lr_list_head(&s->file_list); node; node = node->next)
-        n += in_tree(((lr_file *)node->data)->vpath, from, from_len);
-    for (node = lr_list_head(&s->dir_list); node; node = node->next)
-        n += in_tree(((lr_dir *)node->data)->vpath, from, from_len);
-    for (node = lr_list_head(&s->symlink_list); node; node = node->next)
-        n += in_tree(((lr_symlink *)node->data)->vpath, from, from_len);
-    if (n == 0)
+     * memory part way must leave the tree as it was. */
+    tree_set t;
+    if (tree_gather(s, from, &t) != 0) {
+        tree_done(&t);
+        return -1;
+    }
+    size_t nf = t.n[TS_FILE], nd = t.n[TS_DIR], nl = t.n[TS_LINK];
+    size_t n = nf + nd + nl;
+    if (n == 0) {
+        tree_done(&t);
         return 0;
+    }
 
     char **nv = calloc(n, sizeof(*nv));     /* new vpaths */
     char **nr = calloc(n, sizeof(*nr));     /* new real paths (files) */
-    size_t i = 0;
+    size_t i;
     if (!nv || !nr)
         goto oom;
-    for (node = lr_list_head(&s->file_list); node; node = node->next) {
-        lr_file *f = (lr_file *)node->data;
-        if (!in_tree(f->vpath, from, from_len))
-            continue;
+    for (i = 0; i < nf; i++) {
+        lr_file *f = t.rec[TS_FILE][i];
         nv[i] = path_cat(to, f->vpath + from_len);
         nr[i] = nv[i] ? make_real_path(s, f->drive_idx, nv[i]) : NULL;
-        if (!nr[i++])
+        if (!nr[i])
             goto oom;
     }
-    for (node = lr_list_head(&s->dir_list); node; node = node->next) {
-        lr_dir *d = (lr_dir *)node->data;
-        if (in_tree(d->vpath, from, from_len) &&
-            !(nv[i++] = path_cat(to, d->vpath + from_len)))
+    for (size_t k = 0; k < nd; k++, i++)
+        if (!(nv[i] = path_cat(to, ((lr_dir *)t.rec[TS_DIR][k])->vpath + from_len)))
             goto oom;
-    }
-    for (node = lr_list_head(&s->symlink_list); node; node = node->next) {
-        lr_symlink *sl = (lr_symlink *)node->data;
-        if (in_tree(sl->vpath, from, from_len) &&
-            !(nv[i++] = path_cat(to, sl->vpath + from_len)))
+    for (size_t k = 0; k < nl; k++, i++)
+        if (!(nv[i] = path_cat(to, ((lr_symlink *)t.rec[TS_LINK][k])->vpath + from_len)))
             goto oom;
-    }
 
-    i = 0;
-    for (node = lr_list_head(&s->file_list); node; node = node->next) {
-        lr_file *f = (lr_file *)node->data;
-        if (!in_tree(f->vpath, from, from_len))
-            continue;
+    for (i = 0; i < nf; i++) {
+        lr_file *f = t.rec[TS_FILE][i];
         lr_hash_remove(&s->file_table, &f->vpath_node);
         dindex_remove(s, f->vpath);
         free(f->vpath);
         free(f->real_path);
         f->vpath     = nv[i];
-        f->real_path = nr[i++];
+        f->real_path = nr[i];
         dindex_add(s, f->vpath);
         lr_hash_insert(&s->file_table, &f->vpath_node, f,
                        lr_hash_string(f->vpath));
     }
-    for (node = lr_list_head(&s->dir_list); node; node = node->next) {
-        lr_dir *d = (lr_dir *)node->data;
-        if (!in_tree(d->vpath, from, from_len))
-            continue;
+    for (size_t k = 0; k < nd; k++, i++) {
+        lr_dir *d = t.rec[TS_DIR][k];
         lr_hash_remove(&s->dir_table, &d->vpath_node);
         dindex_remove(s, d->vpath);
         free(d->vpath);
-        d->vpath = nv[i++];
+        d->vpath = nv[i];
         dindex_add(s, d->vpath);
         lr_hash_insert(&s->dir_table, &d->vpath_node, d,
                        lr_hash_string(d->vpath));
     }
-    for (node = lr_list_head(&s->symlink_list); node; node = node->next) {
-        lr_symlink *sl = (lr_symlink *)node->data;
-        if (!in_tree(sl->vpath, from, from_len))
-            continue;
+    for (size_t k = 0; k < nl; k++, i++) {
+        lr_symlink *sl = t.rec[TS_LINK][k];
         lr_hash_remove(&s->symlink_table, &sl->vpath_node);
         dindex_remove(s, sl->vpath);
         free(sl->vpath);
-        sl->vpath = nv[i++];
+        sl->vpath = nv[i];
         dindex_add(s, sl->vpath);
         lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl,
                        lr_hash_string(sl->vpath));
     }
     free(nv);
     free(nr);
+    tree_done(&t);
     return 0;
 
 oom:
@@ -975,19 +1146,22 @@ oom:
     }
     free(nv);
     free(nr);
+    tree_done(&t);
     return -1;
 }
 
 void state_rebuild_allocators(lr_state *s)
 {
+    state_rebuild_pos_indexes(s);          /* sorted by position */
     for (unsigned d = 0; d < s->drive_count; d++) {
         lr_pos_allocator *pa = &s->drives[d].pos_alloc;
         uint32_t high = pa->next_free;
 
-        state_rebuild_pos_index(s, d);     /* sorted by position */
         if (s->pos_index_bad[d]) {
             /* Out of memory: the gaps cannot be worked out.  The allocator
-             * keeps what the content file said. */
+             * keeps what it has (at load: only the high-water mark, which
+             * covers every file), so no position is handed out twice; gaps
+             * are reused once a rebuild succeeds. */
             fprintf(stderr, "liveraid: drive '%s': free positions not "
                             "recomputed (out of memory)\n", s->drives[d].name);
             continue;
@@ -1032,5 +1206,51 @@ int state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count)
     s->recover_dirty[s->recover_dirty_count].start = start;
     s->recover_dirty[s->recover_dirty_count].count = count;
     s->recover_dirty_count++;
+    return 0;
+}
+
+int state_file_grow(lr_state *s, lr_file *f, uint64_t new_blocks,
+                    uint32_t *dstart, uint32_t *dcount,
+                    uint32_t *ostart, uint32_t *ocount)
+{
+    lr_pos_allocator *pa    = &s->drives[f->drive_idx].pos_alloc;
+    uint32_t          old   = f->block_count;
+    uint32_t          start = f->parity_pos_start;
+
+    *ocount = 0;
+    if (new_blocks > LR_MAX_FILE_BLOCKS)
+        return -EFBIG;
+    uint32_t nb = (uint32_t)new_blocks;
+
+    if (old == 0) {
+        uint32_t pos = alloc_positions(pa, nb);
+        if (pos == UINT32_MAX)
+            return -ENOSPC;
+        f->parity_pos_start = pos;
+        *dstart = pos;
+        *dcount = nb;
+    } else if (alloc_take(pa, start + old, nb - old) == 0) {
+        *dstart = start + old;
+        *dcount = nb - old;
+    } else {
+        /* Relocating.  Freeing first lets the new range reuse the old one
+         * (with the free positions around it). */
+        free_positions(pa, start, old);
+        uint32_t pos = alloc_positions(pa, nb);
+        if (pos == UINT32_MAX) {
+            /* Just freed, so free: take the old range back. */
+            if (alloc_take(pa, start, old) != 0)
+                fprintf(stderr, "liveraid: %s: positions %u-%u could not be "
+                                "taken back\n", f->vpath, start, start + old - 1);
+            return -ENOSPC;
+        }
+        *ostart = start;
+        *ocount = old;
+        f->parity_pos_start = pos;
+        *dstart = pos;
+        *dcount = nb;
+    }
+    f->block_count = nb;
+    state_index_update(s, f, start, old);
     return 0;
 }

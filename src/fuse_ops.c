@@ -4,6 +4,7 @@
 #include <fuse_lowlevel.h>   /* fuse_session_exit */
 
 #include "fuse_ops.h"
+#include "dcall.h"
 #include "state.h"
 #include "metadata.h"
 #include "journal.h"
@@ -73,16 +74,60 @@ static int path_too_long(const lr_state *s, const char *vpath)
     return strlen(vpath) + longest + 16 >= PATH_MAX;
 }
 
+/* Does err say the drive (or the file on it) cannot be reached, so the file
+ * is read through parity and reports no extended attributes?  ENOENT: the
+ * real file is gone; EIO: unreadable; ENXIO: the drive is missing; the rest
+ * are what a drive that went away under a mount (network, FUSE, USB)
+ * answers.  Not EACCES or EPERM: those are about the caller. */
+static int backing_unavailable(int err)
+{
+    return err == ENOENT || err == EIO || err == ENXIO || err == ENOTCONN ||
+           err == ENODEV || err == ESTALE || err == ENOMEDIUM;
+}
+
+/* Is the last name in vpath longer than a name may be?  The backing
+ * filesystems refuse such names for files and directories themselves, but
+ * a symlink has no real file: without this the mount would hold names no
+ * ordinary filesystem accepts (FUSE passes names up to 1024 bytes). */
+static int name_too_long(const char *vpath)
+{
+    const char *slash = strrchr(vpath, '/');
+    return strlen(slash ? slash + 1 : vpath) > NAME_MAX;
+}
+
+/*
+ * libfuse does not pass on the unlink of a file that is still open (or the
+ * rename of another file over it): it renames the file to
+ * .fuse_hidden%08x%08x and unlinks that name after the last close.  Kept
+ * as a rename, the hidden name would be a record like any other: saved in
+ * the content file, left behind for good by a crash, and keeping its
+ * directory from being removed.  So a rename to such a name is taken as
+ * the unlink it stands for (the open handles keep working), unlinking such
+ * a name that is not there succeeds, and nothing else may take such a name.
+ */
+static int is_fuse_hidden(const char *vpath)
+{
+    const char *slash = strrchr(vpath, '/');
+    const char *name  = slash ? slash + 1 : vpath;
+    if (strncmp(name, ".fuse_hidden", 12) != 0 || strlen(name) != 28)
+        return 0;
+    for (const char *c = name + 12; *c; c++)
+        if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f')))
+            return 0;
+    return 1;
+}
+
 /* New entries belong to whoever made them.  Only root can give them away;
  * otherwise they belong to liveraid's user, who is the caller or someone
  * the caller was let in by (allow_other). */
-static void give_to_caller(const char *real, int fd, uid_t *uid, gid_t *gid)
+static void give_to_caller(lr_state *s, unsigned d, const char *real, int fd,
+                           uid_t *uid, gid_t *gid)
 {
     if (geteuid() != 0)
         return;
     struct fuse_context *ctx = fuse_get_context();
-    int rc = fd >= 0 ? fchown(fd, ctx->uid, ctx->gid)
-                     : lchown(real, ctx->uid, ctx->gid);
+    int rc = fd >= 0 ? dc_fchown(s, d, fd, ctx->uid, ctx->gid)
+                     : dc_lchown(s, d, real, ctx->uid, ctx->gid);
     if (rc == 0) {
         *uid = ctx->uid;
         *gid = ctx->gid;
@@ -258,9 +303,12 @@ static void drop_suid_sgid(lr_file *f, int fd)
      * stored mode follows the real file. */
     mode_t perms = (f->mode & ~kill) & 07777;
     struct stat st;
-    int rc = fd >= 0 ? fchmod(fd, real_file_mode(perms))
-                     : chmod(f->real_path, real_file_mode(perms));
-    if (rc != 0 && (fd >= 0 ? fstat(fd, &st) : lstat(f->real_path, &st)) == 0)
+    lr_state *s = g_state;
+    unsigned  d = f->drive_idx;
+    int rc = fd >= 0 ? dc_fchmod(s, d, fd, real_file_mode(perms))
+                     : dc_chmod(s, d, f->real_path, real_file_mode(perms));
+    if (rc != 0 && (fd >= 0 ? dc_fstat(s, d, fd, &st)
+                            : dc_lstat(s, d, f->real_path, &st)) == 0)
         perms = (perms & ~(mode_t)(S_ISUID | S_ISGID)) |
                 (st.st_mode & (S_ISUID | S_ISGID));
     f->mode = (f->mode & ~(mode_t)07777) | perms;
@@ -288,7 +336,7 @@ static void file_emptied(lr_state *s, lr_file *f, int fd)
     f->change_seq++;
     drop_suid_sgid(f, fd);
     struct stat st;
-    if (fstat(fd, &st) == 0) {
+    if (dc_fstat(s, f->drive_idx, fd, &st) == 0) {
         f->mtime_sec  = st.st_mtim.tv_sec;
         f->mtime_nsec = st.st_mtim.tv_nsec;
     }
@@ -333,7 +381,7 @@ static int is_any_dir(lr_state *s, const char *vpath)
             continue;
         real_path_on_drive(s, i, vpath, real, sizeof(real));
         struct stat st;
-        if (lstat(real, &st) == 0 && S_ISDIR(st.st_mode))
+        if (dc_lstat(s, i, real, &st) == 0 && S_ISDIR(st.st_mode))
             return 1;
     }
     return 0;
@@ -356,9 +404,11 @@ static lr_dir *dir_get_or_create(lr_state *s, const char *path)
 
     for (unsigned i = 0; i < s->drive_count; i++) {
         char real[PATH_MAX];
+        if (state_drive_absent(s, i))
+            continue;
         real_path_on_drive(s, i, path, real, sizeof(real));
         struct stat st;
-        if (lstat(real, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (dc_lstat(s, i, real, &st) == 0 && S_ISDIR(st.st_mode)) {
             d->mode       = st.st_mode;
             d->uid        = st.st_uid;
             d->gid        = st.st_gid;
@@ -378,26 +428,27 @@ static lr_dir *dir_get_or_create(lr_state *s, const char *path)
  * Helper: copy every extended attribute of directory src to directory dst.
  * Best effort: an attribute that cannot be read or written is skipped.
  *------------------------------------------------------------------*/
-static void copy_dir_xattrs(const char *src, const char *dst)
+static void copy_dir_xattrs(lr_state *s, unsigned sd, const char *src,
+                            unsigned dd, const char *dst)
 {
-    ssize_t len = llistxattr(src, NULL, 0);
+    ssize_t len = dc_llistxattr(s, sd, src, NULL, 0);
     if (len <= 0)
         return;
     char *names = malloc((size_t)len);
     if (!names)
         return;
-    len = llistxattr(src, names, (size_t)len);
+    len = dc_llistxattr(s, sd, src, names, (size_t)len);
 
     for (char *n = names; len > 0 && n < names + len; n += strlen(n) + 1) {
-        ssize_t vlen = lgetxattr(src, n, NULL, 0);
+        ssize_t vlen = dc_lgetxattr(s, sd, src, n, NULL, 0);
         if (vlen < 0)
             continue;
         char *val = malloc(vlen ? (size_t)vlen : 1);
         if (!val)
             break;
-        vlen = lgetxattr(src, n, val, (size_t)vlen);
+        vlen = dc_lgetxattr(s, sd, src, n, val, (size_t)vlen);
         if (vlen >= 0)
-            lsetxattr(dst, n, val, (size_t)vlen, 0);
+            dc_lsetxattr(s, dd, dst, n, val, (size_t)vlen, 0);
         free(val);
     }
     free(names);
@@ -409,12 +460,14 @@ static void copy_dir_xattrs(const char *src, const char *dst)
  * another drive when one exists (mode 0755 otherwise).
  * Caller must hold state_lock (at least rdlock).
  *------------------------------------------------------------------*/
-static void make_backing_dir(lr_state *s, unsigned drive_idx,
-                             const char *real_dir)
+/* Make one backing directory (its parent exists).  0, or the errno of a
+ * mkdir that failed for another reason than the directory being there. */
+static int make_backing_dir(lr_state *s, unsigned drive_idx,
+                            const char *real_dir)
 {
     struct stat st;
-    if (lstat(real_dir, &st) == 0)
-        return;
+    if (dc_lstat(s, drive_idx, real_dir, &st) == 0)
+        return 0;
 
     /* Virtual path = '/' + the part after the drive directory */
     char vpath[PATH_MAX];
@@ -430,21 +483,24 @@ static void make_backing_dir(lr_state *s, unsigned drive_idx,
             continue;
         char other[PATH_MAX];
         real_path_on_drive(s, i, vpath, other, sizeof(other));
-        if (lstat(other, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (dc_lstat(s, i, other, &st) == 0 && S_ISDIR(st.st_mode)) {
             mode_t mode = rec ? rec->mode : st.st_mode;
-            if (mkdir(real_dir, real_dir_mode(mode)) == 0) {
-                if (lchown(real_dir, rec ? rec->uid : st.st_uid,
-                           rec ? rec->gid : st.st_gid) != 0) { /* best effort */ }
-                chmod(real_dir, real_dir_mode(mode));
-                copy_dir_xattrs(other, real_dir);
-            }
-            return;
+            if (dc_mkdir(s, drive_idx, real_dir, real_dir_mode(mode)) != 0)
+                return errno == EEXIST ? 0 : errno;
+            if (dc_lchown(s, drive_idx, real_dir, rec ? rec->uid : st.st_uid,
+                          rec ? rec->gid : st.st_gid) != 0) { /* best effort */ }
+            dc_chmod(s, drive_idx, real_dir, real_dir_mode(mode));
+            copy_dir_xattrs(s, i, other, drive_idx, real_dir);
+            return 0;
         }
     }
-    if (mkdir(real_dir, real_dir_mode(rec ? rec->mode : 0755)) == 0 && rec) {
-        if (lchown(real_dir, rec->uid, rec->gid) != 0) { /* best effort */ }
-        chmod(real_dir, real_dir_mode(rec->mode));
+    if (dc_mkdir(s, drive_idx, real_dir, real_dir_mode(rec ? rec->mode : 0755)) != 0)
+        return errno == EEXIST ? 0 : errno;
+    if (rec) {
+        if (dc_lchown(s, drive_idx, real_dir, rec->uid, rec->gid) != 0) { /* best effort */ }
+        dc_chmod(s, drive_idx, real_dir, real_dir_mode(rec->mode));
     }
+    return 0;
 }
 
 /*--------------------------------------------------------------------
@@ -454,8 +510,11 @@ static void make_backing_dir(lr_state *s, unsigned drive_idx,
  *
  * Caller must hold state_lock (at least rdlock).
  *------------------------------------------------------------------*/
-static void mkdirs_p(lr_state *s, unsigned drive_idx,
-                     const char *real_file_path)
+/* Make the backing directories above real_file_path on a drive.  0, or
+ * the errno of the first that could not be made (ENOSPC, EROFS, ...), which
+ * the caller reports instead of the ENOENT the next call would get. */
+static int mkdirs_p(lr_state *s, unsigned drive_idx,
+                    const char *real_file_path)
 {
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s", real_file_path);
@@ -467,20 +526,27 @@ static void mkdirs_p(lr_state *s, unsigned drive_idx,
      * its place on the filesystem underneath. */
     char *slash = strrchr(tmp, '/');
     if (!slash || (size_t)(slash - tmp) < drive_dir_len)
-        return;
+        return 0;
     *slash = '\0'; /* tmp is now the parent directory real path */
+
+    /* Usually it is there already: one call instead of one per component. */
+    struct stat st;
+    if (dc_lstat(s, drive_idx, tmp, &st) == 0)
+        return 0;
 
     /* Walk from left, creating each missing component */
     for (char *p = tmp + drive_dir_len; *p; p++) {
         if (*p != '/')
             continue;
         *p = '\0';
-        make_backing_dir(s, drive_idx, tmp);
+        int err = make_backing_dir(s, drive_idx, tmp);
         *p = '/';
+        if (err)
+            return err;
     }
 
     /* Final (leaf) directory */
-    make_backing_dir(s, drive_idx, tmp);
+    return make_backing_dir(s, drive_idx, tmp);
 }
 
 /*--------------------------------------------------------------------
@@ -503,7 +569,7 @@ static int backing_dir_stat(lr_state *s, const char *path, struct stat *st)
         if (state_drive_absent(s, i))
             continue;
         real_path_on_drive(s, i, path, real, sizeof(real));
-        if (lstat(real, &real_st) == 0 && S_ISDIR(real_st.st_mode)) {
+        if (dc_lstat(s, i, real, &real_st) == 0 && S_ISDIR(real_st.st_mode)) {
             if (st) {
                 *st = real_st;
                 st->st_nlink = 2;
@@ -558,6 +624,11 @@ static int lr_getattr(const char *path, struct stat *st,
         return 0;
     }
 
+    /* A handle libfuse could not find a name for (its directory was
+     * removed while it was open) comes with neither. */
+    if (!path)
+        return -ESTALE;
+
     /* Root directory: the first drive's root, if one is there. */
     if (strcmp(path, "/") == 0) {
         if (!backing_dir_stat(s, "/", st))
@@ -570,12 +641,12 @@ static int lr_getattr(const char *path, struct stat *st,
     /* Real file? */
     lr_file *f = state_find_file(s, path);
     if (f) {
-        lr_file rec  = record_attrs(f);
-        char   *real = state_drive_absent(s, f->drive_idx)
-                       ? NULL : strdup(f->real_path);
+        lr_file  rec  = record_attrs(f);
+        unsigned d    = f->drive_idx;
+        char    *real = state_drive_absent(s, d) ? NULL : strdup(f->real_path);
         pthread_rwlock_unlock(&s->state_lock);
         struct stat real_st;
-        if (real && lstat(real, &real_st) == 0) {
+        if (real && dc_lstat(s, d, real, &real_st) == 0) {
             *st = real_st;
             stat_with_record(&rec, st);
         } else {
@@ -596,6 +667,9 @@ static int lr_getattr(const char *path, struct stat *st,
         st->st_gid          = sl->gid;
         st->st_mtim.tv_sec  = sl->mtime_sec;
         st->st_mtim.tv_nsec = sl->mtime_nsec;
+        st->st_atim         = st->st_mtim;   /* only mtime is stored */
+        st->st_ctim         = st->st_mtim;
+        st->st_blksize      = 4096;
         pthread_rwlock_unlock(&s->state_lock);
         return 0;
     }
@@ -640,6 +714,7 @@ static int lr_getattr(const char *path, struct stat *st,
 typedef struct {
     lr_hash_node node;      /* in rd_list.names */
     char        *real;      /* readdir-plus: a file on a present drive */
+    unsigned     drive;     /* that drive */
     mode_t       rec_mode;  /* that file's recorded mode (0: the real one) */
     struct stat  st;        /* readdir-plus: attributes from the record */
     int          have_st;
@@ -711,6 +786,7 @@ static int rd_add_child(const char *name, void *arg)
         stat_from_record(f, &e->st);
         e->have_st  = 1;
         e->rec_mode = f->mode;
+        e->drive    = f->drive_idx;
         if (!state_drive_absent(s, f->drive_idx) &&
             !(e->real = strdup(f->real_path))) {
             l->oom = 1;
@@ -813,7 +889,7 @@ static int lr_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
         }
         struct stat st = e->st;
         struct stat real_st;
-        if (e->real && lstat(e->real, &real_st) == 0) {
+        if (e->real && dc_lstat(s, e->drive, e->real, &real_st) == 0) {
             /* the real file's, with the mode and owner from the record */
             if (e->rec_mode)
                 real_st.st_mode = (real_st.st_mode & S_IFMT) |
@@ -836,36 +912,47 @@ static int lr_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
         real_path_on_drive(s, i, path, real, sizeof(real));
         pthread_rwlock_unlock(&s->state_lock);
 
-        DIR *dp = opendir(real);
-        if (!dp)
+        /* The listing goes on without a drive whose directory cannot be
+         * read (the records, and the other drives, still answer), but not
+         * silently: directories only that drive holds are missing from it.
+         * It is read whole in the drive's pool, so a drive that hangs
+         * holds the listing up for drive_timeout at most. */
+        char  *names = NULL;
+        size_t len   = 0;
+        if (dc_list_dir(s, i, real, &names, &len) != 0) {
+            if (errno != ENOENT && errno != ENOTDIR)
+                fprintf(stderr, "liveraid: listing %s: cannot read it on drive "
+                                "'%s': %s; directories only that drive holds "
+                                "are not listed\n", path, s->drives[i].name,
+                        strerror(errno));
             continue;
-        struct dirent *de;
-        while ((de = readdir(dp)) != NULL && !l.oom) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+        }
+        for (size_t off = 0; off < len && !l.oom; ) {
+            unsigned char type = (unsigned char)names[off];
+            const char   *name = names + off + 1;
+            off += strlen(name) + 2;
+            if (type != DT_DIR && type != DT_UNKNOWN)
                 continue;
-            if (de->d_type != DT_DIR && de->d_type != DT_UNKNOWN)
-                continue;
-            if (lr_hash_search(&l.names, lr_hash_string(de->d_name),
-                               rd_name_cmp, de->d_name))
+            if (lr_hash_search(&l.names, lr_hash_string(name), rd_name_cmp,
+                               name))
                 continue;
             char sub[PATH_MAX + 256];
-            snprintf(sub, sizeof(sub), "%s/%s", real, de->d_name);
+            snprintf(sub, sizeof(sub), "%s/%s", real, name);
             struct stat st;
             int have_stat = 0;
-            if (de->d_type == DT_UNKNOWN || l.plus) {
-                have_stat = (lstat(sub, &st) == 0);
-                if (de->d_type == DT_UNKNOWN &&
-                    (!have_stat || !S_ISDIR(st.st_mode)))
+            if (type == DT_UNKNOWN || l.plus) {
+                have_stat = (dc_lstat(s, i, sub, &st) == 0);
+                if (type == DT_UNKNOWN && (!have_stat || !S_ISDIR(st.st_mode)))
                     continue;
             }
-            if (!rd_add_name(&l, de->d_name))
+            if (!rd_add_name(&l, name))
                 continue;
             if (l.plus && have_stat)
-                filler(buf, de->d_name, &st, 0, FUSE_FILL_DIR_PLUS);
+                filler(buf, name, &st, 0, FUSE_FILL_DIR_PLUS);
             else
-                filler(buf, de->d_name, NULL, 0, 0);
+                filler(buf, name, NULL, 0, 0);
         }
-        closedir(dp);
+        free(names);
     }
 
     for (size_t i = 0; i < l.n; i++) {
@@ -932,14 +1019,17 @@ static int lr_open(const char *path, struct fuse_file_info *fi)
     } else if (fi->flags & O_TRUNC) {
         /* The kernel passes O_TRUNC through, so this open empties the real
          * file; bring size and parity positions in line under the same lock. */
-        fd = open(real, backing_flags(fi->flags) & ~O_CREAT);
+        fd = dc_open(s, f->drive_idx, real, backing_flags(fi->flags) & ~O_CREAT, 0);
         saved = errno;
         if (fd >= 0)
             file_emptied(s, f, fd);
         pthread_rwlock_unlock(&s->state_lock);
     } else {
+        /* Through the drive's pool too: on a drive that hangs, a read-only
+         * open then gives up (EIO) and reads through parity. */
+        unsigned d = f->drive_idx;
         pthread_rwlock_unlock(&s->state_lock);
-        fd = open(real, backing_flags(fi->flags) & ~O_CREAT);
+        fd = dc_open(s, d, real, backing_flags(fi->flags) & ~O_CREAT, 0);
         saved = errno;
     }
     if (fd >= 0) {
@@ -949,8 +1039,7 @@ static int lr_open(const char *path, struct fuse_file_info *fi)
     }
 
     /* Open failed.  For read-only opens, allow recovery via parity. */
-    if ((fi->flags & O_ACCMODE) == O_RDONLY &&
-        (saved == ENOENT || saved == EIO || saved == ENXIO) &&
+    if ((fi->flags & O_ACCMODE) == O_RDONLY && backing_unavailable(saved) &&
         has_parity) {
         fh->fd = -1;
         fi->fh = (uint64_t)(uintptr_t)fh;
@@ -983,7 +1072,7 @@ static int lr_release(const char *path, struct fuse_file_info *fi)
      * real file cannot be seen). */
     if ((fi->flags & O_ACCMODE) != O_RDONLY && !f->unlinked) {
         struct stat st;
-        if (fh->fd >= 0 && fstat(fh->fd, &st) == 0) {
+        if (fh->fd >= 0 && dc_fstat(s, f->drive_idx, fh->fd, &st) == 0) {
             f->mtime_sec  = st.st_mtim.tv_sec;
             f->mtime_nsec = st.st_mtim.tv_nsec;
         }
@@ -1012,10 +1101,11 @@ static int handle_fd(lr_state *s, lr_fh_t *fh)
         return fd;
     char real[PATH_MAX] = "";
     pthread_rwlock_rdlock(&s->state_lock);
-    if (!fh->file->unlinked && !state_drive_absent(s, fh->file->drive_idx))
+    unsigned d = fh->file->drive_idx;
+    if (!fh->file->unlinked && !state_drive_absent(s, d))
         snprintf(real, sizeof(real), "%s", fh->file->real_path);
     pthread_rwlock_unlock(&s->state_lock);
-    int nfd = real[0] ? open(real, O_RDONLY | O_CLOEXEC) : -1;
+    int nfd = real[0] ? dc_open(s, d, real, O_RDONLY | O_CLOEXEC, 0) : -1;
     if (nfd < 0)
         return -1;
     int expected = -1;
@@ -1127,7 +1217,7 @@ static int lr_read(const char *path, char *buf, size_t size, off_t offset,
                 break;                  /* the real file ends here */
             if (errno == EINTR)
                 continue;
-            if (errno != EIO)
+            if (!backing_unavailable(errno))
                 return done > 0 ? (int)done : -errno;
             break;                      /* unreadable: recover the rest */
         }
@@ -1164,6 +1254,8 @@ static int lr_create(const char *path, mode_t mode,
 
     if (path_too_long(s, path))
         return -ENAMETOOLONG;
+    if (is_fuse_hidden(path))
+        return -EPERM;
     if (fi->flags & O_DIRECT)
         fi->direct_io = 1;
 
@@ -1207,17 +1299,23 @@ static int lr_create(const char *path, mode_t mode,
 
             char real[PATH_MAX];
             real_path_on_drive(s, d, path, real, sizeof(real));
-            mkdirs_p(s, d, real);
+            int perr = mkdirs_p(s, d, real);
 
             /* O_EXCL: a real file already there that the content file does
              * not know is never silently taken over as this new, empty one. */
-            fd = open(real, backing_flags(fi->flags) | O_CREAT | O_EXCL,
-                      real_file_mode(mode));
+            if (perr) {
+                fd    = -1;
+                errno = perr;
+            } else {
+                fd = dc_open(s, d, real,
+                             backing_flags(fi->flags) | O_CREAT | O_EXCL,
+                             real_file_mode(mode));
+            }
             if (fd >= 0) {
                 f = lr_file_new(s, d, path);
                 if (!f) {
-                    close(fd);
-                    unlink(real);
+                    dc_close(s, d, fd);
+                    dc_unlink(s, d, real);
                     pthread_rwlock_unlock(&s->state_lock);
                     free(fh);
                     return -ENOMEM;
@@ -1227,15 +1325,18 @@ static int lr_create(const char *path, mode_t mode,
                 f->uid  = getuid();
                 f->gid  = getgid();
                 struct stat st;
-                if (fstat(fd, &st) == 0) {
+                if (dc_fstat(s, d, fd, &st) == 0) {
                     f->uid        = st.st_uid;
                     f->gid        = st.st_gid;
                     f->mtime_sec  = st.st_mtim.tv_sec;
                     f->mtime_nsec = st.st_mtim.tv_nsec;
                 } else {
-                    f->mtime_sec  = time(NULL);
+                    struct timespec now;
+                    clock_gettime(CLOCK_REALTIME, &now);
+                    f->mtime_sec  = now.tv_sec;
+                    f->mtime_nsec = now.tv_nsec;
                 }
-                give_to_caller(real, fd, &f->uid, &f->gid);
+                give_to_caller(s, d, real, fd, &f->uid, &f->gid);
 
                 state_insert_file(s, f);     /* no blocks: not indexed */
                 intent_log_file(s, f);
@@ -1249,7 +1350,7 @@ static int lr_create(const char *path, mode_t mode,
                  * back, or there before the drive joined.  Adopt it (with
                  * parity) and open it as the existing file it is. */
                 struct stat st;
-                if (lstat(real, &st) != 0 || !S_ISREG(st.st_mode) ||
+                if (dc_lstat(s, d, real, &st) != 0 || !S_ISREG(st.st_mode) ||
                     !(f = import_adopt_file(s, d, path, real, &st))) {
                     pthread_rwlock_unlock(&s->state_lock);
                     free(fh);
@@ -1285,7 +1386,8 @@ static int lr_create(const char *path, mode_t mode,
         }
         /* Without O_CREAT: a record whose real file is gone must not get an
          * empty real file under it. */
-        fd = open(f->real_path, backing_flags(fi->flags) & ~(O_CREAT | O_EXCL));
+        fd = dc_open(s, f->drive_idx, f->real_path,
+                     backing_flags(fi->flags) & ~(O_CREAT | O_EXCL), 0);
         if (fd < 0) {
             int saved = errno;
             pthread_rwlock_unlock(&s->state_lock);
@@ -1316,8 +1418,11 @@ static int lr_do_symlink(const char *target, const char *link_path)
 {
     lr_state *s = g_state;
 
-    if (strlen(target) >= PATH_MAX || path_too_long(s, link_path))
+    if (strlen(target) >= PATH_MAX || path_too_long(s, link_path) ||
+        name_too_long(link_path))
         return -ENAMETOOLONG;
+    if (is_fuse_hidden(link_path))
+        return -EPERM;
 
     pthread_rwlock_wrlock(&s->state_lock);
 
@@ -1336,7 +1441,10 @@ static int lr_do_symlink(const char *target, const char *link_path)
         pthread_rwlock_unlock(&s->state_lock);
         return -ENOMEM;
     }
-    sl->mtime_sec = time(NULL);
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    sl->mtime_sec  = now.tv_sec;
+    sl->mtime_nsec = now.tv_nsec;
     sl->uid       = (uid_t)fuse_get_context()->uid;
     sl->gid       = (gid_t)fuse_get_context()->gid;
 
@@ -1387,7 +1495,9 @@ static int lr_unlink(const char *path)
             return 0;
         }
         pthread_rwlock_unlock(&s->state_lock);
-        return -ENOENT;
+        /* libfuse's unlink of a hidden name after the last close: the file
+         * went when it was hidden (is_fuse_hidden). */
+        return is_fuse_hidden(path) ? 0 : -ENOENT;
     }
 
     /* On a missing drive the real file is out of reach: dropping the record
@@ -1399,7 +1509,7 @@ static int lr_unlink(const char *path)
 
     /* The real file first, under the lock: if it cannot be removed the file
      * stays, record and all, rather than live on outside the array. */
-    if (unlink(f->real_path) != 0 && errno != ENOENT) {
+    if (dc_unlink(s, f->drive_idx, f->real_path) != 0 && errno != ENOENT) {
         int saved = errno;
         pthread_rwlock_unlock(&s->state_lock);
         return -saved;
@@ -1420,19 +1530,60 @@ static int lr_unlink(const char *path)
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1u << 0)
 #endif
-#ifndef RENAME_EXCHANGE
-#define RENAME_EXCHANGE  (1u << 1)
-#endif
+
+/* Move a real file out of the way, to a name of its own next to it on the
+ * same drive, before a rename that replaces it from another drive: until
+ * that rename is done it can be put back.  0 with *aside set ("" if there
+ * was nothing to move), or -1 with errno. */
+static int set_aside(lr_state *s, unsigned d, const char *real,
+                     char *aside, size_t sz)
+{
+    static unsigned seq;
+    aside[0] = '\0';
+    for (int tries = 0; tries < 100; tries++) {
+        struct stat st;
+        int n = snprintf(aside, sz, "%s.lr-replaced-%u", real, ++seq);
+        if (n < 0 || (size_t)n >= sz) {
+            aside[0] = '\0';
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        if (dc_lstat(s, d, aside, &st) == 0)
+            continue;                       /* taken: another name */
+        if (errno != ENOENT)
+            break;
+        if (dc_rename(s, d, real, aside) == 0)
+            return 0;
+        if (errno == ENOENT) {              /* nothing there to move */
+            aside[0] = '\0';
+            return 0;
+        }
+        break;
+    }
+    int e = errno ? errno : EEXIST;
+    aside[0] = '\0';
+    errno = e;
+    return -1;
+}
 
 static int lr_rename(const char *from, const char *to, unsigned int flags)
 {
-    /* Atomic exchange of two paths is not supported */
-    if (flags & RENAME_EXCHANGE)
+    /* Only RENAME_NOREPLACE is supported: an atomic exchange cannot be
+     * made across drives, and a whiteout cannot be made at all. */
+    if (flags & ~RENAME_NOREPLACE)
         return -EINVAL;
 
     lr_state *s = g_state;
 
-    if (path_too_long(s, to))
+    if (is_fuse_hidden(to)) {
+        /* libfuse hiding an open file: this is its unlink. */
+        pthread_rwlock_rdlock(&s->state_lock);
+        int is_file = state_find_file(s, from) != NULL;
+        pthread_rwlock_unlock(&s->state_lock);
+        return is_file ? lr_unlink(from) : -EPERM;
+    }
+
+    if (path_too_long(s, to) || name_too_long(to))
         return -ENAMETOOLONG;
 
     pthread_rwlock_wrlock(&s->state_lock);
@@ -1480,7 +1631,8 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
                 int refuse = 0;
                 if (state_drive_absent(s, old_file->drive_idx))
                     refuse = -EROFS;
-                else if (unlink(old_file->real_path) != 0 && errno != ENOENT)
+                else if (dc_unlink(s, old_file->drive_idx, old_file->real_path) != 0 &&
+                         errno != ENOENT)
                     refuse = -errno;
                 if (refuse) {
                     pthread_rwlock_unlock(&s->state_lock);
@@ -1584,7 +1736,7 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
             for (unsigned i = 0; i < s->drive_count; i++) {
                 char real_to[PATH_MAX];
                 real_path_on_drive(s, i, to, real_to, sizeof(real_to));
-                if (rmdir(real_to) != 0 && errno != ENOENT) {
+                if (dc_rmdir(s, i, real_to) != 0 && errno != ENOENT) {
                     int saved = errno;
                     pthread_rwlock_unlock(&s->state_lock);
                     return -saved;
@@ -1605,9 +1757,11 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
             real_path_on_drive(s, i, from, real_from, sizeof(real_from));
             real_path_on_drive(s, i, to,   real_to,   sizeof(real_to));
             struct stat st;
-            if (lstat(real_from, &st) == 0 && S_ISDIR(st.st_mode)) {
-                mkdirs_p(s, i, real_to);
-                if (rename(real_from, real_to) != 0)
+            if (dc_lstat(s, i, real_from, &st) == 0 && S_ISDIR(st.st_mode)) {
+                int perr = mkdirs_p(s, i, real_to);
+                if (perr)
+                    rc = -perr;
+                else if (dc_rename(s, i, real_from, real_to) != 0)
                     rc = -errno;
                 else
                     moved[i] = 1;
@@ -1636,7 +1790,7 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
                 char real_from[PATH_MAX], real_to[PATH_MAX];
                 real_path_on_drive(s, i, from, real_from, sizeof(real_from));
                 real_path_on_drive(s, i, to,   real_to,   sizeof(real_to));
-                if (rename(real_to, real_from) != 0)
+                if (dc_rename(s, i, real_to, real_from) != 0)
                     fprintf(stderr, "liveraid: rename of '%s' failed and "
                                     "'%s' could not be moved back to '%s': "
                                     "%s\n", from, real_to, real_from,
@@ -1703,22 +1857,44 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
     }
     char *old_vpath = f->vpath, *old_rpath = f->real_path;
 
+    __atomic_fetch_add(&s->path_seq, 1, __ATOMIC_SEQ_CST);  /* see lr_state */
+
+    /* A file at the destination on another drive is not replaced by
+     * rename(2): its real file is moved aside first (if that cannot be
+     * done, nothing changes), and removed once the rename is done. Left
+     * where it is, it would resurface under a later create of the name. */
+    char aside[PATH_MAX + 32] = "";
+    unsigned ed = existing ? existing->drive_idx : 0;
+    if (existing && ed != f->drive_idx &&
+        set_aside(s, ed, existing->real_path, aside, sizeof(aside)) != 0) {
+        int e = errno;
+        free(new_vpath);
+        free(new_rpath);
+        pthread_rwlock_unlock(&s->state_lock);
+        return -e;
+    }
+
     state_unlink_file(s, f);
     f->vpath     = new_vpath;
     f->real_path = new_rpath;
 
     /* Create parent directories for new path, inheriting modes */
-    mkdirs_p(s, f->drive_idx, new_real);
+    int saved = mkdirs_p(s, f->drive_idx, new_real);
 
-    __atomic_fetch_add(&s->path_seq, 1, __ATOMIC_SEQ_CST);  /* see lr_state */
-    if (rename(old_real, new_real) != 0) {
-        int saved = errno;
-        /* Rollback: restore f to its original path */
+    if (!saved && dc_rename(s, f->drive_idx, old_real, new_real) != 0)
+        saved = errno;
+    if (saved) {
+        /* Rollback: restore f to its original path, and the file it was
+         * to replace to its place. */
         f->vpath     = old_vpath;
         f->real_path = old_rpath;
         free(new_vpath);
         free(new_rpath);
         state_insert_file(s, f);
+        if (aside[0] && dc_rename(s, ed, aside, existing->real_path) != 0)
+            fprintf(stderr, "liveraid: rename over %s failed, and the file "
+                            "it was to replace could not be put back from "
+                            "'%s': %s\n", to, aside, strerror(errno));
         pthread_rwlock_unlock(&s->state_lock);
         return -saved;
     }
@@ -1727,14 +1903,12 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
 
     /* rename() succeeded: discard whatever was at the destination.  A file
      * on the same drive was replaced by rename(2) itself; one on another
-     * drive still has its real file, which must go too or it would linger
-     * as an orphan and resurface under a later create of the same name. */
+     * drive was moved aside above. */
     if (existing) {
-        if (existing->drive_idx != f->drive_idx &&
-            unlink(existing->real_path) != 0 && errno != ENOENT)
-            fprintf(stderr, "liveraid: rename over %s: the old file's real "
-                            "file '%s' could not be removed: %s\n", to,
-                    existing->real_path, strerror(errno));
+        if (aside[0] && dc_unlink(s, ed, aside) != 0 && errno != ENOENT)
+            fprintf(stderr, "liveraid: rename over %s: the replaced file, "
+                            "moved aside to '%s', could not be removed: %s\n",
+                    to, aside, strerror(errno));
         file_drop(s, existing);
     }
     lr_symlink_free(state_remove_symlink(s, to));
@@ -1763,6 +1937,8 @@ static int lr_mkdir(const char *path, mode_t mode)
 
     if (path_too_long(s, path))
         return -ENAMETOOLONG;
+    if (is_fuse_hidden(path))
+        return -EPERM;
 
     /* Pre-allocate the dir record before taking the lock to avoid
      * holding wrlock during malloc (which may block). */
@@ -1789,8 +1965,9 @@ static int lr_mkdir(const char *path, mode_t mode)
     unsigned char tried[LR_DRIVE_MAX] = { 0 };
     int first_err = 0;
     char real[PATH_MAX];
+    unsigned drive_idx;
     for (;;) {
-        unsigned drive_idx = state_pick_drive_except(s, tried);
+        drive_idx = state_pick_drive_except(s, tried);
         if (drive_idx == UINT32_MAX) {
             pthread_rwlock_unlock(&s->state_lock);
             lr_dir_free(d);
@@ -1800,13 +1977,13 @@ static int lr_mkdir(const char *path, mode_t mode)
         real_path_on_drive(s, drive_idx, path, real, sizeof(real));
 
         /* Ensure parent directories exist on this drive before mkdir. */
-        mkdirs_p(s, drive_idx, real);
+        int perr = mkdirs_p(s, drive_idx, real);
 
         /* Keep wrlock held through mkdir: prevents a concurrent lr_mkdir for
          * the same path from inserting a duplicate dir_table entry. */
-        if (mkdir(real, real_dir_mode(mode)) == 0)
+        if (!perr && dc_mkdir(s, drive_idx, real, real_dir_mode(mode)) == 0)
             break;
-        int err = errno;
+        int err = perr ? perr : errno;
         if (err != EROFS && err != ENOSPC && err != EDQUOT && err != EACCES &&
             err != EPERM && err != ENOENT && err != EIO) {
             pthread_rwlock_unlock(&s->state_lock);
@@ -1823,13 +2000,13 @@ static int lr_mkdir(const char *path, mode_t mode)
     d->uid  = getuid();
     d->gid  = getgid();
     struct stat st;
-    if (lstat(real, &st) == 0) {
+    if (dc_lstat(s, drive_idx, real, &st) == 0) {
         d->uid        = st.st_uid;
         d->gid        = st.st_gid;
         d->mtime_sec  = st.st_mtim.tv_sec;
         d->mtime_nsec = st.st_mtim.tv_nsec;
     }
-    give_to_caller(real, -1, &d->uid, &d->gid);
+    give_to_caller(s, drive_idx, real, -1, &d->uid, &d->gid);
     state_insert_dir(s, d);
     intent_log_dir(s, d);
     touch_parent(s, path);
@@ -1865,19 +2042,13 @@ static int lr_rmdir(const char *path)
         if (state_drive_absent(s, i))
             continue;
         real_path_on_drive(s, i, path, real, sizeof(real));
-        if (lstat(real, &st) != 0 || !S_ISDIR(st.st_mode))
+        if (dc_lstat(s, i, real, &st) != 0 || !S_ISDIR(st.st_mode))
             continue;
         has[i] = 1;
-        DIR *dp = opendir(real);
-        struct dirent *de;
-        while (dp && (de = readdir(dp)) != NULL)
-            if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..")) {
-                untracked[i / 64] |= 1ull << (i % 64);
-                any_untracked = 1;
-                break;
-            }
-        if (dp)
-            closedir(dp);
+        if (dc_dir_has_entries(s, i, real) == 1) {
+            untracked[i / 64] |= 1ull << (i % 64);
+            any_untracked = 1;
+        }
     }
 
     if (any_untracked) {
@@ -1899,7 +2070,7 @@ static int lr_rmdir(const char *path)
             continue;
         char real[PATH_MAX];
         real_path_on_drive(s, i, path, real, sizeof(real));
-        if (rmdir(real) != 0 && errno != ENOENT)
+        if (dc_rmdir(s, i, real) != 0 && errno != ENOENT)
             rc = -errno;
     }
     if (rc != 0) {
@@ -1917,63 +2088,28 @@ static int lr_rmdir(const char *path)
 }
 
 /*
- * Give f new_blocks positions, more than it has.  In place when the
- * positions right after its range are free (at the high-water mark, or in a
- * free extent), so only the new blocks need parity; otherwise at a new
- * range, with the old one marked dirty and freed.  Returns 0 with
- * *dstart and *dcount the positions whose parity the caller must mark dirty, or
- * -EFBIG / -ENOSPC with f's positions as they were.  Caller holds
- * state_lock (wrlock).
+ * Give f new_blocks positions, more than it has (state_file_grow), unless a
+ * parity volume is full.  Returns 0 with *dstart and *dcount the positions
+ * whose parity the caller must mark dirty (a range the file moved from is
+ * marked here), or -EFBIG / -ENOSPC with f's positions as they were.
+ * Caller holds state_lock (wrlock).
  */
 static int file_grow_positions(lr_state *s, lr_file *f, uint64_t new_blocks,
                                uint32_t *dstart, uint32_t *dcount)
 {
-    lr_pos_allocator *pa  = &s->drives[f->drive_idx].pos_alloc;
-    uint32_t          old = f->block_count;
-    uint32_t          start = f->parity_pos_start;
-
     if (new_blocks > LR_MAX_FILE_BLOCKS)
         return -EFBIG;
-    uint32_t nb = (uint32_t)new_blocks;
 
     /* A parity volume is full: data that parity cannot cover is not taken
      * on.  Writes within what files already hold go on. */
     if (s->parity && __atomic_load_n(&s->parity->nospace, __ATOMIC_RELAXED))
         return -ENOSPC;
 
-    if (old == 0) {
-        uint32_t pos = alloc_positions(pa, nb);
-        if (pos == UINT32_MAX)
-            return -ENOSPC;
-        f->parity_pos_start = pos;
-        *dstart = pos;
-        *dcount = nb;
-    } else if (alloc_take(pa, start + old, nb - old) == 0) {
-        *dstart = start + old;
-        *dcount = nb - old;
-    } else {
-        /* Relocating.  Freeing first lets the new range reuse the old one
-         * (with the free positions around it). */
-        free_positions(pa, start, old);
-        uint32_t pos = alloc_positions(pa, nb);
-        if (pos == UINT32_MAX) {
-            /* Just freed, so free: take the old range back. */
-            if (alloc_take(pa, start, old) != 0)
-                fprintf(stderr, "liveraid: %s: positions %u-%u could not be "
-                                "taken back\n", f->vpath, start, start + old - 1);
-            return -ENOSPC;
-        }
-        /* Parity at the old positions still encodes this file's data, so
-         * it must be recomputed without it. */
-        if (s->journal)
-            journal_mark_dirty_range(s->journal, start, old);
-        f->parity_pos_start = pos;
-        *dstart = pos;
-        *dcount = nb;
-    }
-    f->block_count = nb;
-    state_index_update(s, f, start, old);
-    return 0;
+    uint32_t ostart = 0, ocount = 0;
+    int rc = state_file_grow(s, f, new_blocks, dstart, dcount, &ostart, &ocount);
+    if (rc == 0 && ocount > 0 && s->journal)
+        journal_mark_dirty_range(s->journal, ostart, ocount);
+    return rc;
 }
 
 /*--------------------------------------------------------------------
@@ -1990,10 +2126,19 @@ static int lr_truncate(const char *path, off_t size,
 
     /* ftruncate acts on the handle (the file it was opened on, whatever its
      * name now), and must work whatever the file's mode says. */
-    lr_file *f = fh ? fh->file : state_find_file(s, path);
-    if (!f || f->unlinked) {
+    lr_file *f = fh ? fh->file : path ? state_find_file(s, path) : NULL;
+    if (f && f->unlinked) {
+        /* Unlinked while open: its real file has no name and no parity,
+         * only the handle's descriptor. */
+        int fd = fh ? __atomic_load_n(&fh->fd, __ATOMIC_ACQUIRE) : -1;
         pthread_rwlock_unlock(&s->state_lock);
-        return f ? -EIO : -ENOENT;
+        if (fd < 0)
+            return -EIO;
+        return ftruncate(fd, size) != 0 ? -errno : 0;
+    }
+    if (!f) {
+        pthread_rwlock_unlock(&s->state_lock);
+        return -ENOENT;
     }
     if (state_drive_absent(s, f->drive_idx)) {
         pthread_rwlock_unlock(&s->state_lock);
@@ -2008,7 +2153,9 @@ static int lr_truncate(const char *path, off_t size,
         return -EFBIG;
     }
 
-    int rc = fd >= 0 ? ftruncate(fd, size) : truncate(f->real_path, size);
+    unsigned dix = f->drive_idx;
+    int rc = fd >= 0 ? dc_ftruncate(s, dix, fd, size)
+                     : dc_truncate(s, dix, f->real_path, size);
     if (rc != 0) {
         int saved = errno;
         pthread_rwlock_unlock(&s->state_lock);
@@ -2026,8 +2173,8 @@ static int lr_truncate(const char *path, off_t size,
         if (grc != 0) {
             /* No positions for the new size: put the real file back as it
              * was (it only grew, so nothing is lost) and refuse. */
-            if ((fd >= 0 ? ftruncate(fd, old_size)
-                         : truncate(f->real_path, old_size)) != 0)
+            if ((fd >= 0 ? dc_ftruncate(s, dix, fd, old_size)
+                         : dc_truncate(s, dix, f->real_path, old_size)) != 0)
                 fprintf(stderr, "liveraid: %s: cannot undo a truncate that "
                                 "found no parity positions: %s\n", f->vpath,
                         strerror(errno));
@@ -2053,7 +2200,8 @@ static int lr_truncate(const char *path, off_t size,
     drop_suid_sgid(f, fd);
     {
         struct stat st;
-        if ((fd >= 0 ? fstat(fd, &st) : lstat(f->real_path, &st)) == 0) {
+        if ((fd >= 0 ? dc_fstat(s, dix, fd, &st)
+                     : dc_lstat(s, dix, f->real_path, &st)) == 0) {
             f->mtime_sec  = st.st_mtim.tv_sec;
             f->mtime_nsec = st.st_mtim.tv_nsec;
         }
@@ -2084,28 +2232,41 @@ static int lr_statfs(const char *path, struct statvfs *sv)
 
     memset(sv, 0, sizeof(*sv));
 
-    pthread_rwlock_rdlock(&s->state_lock);
-    unsigned count = s->drive_count;
-    pthread_rwlock_unlock(&s->state_lock);
+    unsigned count = s->drive_count;        /* fixed while mounted */
 
-    /* Accumulate in bytes so drives with different f_frsize are comparable */
+    /* Accumulate in bytes so drives with different f_frsize are comparable.
+     * Each filesystem counts once, however many drives share it, and a
+     * missing drive (its directory may be an empty mountpoint on the
+     * parent filesystem) or a hung one not at all. */
     uint64_t total_bytes = 0, free_bytes = 0, avail_bytes = 0;
+    uint64_t files = 0, ffree = 0, favail = 0;
     unsigned long bsize = 4096;
+    dev_t    seen[LR_DRIVE_MAX];
+    unsigned nseen = 0;
 
     for (unsigned i = 0; i < count; i++) {
-        pthread_rwlock_rdlock(&s->state_lock);
-        char dir[PATH_MAX];
-        snprintf(dir, sizeof(dir), "%s", s->drives[i].dir);
-        pthread_rwlock_unlock(&s->state_lock);
+        if (state_drive_absent(s, i))
+            continue;
+        const char *dir = s->drives[i].dir;    /* fixed while mounted */
 
+        struct stat dst;
         struct statvfs dsv;
-        if (statvfs(dir, &dsv) == 0) {
-            total_bytes += (uint64_t)dsv.f_blocks * dsv.f_frsize;
-            free_bytes  += (uint64_t)dsv.f_bfree  * dsv.f_frsize;
-            avail_bytes += (uint64_t)dsv.f_bavail  * dsv.f_frsize;
-            if (dsv.f_frsize > bsize)
-                bsize = dsv.f_frsize;
-        }
+        if (dc_stat(s, i, dir, &dst) != 0 || dc_statvfs(s, i, dir, &dsv) != 0)
+            continue;
+        unsigned k = 0;
+        while (k < nseen && seen[k] != dst.st_dev)
+            k++;
+        if (k < nseen)
+            continue;
+        seen[nseen++] = dst.st_dev;
+        total_bytes += (uint64_t)dsv.f_blocks * dsv.f_frsize;
+        free_bytes  += (uint64_t)dsv.f_bfree  * dsv.f_frsize;
+        avail_bytes += (uint64_t)dsv.f_bavail  * dsv.f_frsize;
+        files       += dsv.f_files;
+        ffree       += dsv.f_ffree;
+        favail      += dsv.f_favail;
+        if (dsv.f_frsize > bsize)
+            bsize = dsv.f_frsize;
     }
 
     sv->f_bsize   = bsize;
@@ -2113,7 +2274,10 @@ static int lr_statfs(const char *path, struct statvfs *sv)
     sv->f_blocks  = bsize ? total_bytes / bsize : 0;
     sv->f_bfree   = bsize ? free_bytes  / bsize : 0;
     sv->f_bavail  = bsize ? avail_bytes / bsize : 0;
-    sv->f_namemax = 255;
+    sv->f_files   = files;
+    sv->f_ffree   = ffree;
+    sv->f_favail  = favail;
+    sv->f_namemax = NAME_MAX;
     return 0;
 }
 
@@ -2136,10 +2300,10 @@ static int lr_utimens(const char *path, const struct timespec ts[2],
         }
         char real[PATH_MAX];
         snprintf(real, sizeof(real), "%s", f->real_path);
-        int rc = utimensat(AT_FDCWD, real, ts, 0);
+        int rc = dc_utimens(s, f->drive_idx, real, ts);
         if (rc == 0) {
             struct stat st;
-            if (lstat(real, &st) == 0) {
+            if (dc_lstat(s, f->drive_idx, real, &st) == 0) {
                 f->mtime_sec  = st.st_mtim.tv_sec;
                 f->mtime_nsec = st.st_mtim.tv_nsec;
             }
@@ -2173,10 +2337,10 @@ static int lr_utimens(const char *path, const struct timespec ts[2],
                 continue;
             real_path_on_drive(s, i, path, real, sizeof(real));
             struct stat st;
-            if (lstat(real, &st) == 0 && S_ISDIR(st.st_mode)) {
-                if (utimensat(AT_FDCWD, real, ts, 0) == 0) {
+            if (dc_lstat(s, i, real, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (dc_utimens(s, i, real, ts) == 0) {
                     ret = 0;
-                    if (d && lstat(real, &st) == 0) {
+                    if (d && dc_lstat(s, i, real, &st) == 0) {
                         d->mtime_sec  = st.st_mtim.tv_sec;
                         d->mtime_nsec = st.st_mtim.tv_nsec;
                     }
@@ -2221,7 +2385,7 @@ static int lr_chmod(const char *path, mode_t mode,
         }
         char real[PATH_MAX];
         snprintf(real, sizeof(real), "%s", f->real_path);
-        int rc = chmod(real, real_file_mode(mode));
+        int rc = dc_chmod(s, f->drive_idx, real, real_file_mode(mode));
         int saved = errno;
         if (rc == 0) {
             f->mode = (f->mode & ~(mode_t)07777) | (mode & 07777);
@@ -2250,8 +2414,8 @@ static int lr_chmod(const char *path, mode_t mode,
                 continue;
             real_path_on_drive(s, i, path, real, sizeof(real));
             struct stat st;
-            if (lstat(real, &st) == 0 && S_ISDIR(st.st_mode)) {
-                if (chmod(real, real_dir_mode(mode)) == 0)
+            if (dc_lstat(s, i, real, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (dc_chmod(s, i, real, real_dir_mode(mode)) == 0)
                     ret = 0;
                 else if (ret == -ENOENT)
                     ret = -errno;
@@ -2291,14 +2455,14 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
         }
         char real[PATH_MAX];
         snprintf(real, sizeof(real), "%s", f->real_path);
-        int rc = lchown(real, uid, gid);
+        int rc = dc_lchown(s, f->drive_idx, real, uid, gid);
         int saved = errno;
         if (rc == 0) {
             if (uid != (uid_t)-1) f->uid = uid;
             if (gid != (gid_t)-1) f->gid = gid;
             /* A change of owner clears setuid/setgid on the real file */
             struct stat st;
-            if (lstat(real, &st) == 0)
+            if (dc_lstat(s, f->drive_idx, real, &st) == 0)
                 f->mode = (f->mode & ~(mode_t)(S_ISUID | S_ISGID)) |
                           (st.st_mode & (S_ISUID | S_ISGID));
             f->change_seq++;
@@ -2331,8 +2495,8 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
                 continue;
             real_path_on_drive(s, i, path, real, sizeof(real));
             struct stat st;
-            if (lstat(real, &st) == 0 && S_ISDIR(st.st_mode)) {
-                if (lchown(real, uid, gid) == 0)
+            if (dc_lstat(s, i, real, &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (dc_lchown(s, i, real, uid, gid) == 0)
                     ret = 0;
                 else if (ret == -ENOENT)
                     ret = -errno;
@@ -2357,10 +2521,21 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
 /*--------------------------------------------------------------------
  * flush / fsync
  *------------------------------------------------------------------*/
+/* Called at each close(2) of the file.  Parity is not flushed here (fsync
+ * does that), but an error the backing filesystem reports only at close
+ * (NFS, quotas, delayed allocation: ENOSPC, EDQUOT, EIO) reaches the
+ * program: closing a duplicate of the real descriptor reports it. */
 static int lr_flush(const char *path, struct fuse_file_info *fi)
 {
-    (void)path; (void)fi;
-    return 0;
+    (void)path;
+    lr_fh_t *fh = (lr_fh_t *)(uintptr_t)fi->fh;
+    int fd = fh ? __atomic_load_n(&fh->fd, __ATOMIC_ACQUIRE) : -1;
+    if (fd < 0 || !fh->writer)
+        return 0;
+    int d = dup(fd);
+    if (d < 0)
+        return -errno;
+    return close(d) != 0 ? -errno : 0;
 }
 
 static int lr_fsync(const char *path, int datasync,
@@ -2410,14 +2585,21 @@ static int lr_fsyncdir(const char *path, int datasync,
     lr_state *s = g_state;
     int err = 0;
 
+    if (!path)      /* removed while open: nothing left to sync but the log */
+        return intent_sync(s) != 0 ? -EIO : 0;
+
     for (unsigned i = 0; i < s->drive_count; i++) {
         char real[PATH_MAX];
+        if (state_drive_absent(s, i))
+            continue;
         real_path_on_drive(s, i, path, real, sizeof(real));
-        int fd = open(real, O_RDONLY | O_DIRECTORY);
+        int fd = dc_open(s, i, real, O_RDONLY | O_DIRECTORY, 0);
         if (fd < 0)
             continue;       /* not on this drive, or the drive is away */
-        if (fsync(fd) != 0 && !err)
+        if (dc_fsync(s, i, fd) != 0 && !err)
             err = errno;
+        /* In place: closing a directory writes nothing back, so it does not
+         * wait on the drive (a late fsync holds its own reference). */
         close(fd);
     }
     if (intent_sync(s) != 0)
@@ -2454,16 +2636,24 @@ static int lr_write2(const char *path, const char *buf, size_t size,
 
     int64_t new_end = (int64_t)(offset + n);
 
+    /* An open with O_TRUNC (which truncates and bumps change_seq under
+     * state_lock) may have cut the file since the pwrite: the real size,
+     * not the end of this write, is what the record may grow to.  The
+     * fstat is made before state_lock is taken (a drive that hangs then
+     * holds up this write only), and again under it, through the drive's
+     * pool, only if the file changed in between. */
+    pthread_rwlock_rdlock(&s->state_lock);
+    uint32_t seq0 = fh->file->change_seq;
+    pthread_rwlock_unlock(&s->state_lock);
+    struct stat wst;
+    int have_st = fstat(fh->fd, &wst) == 0;
+
     pthread_rwlock_wrlock(&s->state_lock);
     lr_file *f = fh->file;
-    /* An open with O_TRUNC (which takes state_lock) may have cut the file
-     * between the pwrite and now: the real size, not the end of this write,
-     * is what the record may grow to. */
-    {
-        struct stat st;
-        if (fstat(fh->fd, &st) == 0 && st.st_size < new_end)
-            new_end = st.st_size;
-    }
+    if (f->change_seq != seq0)
+        have_st = dc_fstat(s, f->drive_idx, fh->fd, &wst) == 0;
+    if (have_st && wst.st_size < new_end)
+        new_end = wst.st_size;
     f->change_seq++;
     drop_suid_sgid(f, fh->fd);
     if (!f->unlinked) {   /* an unlinked file has no metadata or parity to maintain */
@@ -2486,7 +2676,7 @@ static int lr_write2(const char *path, const char *buf, size_t size,
                 if (keep < f->size)
                     keep = f->size;
                 if (new_end > keep) {
-                    if (ftruncate(fh->fd, keep) != 0)
+                    if (dc_ftruncate(s, f->drive_idx, fh->fd, keep) != 0)
                         fprintf(stderr, "liveraid: %s: cannot cut back a "
                                         "write that found no parity "
                                         "positions: %s\n", f->vpath,
@@ -2674,18 +2864,15 @@ static void lr_destroy(void *private_data)
  *------------------------------------------------------------------*/
 
 /* Does this errno mean the real file is unavailable (drive missing)? */
-static int backing_unavailable(int err)
-{
-    return err == ENOENT || err == EIO || err == ENXIO;
-}
-
 /* Real path of vpath's backing directory on a drive; 0 if it has none. */
 static int backing_dir(lr_state *s, unsigned drive_idx, const char *vpath,
                        char *real, size_t real_sz)
 {
     struct stat st;
+    if (state_drive_absent(s, drive_idx))
+        return 0;
     real_path_on_drive(s, drive_idx, vpath, real, real_sz);
-    return lstat(real, &st) == 0 && S_ISDIR(st.st_mode);
+    return dc_lstat(s, drive_idx, real, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 /* Result of trying to change an attribute of a symlink: the kernel refuses
@@ -2695,20 +2882,31 @@ static int symlink_xattr_refusal(const char *name)
     return strncmp(name, "user.", 5) == 0 ? -EPERM : -EOPNOTSUPP;
 }
 
+/* A backing directory on a filesystem without extended attributes holds
+ * none: the drives that have them answer for the directory. */
+static int xattr_unsupported(int e)
+{
+    return e == ENOTSUP || e == EOPNOTSUPP;
+}
+
 static int dir_getxattr(lr_state *s, const char *path, const char *name,
                         char *value, size_t size)
 {
+    int seen = 0, unsupported = 0;
     for (unsigned i = 0; i < s->drive_count; i++) {
         char real[PATH_MAX];
         if (!backing_dir(s, i, path, real, sizeof(real)))
             continue;
-        ssize_t res = lgetxattr(real, name, value, size);
+        seen++;
+        ssize_t res = dc_lgetxattr(s, i, real, name, value, size);
         if (res >= 0)
             return (int)res;
-        if (errno != ENODATA)
+        if (xattr_unsupported(errno))
+            unsupported++;
+        else if (errno != ENODATA)
             return -errno;
     }
-    return -ENODATA;
+    return seen > 0 && unsupported == seen ? -ENOTSUP : -ENODATA;
 }
 
 /* Is name one of the NUL-terminated names in list[0..len)? */
@@ -2730,8 +2928,8 @@ static int dir_listxattr(lr_state *s, const char *path, char *list, size_t size)
         char real[PATH_MAX];
         if (!backing_dir(s, i, path, real, sizeof(real)))
             continue;
-        ssize_t len = llistxattr(real, NULL, 0);
-        if (len == 0)
+        ssize_t len = dc_llistxattr(s, i, real, NULL, 0);
+        if (len == 0 || (len < 0 && xattr_unsupported(errno)))
             continue;
         if (len < 0) {
             ret = -errno;
@@ -2746,7 +2944,7 @@ static int dir_listxattr(lr_state *s, const char *path, char *list, size_t size)
             ret = -ENOMEM;
             break;
         }
-        len = llistxattr(real, names, (size_t)len);
+        len = dc_llistxattr(s, i, real, names, (size_t)len);
         if (len < 0)
             ret = -errno;
         for (char *n = names; n < names + len; n += strlen(n) + 1) {
@@ -2787,14 +2985,21 @@ static int dir_setxattr(lr_state *s, const char *path, const char *name,
     }
 
     int ret = -ENOENT;      /* no backing directory on any drive */
+    int unsupported = 0;
     for (unsigned i = 0; i < s->drive_count; i++) {
         char real[PATH_MAX];
         if (!backing_dir(s, i, path, real, sizeof(real)))
             continue;
-        if (lsetxattr(real, name, value, size, 0) != 0)
-            return -errno;
+        if (dc_lsetxattr(s, i, real, name, value, size, 0) != 0) {
+            if (!xattr_unsupported(errno))
+                return -errno;
+            unsupported++;      /* kept on the drives that can */
+            continue;
+        }
         ret = 0;
     }
+    if (ret == -ENOENT && unsupported > 0)
+        ret = -ENOTSUP;
     return ret;
 }
 
@@ -2802,34 +3007,42 @@ static int dir_setxattr(lr_state *s, const char *path, const char *name,
 static int dir_removexattr(lr_state *s, const char *path, const char *name)
 {
     int ret = -ENOENT;      /* no backing directory on any drive */
+    int seen = 0, unsupported = 0;
     for (unsigned i = 0; i < s->drive_count; i++) {
         char real[PATH_MAX];
         if (!backing_dir(s, i, path, real, sizeof(real)))
             continue;
-        if (lremovexattr(real, name) == 0)
+        seen++;
+        if (dc_lremovexattr(s, i, real, name) == 0)
             ret = 0;
+        else if (xattr_unsupported(errno))
+            unsupported++;
         else if (errno != ENODATA)
             return -errno;
         else if (ret == -ENOENT)
             ret = -ENODATA;
     }
+    if (ret == -ENOENT && seen > 0)
+        ret = unsupported == seen ? -ENOTSUP : -ENODATA;
     return ret;
 }
 
 /*
  * What path names, for the xattr getters: the records are read under
  * state_lock, and the drives are asked only after it is released.  For a
- * file, *real is its real path (heap), or NULL when its drive is missing.
- * Returns PK_* or -ENOMEM.
+ * file, *real is its real path (heap), or NULL when its drive is missing,
+ * and *drive its drive.  Returns PK_* or -ENOMEM.
  */
 enum { PK_NONE, PK_FILE, PK_SYMLINK, PK_DIR };
-static int path_kind(lr_state *s, const char *path, char **real)
+static int path_kind(lr_state *s, const char *path, char **real,
+                     unsigned *drive)
 {
     *real = NULL;
     pthread_rwlock_rdlock(&s->state_lock);
     lr_file *f = state_find_file(s, path);
     if (f) {
         int oom = 0;
+        *drive = f->drive_idx;
         if (!state_drive_absent(s, f->drive_idx))
             oom = !(*real = strdup(f->real_path));
         pthread_rwlock_unlock(&s->state_lock);
@@ -2849,12 +3062,13 @@ static int lr_getxattr(const char *path, const char *name,
                        char *value, size_t size)
 {
     lr_state *s = g_state;
-    char *real;
-    int   ret;
+    char    *real;
+    unsigned d = 0;
+    int      ret;
 
-    switch (path_kind(s, path, &real)) {
+    switch (path_kind(s, path, &real, &d)) {
     case PK_FILE: {
-        ssize_t res = real ? lgetxattr(real, name, value, size) : -1;
+        ssize_t res = real ? dc_lgetxattr(s, d, real, name, value, size) : -1;
         if (res >= 0)
             ret = (int)res;
         else
@@ -2873,12 +3087,13 @@ static int lr_getxattr(const char *path, const char *name,
 static int lr_listxattr(const char *path, char *list, size_t size)
 {
     lr_state *s = g_state;
-    char *real;
-    int   ret;
+    char    *real;
+    unsigned d = 0;
+    int      ret;
 
-    switch (path_kind(s, path, &real)) {
+    switch (path_kind(s, path, &real, &d)) {
     case PK_FILE: {
-        ssize_t res = real ? llistxattr(real, list, size) : -1;
+        ssize_t res = real ? dc_llistxattr(s, d, real, list, size) : -1;
         if (res >= 0)
             ret = (int)res;
         else
@@ -2903,7 +3118,8 @@ static int lr_setxattr(const char *path, const char *name,
     pthread_rwlock_wrlock(&s->state_lock);
     lr_file *f = state_find_file(s, path);
     if (f)
-        ret = lsetxattr(f->real_path, name, value, size, flags) ? -errno : 0;
+        ret = dc_lsetxattr(s, f->drive_idx, f->real_path, name, value, size,
+                           flags) ? -errno : 0;
     else if (state_find_symlink(s, path))
         ret = symlink_xattr_refusal(name);
     else if (is_any_dir(s, path))
@@ -2922,7 +3138,7 @@ static int lr_removexattr(const char *path, const char *name)
     pthread_rwlock_wrlock(&s->state_lock);
     lr_file *f = state_find_file(s, path);
     if (f)
-        ret = lremovexattr(f->real_path, name) ? -errno : 0;
+        ret = dc_lremovexattr(s, f->drive_idx, f->real_path, name) ? -errno : 0;
     else if (state_find_symlink(s, path))
         ret = symlink_xattr_refusal(name);
     else if (is_any_dir(s, path))
@@ -2961,6 +3177,13 @@ static void *lr_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
      * In the background stderr is /dev/null: send it to syslog instead. */
     if (lr_log_to_syslog() < 0)
         fprintf(stderr, "liveraid: warning: cannot send messages to syslog\n");
+    /* The drives' call pools (their threads start with the first call). */
+    if (s->cfg.drive_timeout_s > 0 && dcall_init(s) != 0)
+        fprintf(stderr, "liveraid: warning: out of memory for the drive call "
+                        "pools: calls into the drives are made without a time "
+                        "limit\n");
+    if (s->journal)
+        journal_serve_signals(s->journal);
     if (s->journal && journal_start(s->journal) != 0) {
         /* Without the worker no parity is updated and nothing is saved
          * until unmount: every write would silently leave the array

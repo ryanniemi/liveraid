@@ -41,12 +41,16 @@ typedef struct {
     uint64_t       min_free_bytes;      /* placement floor: a drive with less
                                          * free space takes new files only when
                                          * every drive has less (default 4 GiB) */
+    unsigned       drive_timeout_s;     /* a call into a drive made while the
+                                         * file table is locked waits this long
+                                         * before the drive is treated as hung
+                                         * (default 30; 0 = no limit, and the
+                                         * calls are made in place) */
 } lr_config;
 
 /* Parse config file at path into cfg.  Returns 0 on success, -1 on error. */
 int config_load(const char *path, lr_config *cfg);
 
 /* Print config to stderr for debugging. */
-void config_dump(const lr_config *cfg);
 
 #endif /* LR_CONFIG_H */

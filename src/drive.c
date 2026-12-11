@@ -1,5 +1,6 @@
 #define _GNU_SOURCE   /* mkostemp */
 #include "drive.h"
+#include "dcall.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,32 +40,24 @@ static void marker_path(const lr_state *s, unsigned d, char *buf, size_t sz)
     snprintf(buf, sz, "%s%s", s->drives[d].dir, LR_DRIVE_MARKER);
 }
 
-int drive_marker_status(const lr_state *s, unsigned d, char *other)
+int drive_marker_status(lr_state *s, unsigned d, char *other)
 {
     char path[PATH_MAX + 32];
     marker_path(s, d, path, sizeof(path));
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
+    /* Through the drive's pool: the journal worker rechecks a missing
+     * drive, and a drive that comes back hung must not stop the drain. */
+    struct stat st;
+    if (dc_lstat(s, d, path, &st) != 0)
         return errno == ENOENT || errno == ENOTDIR ? LR_MARK_NONE
                                                    : LR_MARK_UNREADABLE;
-    char buf[512];
-    size_t got = 0;
-    for (;;) {
-        ssize_t n = read(fd, buf + got, sizeof(buf) - 1 - got);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0) {
-            close(fd);
-            return LR_MARK_UNREADABLE;
-        }
-        if (n == 0 || got + (size_t)n >= sizeof(buf) - 1) {
-            got += (size_t)(n > 0 ? n : 0);
-            break;
-        }
-        got += (size_t)n;
-    }
-    close(fd);
+    if (!S_ISREG(st.st_mode))
+        return LR_MARK_UNREADABLE;          /* not followed, not read */
+    char   buf[512];
+    size_t got = st.st_size < (off_t)sizeof(buf) - 1 ? (size_t)st.st_size
+                                                     : sizeof(buf) - 1;
+    if (dc_read_block(s, d, path, 0, got, buf, sizeof(buf)) != 0)
+        return errno == ENOENT ? LR_MARK_NONE : LR_MARK_UNREADABLE;
     buf[got] = '\0';
 
     char arr[64] = "", name[64] = "";
@@ -252,14 +245,16 @@ int drive_usable(lr_state *s, unsigned d)
 {
     if (!s->markers_checked)
         return 1;
-    if (__atomic_load_n(&s->drives[d].absent, __ATOMIC_RELAXED))
+    if (state_drive_absent(s, d))
         return 0;
 
     char path[PATH_MAX + 32];
     struct stat st;
     marker_path(s, d, path, sizeof(path));
-    if (lstat(path, &st) == 0)
+    if (dc_lstat(s, d, path, &st) == 0)
         return 1;
+    if (state_drive_absent(s, d))
+        return 0;               /* it timed out: hung, not missing */
 
     set_absent(s, d, 1);
     fprintf(stderr,
@@ -411,10 +406,10 @@ int drive_restore_dirs(lr_state *s, unsigned d)
         for (unsigned i = 0; i < s->drive_count && !backed; i++) {
             char real[PATH_MAX + 1];
             struct stat st;
-            if (__atomic_load_n(&s->drives[i].absent, __ATOMIC_RELAXED))
+            if (state_drive_absent(s, i))
                 continue;
             snprintf(real, sizeof(real), "%s%s", s->drives[i].dir, rec->vpath + 1);
-            backed = lstat(real, &st) == 0 && S_ISDIR(st.st_mode);
+            backed = dc_lstat(s, i, real, &st) == 0 && S_ISDIR(st.st_mode);
         }
         if (backed)
             continue;
@@ -452,6 +447,12 @@ int drive_restore_dirs(lr_state *s, unsigned d)
     }
     free(want);
     return made;
+}
+
+int drive_block_is_zero(const void *buf, size_t n)
+{
+    const unsigned char *b = buf;
+    return n == 0 || (b[0] == 0 && memcmp(b, b + 1, n - 1) == 0);
 }
 
 int drive_open_temp(const char *real_path, char *tmp, size_t tmp_sz)

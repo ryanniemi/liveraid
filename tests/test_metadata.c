@@ -11,7 +11,7 @@
 #include <sys/stat.h>
 #include <stdint.h>
 
-#define CONTENT_PATH "/tmp/lr_test_meta.content"
+static char CONTENT_PATH[512];               /* set in main (test_path) */
 
 static void make_config(lr_config *cfg)
 {
@@ -22,12 +22,12 @@ static void make_config(lr_config *cfg)
     snprintf(cfg->drives[0].name, 64,       "d0");
     snprintf(cfg->drives[0].dir,  PATH_MAX, "/tmp");
     cfg->drive_count = 1;
-    snprintf(cfg->content_paths[0], PATH_MAX, CONTENT_PATH);
+    snprintf(cfg->content_paths[0], PATH_MAX, "%s", CONTENT_PATH);
     cfg->content_count = 1;
     snprintf(cfg->mountpoint, PATH_MAX, "/tmp/lr_test_mount");
 }
 
-#define CONTENT_PATH2 "/tmp/lr_test_meta.content2"
+static char CONTENT_PATH2[512];
 
 static void cleanup(void) { unlink(CONTENT_PATH); unlink(CONTENT_PATH2); }
 
@@ -43,14 +43,26 @@ static uint32_t crc32_of(const char *p, size_t n)
     return crc ^ 0xFFFFFFFFu;
 }
 
-/* Write a hand-made content file: body plus a matching footer. */
-static void write_content(const char *path, const char *body)
+/* Write a hand-made content file without the magic first line: body plus
+ * a matching footer. */
+static void write_raw_content(const char *path, const char *body)
 {
     FILE *f = fopen(path, "w");
     if (!f) { perror(path); exit(1); }
     fputs(body, f);
     fprintf(f, "# crc32: %08X\n", crc32_of(body, strlen(body)));
     fclose(f);
+}
+
+/* The same, with the `# liveraid content` line in front. */
+static void write_content(const char *path, const char *body)
+{
+    size_t n = strlen(body) + 32;
+    char *all = malloc(n);
+    if (!all) { perror("malloc"); exit(1); }
+    snprintf(all, n, "# liveraid content\n%s", body);
+    write_raw_content(path, all);
+    free(all);
 }
 
 /* Read a whole file into a malloc'd, NUL-terminated buffer. */
@@ -127,6 +139,21 @@ static void test_roundtrip_file(void)
         state_done(&s);
     }
 
+    /* The saved file starts with the magic line, and its footer is the
+     * CRC-32 of everything before it (worked out here independently). */
+    {
+        size_t len = 0;
+        char *buf = slurp(CONTENT_PATH, &len);
+        ASSERT(buf != NULL);
+        ASSERT(strncmp(buf, "# liveraid content\n", 19) == 0);
+        char *foot = strstr(buf, "# crc32: ");
+        ASSERT(foot != NULL);
+        unsigned stored = 0;
+        ASSERT_INT_EQ(sscanf(foot, "# crc32: %X", &stored), 1);
+        ASSERT_INT_EQ(stored, crc32_of(buf, (size_t)(foot - buf)));
+        free(buf);
+    }
+
     /* --- load --- */
     {
         lr_state s; state_init(&s, &cfg);
@@ -189,6 +216,7 @@ static void test_short_record_skipped(void)
 {
     write_content(CONTENT_PATH,
                   "file|d0|/short.txt|4096|0|1|1000000|500000000\n"
+                  "file|d0|/nogid.txt|4096|2|1|1000000|500000000|100600|7\n"
                   "file|d0|/full.txt|4096|1|1|1000000|500000000|100600|7|8\n");
 
     lr_config cfg; make_config(&cfg);
@@ -197,6 +225,7 @@ static void test_short_record_skipped(void)
 
     ASSERT_INT_EQ(s.file_list.count, 1);
     ASSERT(state_find_file(&s, "/short.txt") == NULL);
+    ASSERT(state_find_file(&s, "/nogid.txt") == NULL);    /* 10 fields */
     lr_file *f = state_find_file(&s, "/full.txt");
     ASSERT(f != NULL);
     if (f) {
@@ -209,7 +238,10 @@ static void test_short_record_skipped(void)
     cleanup();
 }
 
-/* Allocator state (next_free + free extents) survives a save/load round-trip. */
+/* The free positions are worked out from the records at load: whatever no
+ * file holds below the high-water mark, however the allocator stood when
+ * saved.  A gap that reaches the mark lowers it, as deleting the last file
+ * does. */
 static void test_allocator_persisted(void)
 {
     unlink(CONTENT_PATH);
@@ -218,8 +250,12 @@ static void test_allocator_persisted(void)
     /* --- save --- */
     {
         lr_state s; state_init(&s, &cfg);
-        alloc_positions(&s.drives[0].pos_alloc, 10); /* next_free = 10 */
-        free_positions(&s.drives[0].pos_alloc, 2, 2); /* extent [2,4) */
+        alloc_positions(&s.drives[0].pos_alloc, 12);  /* next_free = 12 */
+        state_insert_file(&s, mkfile("/a", 0, 2));     /* [0,2) */
+        state_insert_file(&s, mkfile("/b", 4, 4));     /* [4,8) */
+        /* [8,12) is never given back to the allocator: a leak the load
+         * does not keep. */
+        free_positions(&s.drives[0].pos_alloc, 2, 2);
         ASSERT_INT_EQ(metadata_save(&s), 0);
         state_done(&s);
     }
@@ -229,10 +265,11 @@ static void test_allocator_persisted(void)
         lr_state s; state_init(&s, &cfg);
         ASSERT_INT_EQ(metadata_load(&s), 0);
         lr_pos_allocator *pa = &s.drives[0].pos_alloc;
-        ASSERT_INT_EQ(pa->next_free,       10);
-        ASSERT_INT_EQ(pa->ext_count,        1);
-        ASSERT_INT_EQ(pa->extents[0].start, 2);
-        ASSERT_INT_EQ(pa->extents[0].count, 2);
+        ASSERT_INT_EQ(pa->next_free, 8);
+        uint32_t p1 = alloc_positions(pa, 2);
+        uint32_t p2 = alloc_positions(pa, 4);
+        ASSERT_INT_EQ(p1, 2);
+        ASSERT_INT_EQ(p2, 8);
         state_done(&s);
     }
     cleanup();
@@ -277,6 +314,152 @@ static void test_roundtrip_symlink(void)
 /* Names containing the record delimiters ('|', newline) or the escape
  * character survive a save/load round-trip, and the saved file keeps one
  * record per line. */
+/* Random records, any byte a name may hold (pipes, backslashes, newlines,
+ * high bytes), saved and loaded back, a few times over with fixed seeds:
+ * every record comes back with every field. */
+static uint64_t g_rng;
+static uint32_t rnd(void)
+{
+    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;
+    return (uint32_t)(g_rng >> 16);
+}
+
+/* A name component of 1..max bytes, never "." or "..", no '/' or NUL. */
+static void rnd_name(char *out, unsigned max)
+{
+    static const char special[] = "|\\\n\r\t p.";
+    unsigned n = 1 + rnd() % max;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned r = rnd() % 4;
+        char c = r == 0 ? special[rnd() % (sizeof(special) - 1)]
+               : r == 1 ? (char)(0x80 + rnd() % 0x80)
+               : (char)('a' + rnd() % 26);
+        out[i] = c;
+    }
+    out[n] = '\0';
+    if (strcmp(out, ".") == 0 || strcmp(out, "..") == 0)
+        out[0] = 'x';
+}
+
+static void test_roundtrip_random(void)
+{
+    enum { NDIR = 12, NFILE = 150, NLINK = 40 };
+    for (uint64_t seed = 1; seed <= 4; seed++) {
+        unlink(CONTENT_PATH);
+        lr_config cfg; make_config(&cfg);
+        static char dirs[NDIR][200], files[NFILE][300], links[NLINK][300];
+        static char targets[NLINK][300];
+        static lr_file  fsave[NFILE];
+        static lr_dir   dsave[NDIR];
+        static lr_symlink lsave[NLINK];
+
+        g_rng = seed * 0x9E3779B97F4A7C15ull;
+        lr_state s; state_init(&s, &cfg);
+        /* Directories: each below the root or an earlier one. */
+        for (int i = 0; i < NDIR; i++) {
+            char nm[64];
+            rnd_name(nm, 20);
+            const char *parent = i == 0 || rnd() % 3 == 0 ? "" : dirs[rnd() % i];
+            snprintf(dirs[i], sizeof(dirs[i]), "%s/D%d%s", parent, i, nm);
+            lr_dir *d = lr_dir_new(dirs[i]);
+            d->mode       = S_IFDIR | (rnd() % 010000);
+            d->uid        = rnd() % 0x7fffffff;
+            d->gid        = rnd() % 0x7fffffff;
+            d->mtime_sec  = (time_t)(rnd() % 4000000000u);
+            d->mtime_nsec = (long)(rnd() % 1000000000u);
+            dsave[i] = *d;
+            state_insert_dir(&s, d);
+        }
+        /* Files in those directories (or the root), unique by an index in
+         * the name, on positions that do not overlap, gaps between them. */
+        for (int i = 0; i < NFILE; i++) {
+            char nm[128];
+            rnd_name(nm, 100);
+            const char *parent = rnd() % 4 == 0 ? "" : dirs[rnd() % NDIR];
+            snprintf(files[i], sizeof(files[i]), "%s/F%d%s", parent, i, nm);
+            lr_file *f = lr_file_new(&s, 0, files[i]);
+            uint32_t bc = rnd() % 5 == 0 ? 0 : 1 + rnd() % 40;
+            if (rnd() % 3 == 0)
+                alloc_positions(&s.drives[0].pos_alloc, 1 + rnd() % 7);   /* a gap */
+            f->block_count      = bc;
+            f->parity_pos_start = bc ? alloc_positions(&s.drives[0].pos_alloc, bc) : 0;
+            f->size             = bc ? (int64_t)(bc - 1) * 65536 + 1 + rnd() % 65536 : 0;
+            f->mode             = S_IFREG | (rnd() % 010000);
+            f->uid              = rnd() % 0x7fffffff;
+            f->gid              = rnd() % 0x7fffffff;
+            f->mtime_sec        = (time_t)(rnd() % 4000000000u);
+            f->mtime_nsec       = (long)(rnd() % 1000000000u);
+            fsave[i] = *f;
+            state_insert_file(&s, f);
+        }
+        /* Symlinks, any target (slashes and all). */
+        for (int i = 0; i < NLINK; i++) {
+            char nm[128];
+            rnd_name(nm, 100);
+            const char *parent = rnd() % 2 ? "" : dirs[rnd() % NDIR];
+            snprintf(links[i], sizeof(links[i]), "%s/L%d%s", parent, i, nm);
+            char a[128], b[128];
+            rnd_name(a, 100);
+            rnd_name(b, 100);
+            snprintf(targets[i], sizeof(targets[i]), "%s%s/%s",
+                     rnd() % 2 ? "/" : "../", a, b);
+            lr_symlink *sl = lr_symlink_new(links[i], targets[i]);
+            sl->uid        = rnd() % 0x7fffffff;
+            sl->gid        = rnd() % 0x7fffffff;
+            sl->mtime_sec  = (time_t)(rnd() % 4000000000u);
+            sl->mtime_nsec = (long)(rnd() % 1000000000u);
+            lsave[i] = *sl;
+            state_insert_symlink(&s, sl);
+        }
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+
+        lr_state t; state_init(&t, &cfg);
+        ASSERT_INT_EQ(metadata_load(&t), 0);
+        ASSERT_INT_EQ(t.file_list.count, NFILE);
+        ASSERT_INT_EQ(t.dir_list.count, NDIR);
+        ASSERT_INT_EQ(t.symlink_list.count, NLINK);
+        int bad = 0;
+        for (int i = 0; i < NFILE; i++) {
+            lr_file *f = state_find_file(&t, files[i]);
+            const lr_file *w = &fsave[i];
+            if (!f || f->drive_idx != 0 || f->size != w->size ||
+                f->block_count != w->block_count ||
+                (w->block_count && f->parity_pos_start != w->parity_pos_start) ||
+                f->mode != w->mode || f->uid != w->uid || f->gid != w->gid ||
+                f->mtime_sec != w->mtime_sec || f->mtime_nsec != w->mtime_nsec) {
+                if (bad++ < 3)
+                    printf("    seed %llu: file %d differs\n",
+                           (unsigned long long)seed, i);
+            }
+        }
+        for (int i = 0; i < NDIR; i++) {
+            lr_dir *d = state_find_dir(&t, dirs[i]);
+            const lr_dir *w = &dsave[i];
+            if (!d || d->mode != w->mode || d->uid != w->uid || d->gid != w->gid ||
+                d->mtime_sec != w->mtime_sec || d->mtime_nsec != w->mtime_nsec) {
+                if (bad++ < 3)
+                    printf("    seed %llu: dir %d differs\n",
+                           (unsigned long long)seed, i);
+            }
+        }
+        for (int i = 0; i < NLINK; i++) {
+            lr_symlink *sl = state_find_symlink(&t, links[i]);
+            const lr_symlink *w = &lsave[i];
+            if (!sl || strcmp(sl->target, targets[i]) != 0 || sl->uid != w->uid ||
+                sl->gid != w->gid || sl->mtime_sec != w->mtime_sec ||
+                sl->mtime_nsec != w->mtime_nsec) {
+                if (bad++ < 3)
+                    printf("    seed %llu: symlink %d differs\n",
+                           (unsigned long long)seed, i);
+            }
+        }
+        ASSERT_INT_EQ(bad, 0);
+        state_done(&t);
+    }
+    cleanup();
+}
+
 static void test_roundtrip_special_names(void)
 {
     unlink(CONTENT_PATH);
@@ -460,7 +643,7 @@ static void test_newest_valid_copy_wins(void)
 {
     cleanup();
     lr_config cfg; make_config(&cfg);
-    snprintf(cfg.content_paths[1], PATH_MAX, CONTENT_PATH2);
+    snprintf(cfg.content_paths[1], PATH_MAX, "%s", CONTENT_PATH2);
     cfg.content_count = 2;
 
     size_t old_len, new_len;
@@ -562,7 +745,9 @@ static void test_save_failure_reported(void)
     char *after = slurp(CONTENT_PATH, &len2);
     ASSERT(after != NULL && strstr(after, "/a") != NULL &&
            strstr(after, "/b") == NULL);
-    ASSERT(access(CONTENT_PATH ".tmp", F_OK) != 0);     /* no temp left */
+    char tmp_name[600];
+    snprintf(tmp_name, sizeof(tmp_name), "%s.tmp", CONTENT_PATH);
+    ASSERT(access(tmp_name, F_OK) != 0);                /* no temp left */
 
     free(before); free(after);
     state_done(&s);
@@ -606,6 +791,17 @@ static void test_unknown_drive_refused(void)
     write_content(CONTENT_PATH, "# version: 99\n");
     state_init(&s, &cfg);
     ASSERT_INT_EQ(metadata_load(&s), -1);
+    state_done(&s);
+
+    /* So is a file that does not start with the magic line, even with a
+     * footer that matches. */
+    write_raw_content(CONTENT_PATH, "# blocksize: 65536\n");
+    state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), -1);
+    state_done(&s);
+    write_content(CONTENT_PATH, "# blocksize: 65536\n");
+    state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), 0);
     state_done(&s);
     cleanup();
 }
@@ -773,6 +969,112 @@ static void test_empty_file_start_ignored(void)
 /* A record whose block count does not match its size is not extended from
  * its stored start (that would take positions another file holds): it gets
  * a range of its own, and both ranges are recorded as suspect. */
+/* Records whose path the mount could not have made (it would name
+ * something outside the drive's directory) or that repeat a path already
+ * loaded are skipped; a skipped file's positions are recomputed. */
+static void test_bad_and_repeated_paths_skipped(void)
+{
+    ASSERT(metadata_vpath_ok("/a/b.txt", 0));
+    ASSERT(metadata_vpath_ok("/.hidden/..x/x..", 0));
+    ASSERT(metadata_vpath_ok("/", 1));
+    ASSERT(!metadata_vpath_ok("/", 0));
+    static const char *bad[] = { "", "a", "../x", "/..", "/../x", "/a/../../x",
+                                 "/a/.", "/./a", "//a", "/a//b", "/a/" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        ASSERT(!metadata_vpath_ok(bad[i], 1));
+
+    write_content(CONTENT_PATH,
+                  "# drive_next_free: d0 8\n"
+                  "file|d0|/../escape|65536|0|1|1000000|0|100644|0|0\n"
+                  "file|d0|rel|65536|1|1|1000000|0|100644|0|0\n"
+                  "file|d0|/ok|65536|2|1|1000000|0|100644|0|0\n"
+                  "file|d0|/ok|65536|3|1|1000000|0|100644|0|0\n"
+                  "dir|/ok|40755|0|0|0|0\n"
+                  "dir|/d/../e|40755|0|0|0|0\n"
+                  "dir|/|40700|0|0|0|0\n"
+                  "symlink|/ok|t|0|0|0|0\n"
+                  "symlink|/l/./x|t|0|0|0|0\n"
+                  "symlink|/l|t|0|0|0|0\n");
+    lr_config cfg; make_config(&cfg);
+    lr_state  s;   state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), 0);
+    ASSERT_INT_EQ(s.file_list.count, 1);
+    lr_file *ok = state_find_file(&s, "/ok");
+    ASSERT(ok != NULL && ok->parity_pos_start == 2);
+    ASSERT_INT_EQ(s.dir_list.count, 1);             /* "/" only */
+    ASSERT(state_find_dir(&s, "/") != NULL);
+    ASSERT_INT_EQ(s.symlink_list.count, 1);         /* "/l" only */
+    ASSERT(state_find_symlink(&s, "/l") != NULL);
+    /* The positions of the three skipped files: 0, 1 and 3. */
+    ASSERT_INT_EQ(s.recover_dirty_count, 3);
+    ASSERT_INT_EQ(s.recover_dirty[0].start, 0);
+    ASSERT_INT_EQ(s.recover_dirty[1].start, 1);
+    ASSERT_INT_EQ(s.recover_dirty[2].start, 3);
+    /* And they are free again. */
+    ASSERT_INT_EQ(alloc_positions(&s.drives[0].pos_alloc, 2), 0);
+    state_done(&s);
+    cleanup();
+}
+
+/* Two files whose ranges overlap: the second (by position) gets a range of
+ * its own, and both its old and new ranges are recomputed. */
+static void test_overlapping_files_separated(void)
+{
+    write_content(CONTENT_PATH,
+                  "# drive_next_free: d0 5\n"
+                  "file|d0|/a|196608|0|3|1000000|0|100644|0|0\n"
+                  "file|d0|/b|131072|2|2|1000000|0|100644|0|0\n"
+                  "file|d0|/c|65536|4|1|1000000|0|100644|0|0\n");
+    lr_config cfg; make_config(&cfg);
+    lr_state  s;   state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), 0);
+    lr_file *a = state_find_file(&s, "/a");
+    lr_file *b = state_find_file(&s, "/b");
+    ASSERT(a != NULL && b != NULL);
+    if (a && b) {
+        ASSERT_INT_EQ(a->parity_pos_start, 0);
+        ASSERT_INT_EQ(a->block_count, 3);
+        ASSERT_INT_EQ(b->block_count, 2);
+        ASSERT_INT_EQ(b->parity_pos_start, 5);      /* [3,4) is too short */
+        ASSERT(state_find_file_at_pos(&s, 0, 2) == a);
+        ASSERT(state_find_file_at_pos(&s, 0, b->parity_pos_start + 1) == b);
+        ASSERT_INT_EQ(s.recover_dirty_count, 2);
+        ASSERT_INT_EQ(s.recover_dirty[0].start, 2);   /* old range */
+        ASSERT_INT_EQ(s.recover_dirty[0].count, 2);
+        ASSERT_INT_EQ(s.recover_dirty[1].start, b->parity_pos_start);
+    }
+    /* 3 is free: neither file holds it now. */
+    ASSERT_INT_EQ(alloc_positions(&s.drives[0].pos_alloc, 1), 3);
+    state_done(&s);
+    cleanup();
+}
+
+/* A drive_next_free value that is not a plain number is skipped.  (What
+ * the value says is whether the drive has held data, for the check that
+ * the drive order has not changed: the allocator is recomputed from the
+ * records.) */
+static void test_bad_next_free_skipped(void)
+{
+    static const char *lines[] = { "-1", "12x", "99999999999", "4 5", "" };
+    lr_config cfg; make_config(&cfg);
+    snprintf(cfg.drives[1].name, 64, "d1");
+    snprintf(cfg.drives[1].dir, PATH_MAX, "/tmp");
+    cfg.drive_count = 2;
+    for (size_t i = 0; i <= sizeof(lines) / sizeof(lines[0]); i++) {
+        /* d1's line comes first: out of order, if it is taken. */
+        char body[128];
+        snprintf(body, sizeof(body), "# drive_next_free: d1 %s\n",
+                 i < sizeof(lines) / sizeof(lines[0]) ? lines[i] : "4000000000");
+        write_content(CONTENT_PATH, body);
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.drive_order_changed,
+                      i == sizeof(lines) / sizeof(lines[0]));
+        state_done(&s);
+    }
+    cleanup();
+}
+
 static void test_mismatched_record_replaced(void)
 {
     write_content(CONTENT_PATH,
@@ -807,12 +1109,15 @@ static void test_mismatched_record_replaced(void)
 int main(void)
 {
     printf("test_metadata\n");
+    test_path(CONTENT_PATH,  sizeof(CONTENT_PATH),  "meta.content");
+    test_path(CONTENT_PATH2, sizeof(CONTENT_PATH2), "meta.content2");
     RUN(test_fresh_start_no_file);
     RUN(test_roundtrip_file);
     RUN(test_roundtrip_dir);
     RUN(test_roundtrip_symlink);
     RUN(test_short_record_skipped);
     RUN(test_roundtrip_special_names);
+    RUN(test_roundtrip_random);
     RUN(test_long_symlink_record);
     RUN(test_allocator_persisted);
     RUN(test_damaged_file_refused);
@@ -825,5 +1130,8 @@ int main(void)
     RUN(test_parity_levels_persisted);
     RUN(test_empty_file_start_ignored);
     RUN(test_mismatched_record_replaced);
+    RUN(test_bad_and_repeated_paths_skipped);
+    RUN(test_overlapping_files_separated);
+    RUN(test_bad_next_free_skipped);
     REPORT();
 }

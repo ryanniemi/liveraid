@@ -24,7 +24,8 @@ When a file is created, a drive is chosen according to `placement_policy`:
 
 `state_pick_drive_except(s, skip)` considers only drives that are present,
 not mounted read-only, whose `statvfs` succeeds and that the caller has not
-already tried. Drives with less free space than `minfree` (at least one
+already tried; it gathers those figures and `state_place` (no I/O, unit
+tested) makes the choice from them. Drives with less free space than `minfree` (at least one
 block) are left out unless all are, in which case the one with the most free
 space wins. `mostfree` and `pfrd` weigh free space as `free / (1 + writers)`,
 where `lr_drive.writers` counts the handles open for writing on the drive
@@ -88,10 +89,14 @@ blocks has start 0, which means nothing.
 
 Each drive has its own sorted free-extent allocator. Positions are allocated
 first-fit from free extents, falling back to the per-drive `next_free`
-high-water mark. Freed ranges are merged with neighbors and persisted in the
-content file as `# drive_next_free:` and `# drive_free_extent:` header lines.
+high-water mark. Freed ranges are merged with neighbors; a range freed up
+to the mark lowers it. Only the mark is saved (`# drive_next_free:`): at
+load the free extents are worked out from the records
+(`state_rebuild_allocators`: every gap between files below the mark), so a
+free range can never overlap a file's.
 
-A file grows (`file_grow_positions`, from write and truncate) in place when
+A file grows (`state_file_grow`, called by `file_grow_positions` from write
+and truncate, which first refuses while a parity volume is full) in place when
 the positions right after its range are free: `alloc_take` takes them from
 the high-water mark or from a free extent, and only they need parity.
 Otherwise it moves: its range is freed, a new one allocated (it may reuse the
@@ -105,11 +110,17 @@ cover is cut back to them (the real file too), returning a short count, or
 the error when nothing of it fits.
 
 `metadata_load` does not trust a record whose block count disagrees with its
-size, or whose range runs past position 2³² − 1: its stored range is marked
-suspect, the free extents are recomputed from the records
-(`state_rebuild_allocators`), and the file gets a new range, all of it
-dirty (`state_add_recover_dirty`; an offline rebuild treats these positions
-as stale). A file with no blocks never moves the high-water mark.
+size, whose range runs past position 2³² − 1, or whose range overlaps that
+of a file before it (by position) on the same drive: its stored range is
+marked suspect, and once the free extents are worked out the file gets a
+new range, all of it dirty (`state_add_recover_dirty`; an offline rebuild
+treats these positions as stale). A file with no blocks never moves the
+high-water mark. A record whose path the mount could not have made
+(`metadata_vpath_ok`: not starting with `/`, or with an empty, `.` or `..`
+name; joined to a drive's directory it would name something outside it),
+or that repeats a path already loaded, is skipped with a message, and a
+skipped file's range is marked suspect too. Intent replay skips such
+records the same way.
 
 Because files on different drives share a position namespace, multiple drives
 may have data at the same position K simultaneously. The parity file therefore
@@ -179,8 +190,12 @@ the end of the batch the next swap takes (`done_seq` ≥ the `swap_seq` at
 the call + 1): every position dirty at the call is in that batch or in the
 one being drained. It does not wait for positions dirtied after the call, so
 a steady writer elsewhere cannot hold it up. Closing a file does not flush:
-`lr_flush` is a no-op, so parity for a just-closed file becomes current at
-the next timer drain. A flush, scrub, repair or stop request made while the
+`lr_flush` does no parity work (for a writer it closes a duplicate of the
+real descriptor, so an error the backing filesystem reports only at close
+reaches the program), and parity for a just-closed file becomes current at
+the next timer drain. The worker's timed waits use condition variables on
+`CLOCK_MONOTONIC`, and its intervals and retry times monotonic seconds
+(`mono_s`), so setting the wall clock neither stalls nor rushes them. A flush, scrub, repair or stop request made while the
 worker is busy sets `wake_pending`, which the worker checks before sleeping,
 so the request is handled at once instead of after the next timeout.
 
@@ -389,15 +404,58 @@ and scrub read without it (above); `getattr` copies what the record says,
 lets go, then `fstat`s, `lstat`s or probes the drives for a backing
 directory (`backing_dir_stat`, which needs no lock: the drives' directories
 do not change while mounted); the xattr getters resolve the name under the
-lock (`path_kind`) and ask the drive after; `readdir` `lstat`s and opens the
-backing directories after it. What still calls a drive under the lock: the
+lock (`path_kind`) and ask the drive after; `readdir` `lstat`s the files and
+lists the backing directories after it. What still calls a drive under the lock: the
 operations that change something (create, mkdir, rmdir, rename, truncate,
 chmod, chown, utimens, setxattr, removexattr, and open with `O_TRUNC`) do
 their drive call under the write lock so that the table change and the disk
-change stay together; `open` and `release` take the write lock (for
-`open_count`) and `open` opens the real file under it; a write takes it
-after its `pwrite` to record the new size; and recovery reads under the read
-lock.
+change stay together; `release` `fstat`s under it; a write records the new
+size under it (its `fstat` is made before, and again under the lock only if
+the file changed in between); placement `statvfs`es the drives under it; the
+live rebuild renames its file into place and a live import adopts under it;
+and recovery reads under the read lock.
+
+Those calls, and every data block read (drain, scrub, recovery), go through
+the drive's call pool (`src/dcall.c`, `dc_*` with the system call's
+arguments and result) so that none of them can wait without limit. So do
+the calls made without the lock that a caller would otherwise wait on for
+as long as the drive hangs: the real file's `lstat` in getattr (and in
+readdir-plus), the backing directories' `lstat`, a listing of a backing
+directory (`dc_list_dir` reads it whole in the pool and hands back the
+names with their types), statfs's `stat` and `statvfs`, fsyncdir's open and
+`fsync` (the directory is closed in place: that writes nothing back), the
+xattr reads, read-only opens, and the marker check the journal worker makes
+of a missing drive (a drive that comes back hung must not stop the drain).
+Only reads, writes and `fsync` through a descriptor a program already has
+open, and its close, are made in place: they hold no lock, and a program
+that has the file open waits for its drive. Each
+data drive has a pool of up to 8 threads, started as calls come (an idle
+thread beyond the first exits after 60 s). A caller queues the call and
+waits at most `drive_timeout` seconds (default 30). Before sleeping it polls
+for the result for 30 µs, and a thread that finished a call polls for the
+next for 100 µs (not with one CPU): without that, the two wake-ups of each
+handoff doubled the time of a create. When the limit passes:
+
+- the call fails with `EIO`, and the drive is marked `hung`;
+  `state_drive_absent` is true for a hung drive, so it is treated as missing:
+  its files are read through parity, nothing on it can be created or
+  changed, placement passes it over, and every call into it fails at once
+  with `EIO` without being queued;
+- a call still in the queue (every thread stuck) is taken off it; one
+  running is left to finish (`late`), and its thread frees it;
+- `hung` is set under the pool's lock with a late call counted, and cleared
+  under it by the thread that finishes the last late call, which logs that
+  the drive "answers again" and sets `s->drive_answered`; the journal worker
+  takes that as a drive coming back and retries stale positions at once;
+- a late call's effect is undone where it can be (`undo_late`): an
+  exclusive create is closed and unlinked, any other open closed, a mkdir
+  removed, a rename renamed back; anything else (a truncating open, a chmod,
+  an unlink) is logged.
+
+`drive_timeout 0` makes the calls in place, as before the pools. The
+pools are made in `lr_init` (`dcall_init`) and stopped after the journal in
+`main` (`dcall_done`). Parity files are not data drives: their reads and
+writes are not made through a pool.
 
 What each excludes:
 
@@ -520,13 +578,15 @@ backing filesystem had already written out then has parity out of date with
 nothing on disk to say so. The mount after an unclean shutdown suggests a
 repair for that case; it does not run one itself.
 
-The bitmap file is binary: `LRBM` magic, `uint32` word count, `uint64`
-array, and a CRC-32 of everything before it, all in host byte order. It is
-not portable across machines of different endianness. The file is never
-removed, so its absence says something: `journal_set_bitmap_paths` loads the
-union of the copies that are there and returns 0; 1 when there is no copy at
-all; -1 when a copy has a bad magic, a word count that does not match its
-size, a failed checksum, or a short read. For -1, and for 1 on an array that
+The bitmap file is binary: `LRBM` magic, `uint32` word count, the array's
+32-character ID (as in the content file), `uint64` array, and a CRC-32 of
+everything before it, all in host byte order. It is not portable across
+machines of different endianness. The file is never removed, so its absence
+says something: `journal_set_bitmap_paths` loads the union of the copies
+that are there and returns 0; 1 when there is no copy at all; -1 when a copy
+has a bad magic, another array's ID (an empty bitmap another array left
+would otherwise say nothing here is stale), a word count that does not
+match its size, a failed checksum, or a short read. For -1, and for 1 on an array that
 holds data, every level is taken out of use and rewritten. Loaded bits at or
 above the highest `next_free` of any drive are dropped (`journal_clip`):
 nothing is allocated there.
@@ -556,10 +616,11 @@ ignored, and the control server sends with `MSG_NOSIGNAL`.
 1. mark the lock file `stopping`;
 2. checkpoint (bitmap, content file, log reset);
 3. `ctrl_stop`: sets the stop flag, shuts down the listening socket and the
-   connection in progress, joins the thread; a rebuild or scrub in progress
+   connections in progress, joins the threads; a rebuild or scrub in progress
    returns and its client is told `error … the filesystem is unmounting`;
 4. `journal_flush`, then `journal_done` (joins the worker and the signal
-   scrub thread; removes the bitmap file if nothing is left stale);
+   scrub thread; the bitmap file saved last is empty if nothing is left
+   stale);
 5. save the content file again only if step 2 failed or the set of levels in
    use changed during the final drain;
 6. `intent_close`: remove the log if a save succeeded, keep it otherwise;
@@ -590,13 +651,32 @@ printed to stderr:
 scrub: 4096 positions checked, 0 parity mismatches, 0 read errors
 ```
 
+Each mismatching position is logged first (`report_mismatch`, the first 100
+a run), with the levels that differ and the file each drive holds there:
+
+```
+scrub: parity level 2 differs at position 1834; data there: d1:/movies/foo.mkv d3:/docs/a.pdf
+```
+
 A filesystem mounted in the background has its stderr sent to syslog (see
 [Messages](#messages)), so the result line is found there; the control
-socket (`scrub`, `scrub repair`) returns it to the caller. The worker sees a
-signal's request at its next wake-up, up to 5 s later.
+socket (`scrub`, `scrub repair`) returns it to the caller. `main` blocks
+SIGUSR1 and SIGUSR2 first thing, before any thread exists, so every thread
+(libfuse's included) inherits that and a daemon still loading is not killed
+by one; `liveraid rebuild` ignores both. Once the journal runs, a thread of
+its own (`journal_serve_signals`, started by `journal_start`) takes them with
+`sigwait` and calls `journal_scrub_request` or `journal_repair_request`,
+which wake the worker at once; one sent earlier waits for that thread.
+`journal_done` stops the thread first (`pthread_kill` with `signal_stop`
+set). A request the worker has not started when the filesystem unmounts is
+reported (`journal: the scrub asked for was not run: ...`), not dropped
+silently.
 
 **Repair** (`SIGUSR2`) does the same walk but overwrites any mismatched parity
-blocks with the correct values:
+blocks with the correct values, and any parity block it could not read (a
+scrub counts that as a read error; writing the block is what makes a bad
+sector good again, and until then recovery at that position fails). Such a
+block counts as a mismatch, fixed once written:
 
 ```sh
 kill -USR2 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
@@ -622,7 +702,10 @@ left to the drain. Nothing is held between positions, so the drain is delayed
 by at most one position's check and writes hardly at all. Only one
 scrub or repair runs at a time (`journal_scrub_begin`); a second request gets
 `error a scrub is already running` on the socket, or is dropped with a
-message when it came by signal. A scrub is abandoned at unmount.
+message when it came by signal. A scrub is abandoned at unmount, and
+when `scrub-stop` on the socket sets `s->scrub_cancel` (checked before each
+position; cleared when a scrub starts). While one runs, `s->scrub_pos` and
+`s->scrub_end` (atomics, 0 when none runs) give `status` its `scrub_pos=`.
 
 Both operations are also available via the control socket while mounted.
 The socket path is `<first_content_path>.ctrl`:
@@ -650,14 +733,18 @@ own, up to `LR_CTRL_CONNS` (4) at once; the accept thread answers one more
 `error busy: too many connections` and joins the threads that have
 finished. One long command runs at a time (`ctrl_claim` takes `busy` under
 `conn_lock`): another rebuild, scrub or import is answered `error busy: …
-is running`; `status` is always answered. A connection that sends nothing is
+is running`; `status` is always answered. A connection that sends nothing gets no reply and is
 dropped after 10 s, and one whose reader stops reading after 30 s. A client
 that goes away ends the command it started: a failed reply says so, and so
 does `POLLHUP` on its socket, which `ctrl_cancelled` checks before each
 file and each block (a socket only shut for writing is not taken as gone).
 At unmount `ctrl_stop` shuts the listening socket down, joins the accept
-thread, shuts down every connection (each command sees `stop`) and joins
-their threads.
+thread and shuts every connection down for reading, so a read waiting for a
+command returns. Each command sees `stop` and gives up; its last reply (why
+it stopped) is still sent, without waiting once `stop` is set
+(`MSG_DONTWAIT`). After at most 2 s the connections whose thread has not
+finished (stuck in a send to a client that does not read) are shut down
+altogether, and the threads joined.
 
 ### Messages
 
@@ -816,8 +903,9 @@ When a drive is physically missing or returns errors, LiveRAID degrades
 gracefully at the file level:
 
 **Read-only access (transparent):** If `open(2)` on the real file fails with
-`ENOENT`, `EIO`, or `ENXIO`, and the file was opened `O_RDONLY`, and parity is
-configured, `lr_open` allocates an `lr_fh_t` with `fd = -1` and stores its
+an error that means it is out of reach (`backing_unavailable`: `ENOENT`,
+`EIO`, `ENXIO`, `ENOTCONN`, `ENODEV`, `ESTALE`, `ENOMEDIUM`), and the file
+was opened `O_RDONLY`, and parity is configured, `lr_open` allocates an `lr_fh_t` with `fd = -1` and stores its
 pointer in `fi->fh`, then returns success. Subsequent `read` calls detect
 `fh->fd == -1` and go straight to the parity recovery path described above.
 No error is ever returned to the calling application; it reads the file as if
@@ -860,6 +948,41 @@ replaced, as `rename(2)` does); a non-empty one gives `ENOTEMPTY`, a file or
 symlink `ENOTDIR`, a path inside the source `EINVAL`. A drive that is missing
 at the time is not renamed: its files keep their old real paths.
 
+**File rename:** only `RENAME_NOREPLACE` is accepted (an exchange cannot be
+made across drives, a whiteout not at all). A file renamed over a file on
+another drive cannot replace it in one `rename(2)`: `set_aside` first
+renames the old real file to `<real>.lr-replaced-N` on its drive (if that
+fails nothing has changed), the source is renamed into place, and the old
+file is then unlinked, or put back if the rename failed. Errors from making
+backing directories (`make_backing_dir`, `mkdirs_p`) are returned as they
+are, so a full or read-only drive gives `ENOSPC` or `EROFS`, not `ENOENT`.
+Names longer than `NAME_MAX` are refused for symlinks and renames too,
+which have no real file to make the backing filesystem refuse them.
+
+**Unlink while open:** libfuse does not pass on the unlink of an open file,
+or a rename over one: it renames the file to `.fuse_hidden%08x%08x` and
+unlinks that name after the last close. `lr_rename` takes a rename to such
+a name (`is_fuse_hidden`) as the unlink it stands for: the real file is
+unlinked and the record dropped (`file_drop`); `file_retire` keeps the
+record, marked `unlinked`, until the last handle is released. Reads,
+writes, `fsync` and `ftruncate` go through the handle's descriptor and
+touch no parity. `lr_unlink` of a hidden name that has no record succeeds
+(libfuse's cleanup), and create, mkdir and symlink refuse such names, so
+no record ever has one. A crash leaves nothing behind, and the directory
+can be removed while the file is open; libfuse then passes the handle's
+calls a NULL path, which `lr_getattr`, `lr_truncate` and `lr_fsyncdir`
+allow for. `fchmod`, `fchown` and `futimens` reach liveraid by name only
+(the kernel sends no handle with them), so on such a file they fail.
+
+**Directory listings and `statfs`:** `lr_readdir` lists records from the
+directory index and real entries from each drive that is present (each
+backing directory read whole in the drive's pool, `dc_list_dir`); a
+backing directory that cannot be read (other than `ENOENT` or `ENOTDIR`,
+or a drive that hangs) is logged with its drive, and the listing goes on
+with the others. `lr_statfs` adds up the block and inode counts of the drives that
+are present, counting each filesystem once (by `st_dev`), and reports
+`NAME_MAX` as the longest name.
+
 **Extended attributes:** Xattrs are stored on the underlying drive filesystem
 and are not recorded in the content file. `rebuild` reconstructs file data and
 metadata (mode, uid, gid, mtime) but not xattrs; use `rsync --xattrs` or
@@ -871,7 +994,10 @@ A directory can have a backing directory on several drives. Its attributes are
 the union over them: `getxattr` returns the first drive's value that exists,
 `listxattr` merges the names, and `setxattr`/`removexattr` apply to every
 backing directory under the write lock (`XATTR_CREATE`/`XATTR_REPLACE` are
-checked against the union first). When a file create, rename or `mkdir` makes
+checked against the union first). A backing directory whose filesystem has
+no xattr support (`ENOTSUP`) counts as holding none: reads use the others,
+a change succeeds if one backing directory took it, and `ENOTSUP` is
+returned only when all of them refuse. When a file create, rename or `mkdir` makes
 a directory on another drive, `make_backing_dir` copies the mode and the
 attributes from an existing backing directory. A failed `setxattr` stops at
 the drive that refused, so earlier drives may already hold the new value.
@@ -929,11 +1055,9 @@ Header lines (before `file|`, `dir|`, and `symlink|` records):
   [Parity levels in use](#parity-levels-in-use).
 - `# drive_next_free: NAME N` — high-water mark of the position allocator for
   drive `NAME`; one line per drive, in config order. The order is compared
-  with the config at load.
-- `# drive_free_extent: NAME START COUNT` — a free position extent for drive
-  `NAME`; zero or more lines per drive, produced when positions are freed by
-  `unlink` or `truncate`. Extents are restored to the per-drive allocator on
-  load so freed positions can be reused.
+  with the config at load (a drive whose mark is above 0 has held data). A
+  value that is not a plain number below 2³² is skipped. The free positions
+  are not saved: the load works them out from the records.
 
 File fields: `file|DRIVE|VPATH|SIZE|PARITY_POS_START|BLOCK_COUNT|MTIME_SEC|MTIME_NSEC|MODE|UID|GID`
 
@@ -992,8 +1116,8 @@ their new strings before they unlink anything.
 records say about each (readdir-plus), then releases it before it `lstat`s
 the real files and hands the names to the kernel; a hash set of the names
 gathered keeps each name to one entry. Directories that only exist on a
-drive (no record at or below them) are added from `opendir` of each
-present drive's backing directory.
+drive (no record at or below them) are added from a listing of each
+present drive's backing directory (`dc_list_dir`).
 - A record with missing fields is skipped on load. A file record that names a
   drive the config does not have refuses the mount: dropping it would free
   its positions and, at the next save, erase it. So does one whose path in
@@ -1010,7 +1134,8 @@ string, which names nothing (`ENOENT`), as a drive without the entry.
 The `# crc32:` footer is the IEEE 802.3 CRC32 of everything before that line.
 
 **Load** (`metadata_load`). Every configured path is read in full and checked:
-the footer must be present and match. The valid copy with the highest
+the first line must be `# liveraid content`, and the footer must be present
+and match. The valid copy with the highest
 generation is parsed (from memory, so a file cannot change underneath it).
 The outcomes are:
 
@@ -1056,6 +1181,8 @@ liveraid/
 │   │                   # grace period for a holder that is exiting
 │   ├── test_intent.c   # intent log: replay, torn tail, generation mismatch,
 │   │                   # size reconciliation, allocator rebuild
+│   ├── test_dcall.c    # drive call pools: results and errno, timeout and
+│   │                   # hung drive, late open closed, no-limit mode
 │   └── integration.sh  # live FUSE tests (see AGENTS.md)
 └── src/
     ├── main.c          # Entry point: arg parse (help, mountpoint, FUSE defaults),
@@ -1067,6 +1194,10 @@ liveraid/
     ├── drive.h/c       # Array ID, drive markers, missing (absent) drives,
     │                   # rebuild target checks and temp files, directory
     │                   # restore, reserved names
+    ├── dcall.h/c       # Per-drive call pools (dc_*): calls made under
+    │                   # state_lock, data block reads, getattr, listings,
+    │                   # statfs, limited by drive_timeout; hung drives and
+    │                   # undo of late calls
     ├── import.h/c      # Adoption of files and symlinks on the drives that the
     │                   # content file does not know
     ├── lock.h/c        # Instance lock on <content>.lock (flock; running/stopping)

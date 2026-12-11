@@ -1,4 +1,5 @@
 #include "import.h"
+#include "dcall.h"
 #include "drive.h"
 #include "journal.h"
 #include "intent.h"
@@ -57,7 +58,7 @@ lr_file *import_adopt_file(lr_state *s, unsigned d, const char *vpath,
 
     /* Parity is computed by reading the real file, as liveraid's user. */
     if ((st->st_mode & 0600) != 0600)
-        chmod(real, (st->st_mode & 07777) | 0600);
+        dc_chmod(s, d, real, (st->st_mode & 07777) | 0600);
 
     state_insert_file(s, f);
     state_index_update(s, f, 0, 0);
@@ -81,7 +82,8 @@ static void adopt_symlink(walk_ctx *w, const char *vpath, const char *real,
 {
     lr_state *s = w->s;
     char target[PATH_MAX];
-    ssize_t n = readlink(real, target, sizeof(target) - 1);
+    ssize_t n = w->live ? dc_readlink(s, w->d, real, target, sizeof(target) - 1)
+                        : readlink(real, target, sizeof(target) - 1);
     if (n < 0) {
         w->r->skipped++;
         return;
@@ -100,7 +102,7 @@ static void adopt_symlink(walk_ctx *w, const char *vpath, const char *real,
 
     /* The record replaces the real symlink: left in place, it would be
      * adopted again after the record is renamed or removed. */
-    if (unlink(real) != 0) {
+    if ((w->live ? dc_unlink(s, w->d, real) : unlink(real)) != 0) {
         lr_symlink_free(sl);
         w->r->skipped++;
         return;
@@ -169,7 +171,7 @@ static void walk(walk_ctx *w, char *real, size_t real_len,
             int still = 1;
             if (w->live) {
                 struct stat now;
-                still = lstat(real, &now) == 0 &&
+                still = dc_lstat(s, w->d, real, &now) == 0 &&
                         (now.st_mode & S_IFMT) == (st.st_mode & S_IFMT);
                 if (still)
                     st = now;

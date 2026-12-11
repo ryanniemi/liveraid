@@ -5,6 +5,8 @@
 #include "metadata.h"
 #include "intent.h"
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -130,7 +132,12 @@ static void test_scrub_request_is_prompt(void)
         journal_flush(&j);              /* leaves the worker finishing a cycle */
         double t0 = now_s();
         journal_scrub_request(&j);
-        while (j.scrub_pending && now_s() - t0 < 2 * PROMPT_S) {
+        for (;;) {
+            pthread_mutex_lock(&j.bitmap_lock);
+            int pending = j.scrub_pending;
+            pthread_mutex_unlock(&j.bitmap_lock);
+            if (!pending || now_s() - t0 >= 2 * PROMPT_S)
+                break;
             struct timespec ts = { 0, 1000000 };
             nanosleep(&ts, NULL);
         }
@@ -140,6 +147,55 @@ static void test_scrub_request_is_prompt(void)
     ASSERT(worst < PROMPT_S);
 
     journal_done(&j);
+    state_done(&g_test_state);
+}
+
+/* SIGUSR2 and SIGUSR1, blocked as main blocks them, are taken by the
+ * journal's signal thread: one sent before journal_start waits for it, one
+ * sent after wakes the worker at once (no waiting for its interval), and
+ * journal_done stops the thread without delay.  The scrub thread a request
+ * starts is the sign it arrived (there is no parity: it ends at once). */
+static int wait_scrub_thread(lr_journal *j, double limit)
+{
+    double t0 = now_s();
+    while (!__atomic_load_n(&j->scrub_thread_started, __ATOMIC_ACQUIRE)) {
+        if (now_s() - t0 >= limit)
+            return 0;
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    return 1;
+}
+
+static void test_signals_served(void)
+{
+    sigset_t usr;
+    sigemptyset(&usr);
+    sigaddset(&usr, SIGUSR1);
+    sigaddset(&usr, SIGUSR2);
+    ASSERT_INT_EQ(pthread_sigmask(SIG_BLOCK, &usr, NULL), 0);
+
+    make_state();
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, 60 * 1000, 1), 0);
+    journal_serve_signals(&j);
+    kill(getpid(), SIGUSR2);                    /* before the thread runs */
+    ASSERT_INT_EQ(journal_start(&j), 0);
+    ASSERT(wait_scrub_thread(&j, PROMPT_S));
+    ASSERT_INT_EQ(j.scrub_thread_repair, 1);
+
+    /* The worker sleeps for a minute now: the signal must wake it. */
+    struct timespec settle = { 0, 100 * 1000000 };
+    nanosleep(&settle, NULL);
+    pthread_join(j.scrub_thread, NULL);         /* reap it, as the worker would */
+    __atomic_store_n(&j.scrub_thread_started, 0, __ATOMIC_RELEASE);
+    kill(getpid(), SIGUSR1);
+    ASSERT(wait_scrub_thread(&j, PROMPT_S));
+    ASSERT_INT_EQ(j.scrub_thread_repair, 0);
+
+    double t0 = now_s();
+    journal_done(&j);
+    ASSERT(now_s() - t0 < PROMPT_S);
     state_done(&g_test_state);
 }
 
@@ -208,7 +264,7 @@ static void test_unstarted_journal(void)
     journal_done(&j);
     struct stat st;
     ASSERT_INT_EQ(stat(path, &st), 0);
-    ASSERT_INT_EQ((int)st.st_size, 12);
+    ASSERT_INT_EQ((int)st.st_size, 44);   /* header and checksum: empty */
 
     unlink(path);
     state_done(&g_test_state);
@@ -219,7 +275,10 @@ static void test_unstarted_journal(void)
  * be used makes the whole record unknown; none at all is reported as such. */
 static void test_bitmap_copies(void)
 {
-    const char *paths[2] = { "/tmp/lr_test_bm_a", "/tmp/lr_test_bm_b" };
+    char pa[512], pb[512];
+    test_path(pa, sizeof(pa), "bm_a");
+    test_path(pb, sizeof(pb), "bm_b");
+    const char *paths[2] = { pa, pb };
     unlink(paths[0]);
     unlink(paths[1]);
     make_state();
@@ -268,15 +327,17 @@ static void write_bitmap_file(const char *path, const char *magic,
 {
     FILE *f = fopen(path, "w");
     if (!f) { perror(path); exit(1); }
-    uint8_t hdr[8];
+    uint8_t hdr[40];                    /* magic, word count, array ID */
+    memset(hdr, 0, sizeof(hdr));
     memcpy(hdr, magic, 4);
     memcpy(hdr + 4, &words_in_header, 4);
-    fwrite(hdr, 1, 8, f);
+    memcpy(hdr + 8, g_test_state.array_id, strnlen(g_test_state.array_id, 32));
+    fwrite(hdr, 1, sizeof(hdr), f);
     uint64_t *bm = calloc(words_written ? words_written : 1, sizeof(uint64_t));
     if (set_word < words_written)
         bm[set_word] = set_bits;
     fwrite(bm, sizeof(uint64_t), words_written, f);
-    uint32_t crc = metadata_crc32_update(0, hdr, 8);
+    uint32_t crc = metadata_crc32_update(0, hdr, sizeof(hdr));
     crc = metadata_crc32_update(crc, bm, (size_t)words_written * 8);
     fwrite(&crc, 4, 1, f);
     free(bm);
@@ -326,6 +387,18 @@ static void test_bitmap_load(void)
         ASSERT_INT_EQ(journal_position_stale(&j, 3), 0);
         journal_done(&j);
     }
+    /* One another array wrote (another ID in its header). */
+    char saved_id[sizeof(g_test_state.array_id)];
+    memcpy(saved_id, g_test_state.array_id, sizeof(saved_id));
+    snprintf(g_test_state.array_id, sizeof(g_test_state.array_id),
+             "%s", "0123456789abcdef0123456789abcdef");
+    write_bitmap_file(path, "LRBM", 1, 1, 0, 8);
+    memcpy(g_test_state.array_id, saved_id, sizeof(saved_id));
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), -1);
+    ASSERT_INT_EQ(journal_position_stale(&j, 3), 0);
+    journal_done(&j);
+
     FILE *f = fopen(path, "w");
     fputs("LRB", f);
     fclose(f);
@@ -338,9 +411,9 @@ static void test_bitmap_load(void)
     {
         int bfd = open(path, O_RDWR);
         uint8_t b;
-        ASSERT_INT_EQ((int)pread(bfd, &b, 1, 8), 1);
+        ASSERT_INT_EQ((int)pread(bfd, &b, 1, 40), 1);   /* first data byte */
         b ^= 0x10;
-        ASSERT_INT_EQ((int)pwrite(bfd, &b, 1, 8), 1);
+        ASSERT_INT_EQ((int)pwrite(bfd, &b, 1, 40), 1);
         close(bfd);
     }
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
@@ -373,6 +446,9 @@ static void test_bitmap_save(void)
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
     ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), 0);
     journal_mark_dirty_range(&j, 70, 3);
+    /* And one far out (past 2^26, beyond an earlier loader limit). */
+    const uint32_t far = 67108864u + 5;
+    journal_mark_dirty_range(&j, far, 1);
     ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
     ASSERT_INT_EQ(access(path, F_OK), 0);
     journal_done(&j);                                   /* never started: file kept */
@@ -383,6 +459,8 @@ static void test_bitmap_save(void)
     ASSERT_INT_EQ(journal_position_stale(&j, 70), 1);
     ASSERT_INT_EQ(journal_position_stale(&j, 72), 1);
     ASSERT_INT_EQ(journal_position_stale(&j, 73), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, far), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j, far - 1), 0);
 
     /* Drained (no parity here, so the drain is a no-op): the save leaves an
      * empty file. */
@@ -391,7 +469,7 @@ static void test_bitmap_save(void)
     ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
     struct stat st;
     ASSERT_INT_EQ(stat(path, &st), 0);
-    ASSERT_INT_EQ((int)st.st_size, 12);
+    ASSERT_INT_EQ((int)st.st_size, 44);   /* header and checksum: empty */
     journal_done(&j);
     unlink(path);
 
@@ -496,6 +574,7 @@ int main(void)
     RUN(test_repeated_flush_is_prompt);
     RUN(test_shutdown_is_prompt);
     RUN(test_scrub_request_is_prompt);
+    RUN(test_signals_served);
     RUN(test_chunks_tile_the_range);
     RUN(test_unstarted_journal);
     RUN(test_bitmap_load);

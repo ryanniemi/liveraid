@@ -1,5 +1,6 @@
 # Build artifacts
 liveraid
+liveraid-tsan
 src/*.o
 src/*.d
 src/version.c
@@ -13,6 +14,10 @@ tests/test_journal
 tests/test_parity
 tests/test_lock
 tests/test_intent
+tests/test_dcall
+tests/test_rebuild
+tests/test_ctrl
+tests/test_oom
 
 # Leftover build artifacts
 snaplive

@@ -65,13 +65,14 @@ int config_load(const char *path, lr_config *cfg)
     char line[4096];
     int lineno = 0;
     int seen_mountpoint = 0, seen_blocksize = 0, seen_placement = 0;
-    int seen_threads = 0, seen_interval = 0, seen_minfree = 0;
+    int seen_threads = 0, seen_interval = 0, seen_minfree = 0, seen_timeout = 0;
 
     memset(cfg, 0, sizeof(*cfg));
     cfg->block_size       = DEFAULT_BLOCK_SIZE;
     cfg->placement_policy = LR_PLACE_MOSTFREE;
     cfg->parity_threads   = 1;
     cfg->min_free_bytes   = (uint64_t)4096 << 20;
+    cfg->drive_timeout_s  = 30;
 
     f = fopen(path, "r");
     if (!f) {
@@ -243,6 +244,15 @@ int config_load(const char *path, lr_config *cfg)
                 CFG_FAIL("config:%d: 'minfree' is given twice\n", lineno);
             cfg->min_free_bytes = (uint64_t)val << 20;
 
+        } else if (strcmp(key, "drive_timeout") == 0) {
+            long val;
+            if (parse_long(rest, &val) != 0 || val < 0 || val > 3600)
+                CFG_FAIL("config:%d: drive_timeout must be a number of seconds "
+                         "between 0 and 3600\n", lineno);
+            if (seen_timeout++)
+                CFG_FAIL("config:%d: 'drive_timeout' is given twice\n", lineno);
+            cfg->drive_timeout_s = (unsigned)val;
+
         } else {
             fprintf(stderr, "config:%d: unknown directive '%s'\n", lineno, key);
             /* non-fatal: ignore */
@@ -306,24 +316,4 @@ int config_load(const char *path, lr_config *cfg)
     }
 
     return 0;
-}
-
-void config_dump(const lr_config *cfg)
-{
-    unsigned i;
-    fprintf(stderr, "=== liveraid config ===\n");
-    fprintf(stderr, "  block_size: %u bytes\n", cfg->block_size);
-    fprintf(stderr, "  mountpoint: %s\n", cfg->mountpoint);
-    for (i = 0; i < cfg->drive_count; i++)
-        fprintf(stderr, "  drive[%u]: name=%s dir=%s\n",
-                i, cfg->drives[i].name, cfg->drives[i].dir);
-    for (i = 0; i < cfg->parity_levels; i++)
-        fprintf(stderr, "  parity[%u]: %s\n", i, cfg->parity_path[i]);
-    for (i = 0; i < cfg->content_count; i++)
-        fprintf(stderr, "  content[%u]: %s\n", i, cfg->content_paths[i]);
-    const char *placement = "mostfree";
-    if (cfg->placement_policy == LR_PLACE_ROUNDROBIN) placement = "roundrobin";
-    else if (cfg->placement_policy == LR_PLACE_LFS)   placement = "lfs";
-    else if (cfg->placement_policy == LR_PLACE_PFRD)  placement = "pfrd";
-    fprintf(stderr, "  placement: %s\n", placement);
 }

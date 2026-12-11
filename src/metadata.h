@@ -85,6 +85,12 @@ void metadata_put_symlink(FILE *out, const lr_symlink *sl);
 /* Field escaping (backslash, '|' and newline) and the footer's CRC-32. */
 void     metadata_put_escaped(FILE *out, const char *str);
 void     metadata_unescape(char *str);
+
+/* Is vpath a path the mount could have made: '/' then names, none empty,
+ * "." or ".."?  "/" itself only when root_ok (a record for the mount's
+ * root directory).  A path that fails would name something outside the
+ * drive's directory once joined to it. */
+int      metadata_vpath_ok(const char *vpath, int root_ok);
 uint32_t metadata_crc32(const void *buf, size_t len);
 
 /* The same CRC over pieces: start with crc = 0, feed each piece in order. */

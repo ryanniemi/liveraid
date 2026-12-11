@@ -38,6 +38,8 @@ typedef struct lr_ctrl {
                                                .finished, and busy */
     lr_ctrl_conn     conns[LR_CTRL_CONNS];
     char             busy[96];              /* long command running, "" if none */
+    char             busy_tag[80];          /* the same for status: rebuild:NAME,
+                                               scrub, repair, import */
     struct lr_state *state;
     char             sock_path[PATH_MAX + 8];
 } lr_ctrl;
@@ -60,10 +62,12 @@ int  ctrl_start(lr_ctrl *c);
 
 /*
  * Stop the control server.  Shuts the socket down (unblocks accept), joins
- * the accept thread, cuts off every connection being served and tells its
- * command to give up (a rebuild stops at the block it is on, a scrub at the
- * position it is on), joins their threads, and unlinks the socket path.
- * Safe to call multiple times or when open failed (sock_fd == -1).
+ * the accept thread, stops reading from every connection being served and
+ * tells its command to give up (a rebuild stops at the block it is on, a
+ * scrub at the position it is on); the command's last reply still goes out.
+ * A connection whose thread has not finished within 2 s is cut off.  Joins
+ * the threads and unlinks the socket path.  Safe to call multiple times or
+ * when open failed (sock_fd == -1).
  */
 void ctrl_stop(lr_ctrl *c);
 

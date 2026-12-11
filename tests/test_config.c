@@ -2,10 +2,11 @@
 #include "config.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define CONF "/tmp/lr_test_config.conf"
+static char CONF[512];                       /* set in main (test_path) */
 
 static void write_conf(const char *body)
 {
@@ -48,6 +49,7 @@ static void test_defaults(void)
     ASSERT_INT_EQ(cfg.parity_threads,     1);
     ASSERT_INT_EQ(cfg.parity_levels,      0);
     ASSERT_INT_EQ(cfg.bitmap_interval_s,  0); /* 0 = runtime default (300s) */
+    ASSERT_INT_EQ(cfg.drive_timeout_s,    30);
 }
 
 /* All four placement policy strings accepted. */
@@ -292,6 +294,32 @@ static void test_bad_bitmap_interval_too_large(void)
     ASSERT_INT_EQ(config_load(CONF, &cfg), -1);
 }
 
+/* drive_timeout: 0 (no limit) to 3600 seconds, given once. */
+static void test_drive_timeout(void)
+{
+    static const struct { const char *line; int rc; unsigned want; } cases[] = {
+        { "drive_timeout 0\n",    0, 0    },
+        { "drive_timeout 5\n",    0, 5    },
+        { "drive_timeout 3600\n", 0, 3600 },
+        { "drive_timeout 3601\n", -1, 0   },
+        { "drive_timeout -1\n",   -1, 0   },
+        { "drive_timeout 2s\n",   -1, 0   },
+        { "drive_timeout\n",      -1, 0   },
+        { "drive_timeout 5\ndrive_timeout 6\n", -1, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char body[512];
+        snprintf(body, sizeof(body),
+                 "data d0 /tmp/d0\ncontent /tmp/lr.content\n"
+                 "mountpoint /tmp/lr_mount\n%s", cases[i].line);
+        write_conf(body);
+        lr_config cfg;
+        ASSERT_INT_EQ(config_load(CONF, &cfg), cases[i].rc);
+        if (cases[i].rc == 0)
+            ASSERT_INT_EQ(cfg.drive_timeout_s, cases[i].want);
+    }
+}
+
 static int load_body(const char *body)
 {
     char buf[2048];
@@ -358,6 +386,64 @@ static void test_numbers_must_be_whole(void)
     ASSERT_INT_EQ(load_body(buf), -1);
 }
 
+/* Lines with a field missing or out of range, and the limits on drives and
+ * content paths. */
+static void test_bad_lines_and_limits(void)
+{
+    const char *base = "data d0 /tmp/d0\ncontent /tmp/lr.content\n";
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%sparity 7 /tmp/p7\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sparity 0 /tmp/p0\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sparity 1\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sdata d1\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%splacement bogus\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+
+    /* LR_DRIVE_MAX drives load; one more is refused. */
+    static char big[LR_DRIVE_MAX * 40 + 256];
+    for (unsigned extra = 0; extra <= 1; extra++) {
+        int n = snprintf(big, sizeof(big), "content /tmp/lr.content\n");
+        for (unsigned d = 0; d < LR_DRIVE_MAX + extra; d++)
+            n += snprintf(big + n, sizeof(big) - n, "data d%u /tmp/d%u\n", d, d);
+        write_conf(big);
+        lr_config *cfg = malloc(sizeof(*cfg));
+        ASSERT(cfg != NULL);
+        ASSERT_INT_EQ(config_load(CONF, cfg), extra ? -1 : 0);
+        free(cfg);
+    }
+
+    /* Eight content paths load; a ninth is refused. */
+    for (unsigned extra = 0; extra <= 1; extra++) {
+        int n = snprintf(big, sizeof(big), "data d0 /tmp/d0\n");
+        for (unsigned c = 0; c < 8 + extra; c++)
+            n += snprintf(big + n, sizeof(big) - n, "content /tmp/c%u/lr.content\n", c);
+        write_conf(big);
+        lr_config *cfg = malloc(sizeof(*cfg));
+        ASSERT(cfg != NULL);
+        ASSERT_INT_EQ(config_load(CONF, cfg), extra ? -1 : 0);
+        free(cfg);
+    }
+}
+
+/* A line longer than the parser's buffer is an error, not two lines (the
+ * tail would be read as a directive of its own). */
+static void test_long_line_refused(void)
+{
+    static char buf[8192];
+    int n = snprintf(buf, sizeof(buf),
+                     "content /tmp/lr.content\ndata d0 /tmp/d0   # ");
+    while (n < 6000)
+        buf[n++] = 'x';
+    snprintf(buf + n, sizeof(buf) - n, "\n");
+    write_conf(buf);
+    lr_config cfg;
+    ASSERT_INT_EQ(config_load(CONF, &cfg), -1);
+}
+
 /* '#' starts a comment only at the start of a line or after a blank. */
 static void test_hash_inside_path_kept(void)
 {
@@ -377,6 +463,7 @@ static void test_file_not_found(void)
 int main(void)
 {
     printf("test_config\n");
+    test_path(CONF, sizeof(CONF), "config.conf");
     RUN(test_minimal_valid);
     RUN(test_defaults);
     RUN(test_placement_policies);
@@ -394,6 +481,7 @@ int main(void)
     RUN(test_bitmap_interval_valid);
     RUN(test_bad_bitmap_interval_zero);
     RUN(test_bad_bitmap_interval_too_large);
+    RUN(test_drive_timeout);
     RUN(test_unknown_directive_nonfatal);
     RUN(test_comments_and_blank_lines);
     RUN(test_multiple_drives);
@@ -403,5 +491,7 @@ int main(void)
     RUN(test_repeats_and_collisions_refused);
     RUN(test_numbers_must_be_whole);
     RUN(test_hash_inside_path_kept);
+    RUN(test_long_line_refused);
+    RUN(test_bad_lines_and_limits);
     REPORT();
 }

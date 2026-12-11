@@ -130,10 +130,10 @@ static void test_string_hash_stable(void)
     ASSERT_INT_EQ(h1, h2);
     uint32_t h3 = lr_hash_string("/movies/bar.mkv");
     ASSERT(h1 != h3);
-    /* Empty string has a defined value (FNV offset basis). */
-    uint32_t h4 = lr_hash_string("");
-    uint32_t h5 = lr_hash_string("");
-    ASSERT_INT_EQ(h4, h5);
+    /* Known FNV-1a (32-bit) values: the empty string is the offset basis. */
+    ASSERT(lr_hash_string("") == 2166136261u);
+    ASSERT(lr_hash_string("a") == 0xe40c292cu);
+    ASSERT(lr_hash_string("foobar") == 0xbf9cf968u);
 }
 
 int main(void)

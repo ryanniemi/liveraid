@@ -178,8 +178,8 @@ static void test_matrix_independent_of_counts(void)
 static void test_matrix_any_failures_decodable(void)
 {
     for (unsigned nd = 1; nd <= 8; nd++) {
-        for (unsigned np = 1; np <= 4; np++) {
-            uint8_t m[(8 + 4) * 8], sub[8 * 8], inv[8 * 8];
+        for (unsigned np = 1; np <= LR_LEV_MAX; np++) {
+            uint8_t m[(8 + LR_LEV_MAX) * 8], sub[8 * 8], inv[8 * 8];
             parity_gen_matrix(m, nd, np);
             /* lost = bitmask of failed data drives; parity rows are taken
              * lowest level first, as parity_recover_block does */
@@ -200,6 +200,105 @@ static void test_matrix_any_failures_decodable(void)
             }
         }
     }
+}
+
+/* For 250 drives (the most there can be) checking every loss set is out of
+ * reach, but the surviving drives contribute identity rows, so the matrix
+ * is invertible exactly when the k x k block of the first k parity rows
+ * over the k lost drives is.  Sampled loss sets of every size up to 6. */
+static void test_matrix_full_array_decodable(void)
+{
+    static uint8_t m[(LR_DRIVE_MAX + LR_LEV_MAX) * LR_DRIVE_MAX];
+    const unsigned nd = LR_DRIVE_MAX, np = LR_LEV_MAX;
+    parity_gen_matrix(m, nd, np);
+    uint32_t seed = 12345;
+    for (unsigned trial = 0; trial < 20000; trial++) {
+        unsigned k = 1 + trial % np, lost[LR_LEV_MAX];
+        for (unsigned i = 0; i < k; i++) {
+            unsigned d;
+            int again;
+            do {                                    /* distinct drives */
+                seed = seed * 1103515245u + 12345u;
+                d = (seed >> 8) % nd;
+                again = 0;
+                for (unsigned j = 0; j < i; j++)
+                    again |= lost[j] == d;
+            } while (again);
+            lost[i] = d;
+        }
+        uint8_t sub[LR_LEV_MAX * LR_LEV_MAX], inv[LR_LEV_MAX * LR_LEV_MAX];
+        for (unsigned p = 0; p < k; p++)
+            for (unsigned j = 0; j < k; j++)
+                sub[p * k + j] = m[(nd + p) * nd + lost[j]];
+        if (gf_invert_matrix(sub, inv, (int)k) != 0) {
+            printf("    k=%u not invertible (trial %u)\n", k, trial);
+            ASSERT(0);
+            return;
+        }
+    }
+}
+
+/* GF(2^8) multiply with ISA-L's polynomial x^8+x^4+x^3+x^2+1, written out
+ * here so the known answers below do not rest on the library alone. */
+static uint8_t gf_mul_ref(uint8_t a, uint8_t b)
+{
+    uint8_t r = 0;
+    while (b) {
+        if (b & 1)
+            r ^= a;
+        a = (uint8_t)((a << 1) ^ ((a & 0x80) ? 0x1d : 0));
+        b >>= 1;
+    }
+    return r;
+}
+
+/* Parity on disk depends on the exact coefficients: pin them, and one
+ * encoded block, so a change that would make existing parity wrong cannot
+ * pass unnoticed. */
+static void test_coefficients_known_answer(void)
+{
+    static const uint8_t want[LR_LEV_MAX][3] = {
+        { 0xe8, 0x75, 0x42 }, { 0x75, 0xe8, 0xd4 }, { 0x7f, 0xff, 0x7e },
+        { 0xff, 0x7f, 0xfd }, { 0x7e, 0xfd, 0x7f }, { 0xfd, 0x7e, 0xff },
+    };
+    uint8_t m[(3 + LR_LEV_MAX) * 3];
+    parity_gen_matrix(m, 3, LR_LEV_MAX);
+    for (unsigned p = 0; p < LR_LEV_MAX; p++)
+        for (unsigned j = 0; j < 3; j++) {
+            ASSERT_INT_EQ(m[(3 + p) * 3 + j], want[p][j]);
+            /* The inverse of element (250 + level) ^ drive. */
+            ASSERT_INT_EQ(gf_mul_ref(m[(3 + p) * 3 + j],
+                                     (uint8_t)((LR_DRIVE_MAX + p) ^ j)), 1);
+        }
+    static uint8_t big[(LR_DRIVE_MAX + LR_LEV_MAX) * LR_DRIVE_MAX];
+    parity_gen_matrix(big, LR_DRIVE_MAX, LR_LEV_MAX);
+    ASSERT_INT_EQ(big[(LR_DRIVE_MAX + 5) * LR_DRIVE_MAX + 249], 0x7a);
+    ASSERT_INT_EQ(big[(LR_DRIVE_MAX + 2) * LR_DRIVE_MAX + 100], 0x0b);
+
+    /* Three drives of 16 bytes, two levels. */
+    static const uint8_t want_par[2][16] = {
+        { 0xeb, 0x9f, 0x2b, 0xd9, 0xec, 0x39, 0x9e, 0x6c,
+          0x73, 0x44, 0xde, 0x5d, 0x19, 0x53, 0x73, 0xf0 },
+        { 0x9f, 0x80, 0xa2, 0xb0, 0xa3, 0x7b, 0xd6, 0xc4,
+          0x39, 0x52, 0x21, 0xd7, 0x20, 0x51, 0x78, 0x8e },
+    };
+    uint8_t mat[(3 + 2) * 3], tbl[32 * 3 * 2];
+    parity_gen_matrix(mat, 3, 2);
+    ec_init_tables(3, 2, mat + 9, tbl);
+    uint8_t d[3][16], par[2][16];
+    uint8_t *src[3] = { d[0], d[1], d[2] }, *dst[2] = { par[0], par[1] };
+    for (int k = 0; k < 3; k++)
+        for (int i = 0; i < 16; i++)
+            d[k][i] = (uint8_t)(k * 31 + i * 7 + 1);
+    ec_encode_data(16, 3, 2, tbl, src, dst);
+    for (int l = 0; l < 2; l++)
+        for (int i = 0; i < 16; i++) {
+            ASSERT_INT_EQ(par[l][i], want_par[l][i]);
+            uint8_t ref = 0;
+            for (int k = 0; k < 3; k++)
+                ref ^= gf_mul_ref(mat[(3 + l) * 3 + k], d[k][i]);
+            ASSERT_INT_EQ(par[l][i], ref);
+        }
 }
 
 /* ------------------------------------------------------------------ */
@@ -237,6 +336,49 @@ static void test_update_then_recover(void)
 
     array_close();
     fixture_remove();
+}
+
+/* With np levels, every drive's block comes back with np drives gone (the
+ * one asked for among them); with np + 1 gone recovery is refused rather
+ * than answered wrongly.  np 3 to 6 on np + 2 drives. */
+static void test_recover_up_to_np_lost(void)
+{
+    for (unsigned np = 3; np <= LR_LEV_MAX; np++) {
+        unsigned nd = np + 2;
+        fixture_root();
+        array_open(nd, np);
+        lr_file *fs[LR_LEV_MAX + 2];
+        for (unsigned d = 0; d < nd; d++) {
+            char name[8];
+            snprintf(name, sizeof(name), "f%u", d);
+            fs[d] = add_file(d, name, 0, 2, 1, 40 + d);
+        }
+        ASSERT_INT_EQ(update_all(2), 0);
+
+        unsigned char want[LR_LEV_MAX + 2][BS], got[BS];
+        for (unsigned d = 0; d < nd; d++)
+            read_real(fs[d]->real_path, 1, want[d]);
+
+        /* Drives 0 .. np-1 gone: each of them comes back. */
+        char moved[LR_LEV_MAX + 2][PATH_MAX + 8];
+        for (unsigned d = 0; d < np; d++) {
+            snprintf(moved[d], sizeof(moved[d]), "%s.gone", fs[d]->real_path);
+            ASSERT_INT_EQ(rename(fs[d]->real_path, moved[d]), 0);
+        }
+        for (unsigned d = 0; d < np; d++) {
+            memset(got, 0, BS);
+            ASSERT_INT_EQ(parity_recover_block(&g_s, d, 1, got), 0);
+            ASSERT(memcmp(want[d], got, BS) == 0);
+        }
+
+        /* One more gone: too many. */
+        snprintf(moved[np], sizeof(moved[np]), "%s.gone", fs[np]->real_path);
+        ASSERT_INT_EQ(rename(fs[np]->real_path, moved[np]), 0);
+        ASSERT(parity_recover_block(&g_s, 0, 1, got) != 0);
+
+        array_close();
+        fixture_remove();
+    }
 }
 
 /* A data block that should be there but cannot be read: parity is left as
@@ -414,8 +556,8 @@ static void test_stale_position_refused(void)
     ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 0, got), 0);
     ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), LR_RECOVER_STALE);
 
+    journal_done(&j);                   /* worker stopped before the pointer goes */
     g_s.journal = NULL;
-    journal_done(&j);
     array_close();
     fixture_remove();
 }
@@ -473,6 +615,131 @@ static void test_recover_uses_any_usable_level(void)
     fixture_remove();
 }
 
+/* A scrub publishes how far it has got, and stops when asked (scrub-stop on
+ * the socket sets scrub_cancel), whoever started it.  Holding parity_lock
+ * keeps the scrub at its first position until the request is in. */
+struct scrub_arg { lr_scrub_result r; int rc; };
+
+static void *scrub_thread(void *p)
+{
+    struct scrub_arg *a = p;
+    a->rc = parity_scrub(&g_s, &a->r, 0, NULL);
+    return NULL;
+}
+
+static void test_scrub_progress_and_stop(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    add_file(0, "a", 0, 50, 1, 31);
+    add_file(1, "b", 0, 50, 1, 32);
+    ASSERT_INT_EQ(update_all(50), 0);
+
+    struct scrub_arg a;
+    memset(&a, 0, sizeof(a));
+    pthread_rwlock_wrlock(&g_s.parity_lock);
+    pthread_t t;
+    ASSERT_INT_EQ(pthread_create(&t, NULL, scrub_thread, &a), 0);
+    struct timespec ms = { 0, 1000000 };
+    for (int i = 0; i < 5000 && __atomic_load_n(&g_s.scrub_end, __ATOMIC_RELAXED) == 0; i++)
+        nanosleep(&ms, NULL);
+    ASSERT_INT_EQ(__atomic_load_n(&g_s.scrub_end, __ATOMIC_RELAXED), 50);
+    ASSERT(__atomic_load_n(&g_s.scrub_pos, __ATOMIC_RELAXED) <= 1);
+    __atomic_store_n(&g_s.scrub_cancel, 1, __ATOMIC_RELEASE);
+    pthread_rwlock_unlock(&g_s.parity_lock);
+    pthread_join(t, NULL);
+
+    ASSERT_INT_EQ(a.rc, 1);                             /* stopped early */
+    ASSERT(a.r.positions_checked <= 1);
+    ASSERT_INT_EQ(__atomic_load_n(&g_s.scrub_end, __ATOMIC_RELAXED), 0);
+
+    /* The next scrub starts afresh and runs to the end. */
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.positions_checked, 50);
+
+    array_close();
+    fixture_remove();
+}
+
+/* A parity block that cannot be read is a read error to a scrub; a repair
+ * writes the parity it computed over it (a bad sector is made good by
+ * writing it), and counts the position as fixed. */
+static void test_repair_rewrites_unreadable_parity(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    add_file(0, "a", 0, 1, 1, 21);
+    add_file(1, "b", 0, 1, 1, 22);
+    ASSERT_INT_EQ(update_all(1), 0);
+
+    /* Wrong bytes in the stored block, and the block unreadable (the
+     * descriptor is write-only, so pread fails and pwrite works). */
+    int fd = open(g_s.cfg.parity_path[0], O_WRONLY);
+    ASSERT(fd >= 0);
+    unsigned char junk[BS];
+    memset(junk, 0xa5, BS);
+    ASSERT_INT_EQ(pwrite(fd, junk, BS, LR_PARITY_HDR), BS);
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = fd;
+
+    lr_scrub_result r;
+    parity_scrub(&g_s, &r, 0, NULL);
+    ASSERT_INT_EQ(r.read_errors, 1);
+    ASSERT_INT_EQ(r.parity_fixed, 0);
+    parity_scrub(&g_s, &r, 1, NULL);
+    ASSERT_INT_EQ(r.read_errors, 0);
+    ASSERT_INT_EQ(r.parity_fixed, 1);
+
+    /* Readable again: the block holds the right parity. */
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = open(g_s.cfg.parity_path[0], O_RDWR);
+    ASSERT(g_ph.fds[0] >= 0);
+    parity_scrub(&g_s, &r, 0, NULL);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+    ASSERT_INT_EQ(r.read_errors, 0);
+
+    array_close();
+    fixture_remove();
+}
+
+/* A repair that cannot write the parity it computed fixes nothing: the
+ * position counts as an error, and the bad block is still there. */
+static void test_repair_cannot_write(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    add_file(0, "a", 0, 1, 1, 23);
+    add_file(1, "b", 0, 1, 1, 24);
+    ASSERT_INT_EQ(update_all(1), 0);
+
+    int wfd = open(g_s.cfg.parity_path[0], O_WRONLY);
+    ASSERT(wfd >= 0);
+    unsigned char junk[BS];
+    memset(junk, 0x5a, BS);
+    ASSERT_INT_EQ(pwrite(wfd, junk, BS, LR_PARITY_HDR), BS);
+    close(wfd);
+
+    /* Read-only descriptor: the scrub reads, the repair cannot write. */
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = open(g_s.cfg.parity_path[0], O_RDONLY);
+    ASSERT(g_ph.fds[0] >= 0);
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);
+    ASSERT_INT_EQ(r.parity_fixed, 0);
+    ASSERT_INT_EQ(r.read_errors, 1);
+
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = open(g_s.cfg.parity_path[0], O_RDWR);
+    ASSERT(g_ph.fds[0] >= 0);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);              /* still bad */
+
+    array_close();
+    fixture_remove();
+}
+
 /* A parity write that fails is reported per level and does not stop the
  * other levels from being written. */
 static void test_update_reports_failed_levels(void)
@@ -503,6 +770,17 @@ static void test_update_reports_failed_levels(void)
     g_s.parity_valid = 0x2;
     ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 0, got), 0);
     ASSERT(memcmp(want, got, BS) == 0);
+    ASSERT_INT_EQ(rename(moved, f0->real_path), 0);
+
+    /* Neither level can be written: both are reported. */
+    close(g_ph.fds[1]);
+    g_ph.fds[1] = open(g_s.cfg.parity_path[1], O_RDONLY);
+    ASSERT(g_ph.fds[1] >= 0);
+    v = lr_alloc_vector(4, BS, &fp);
+    failed = 0;
+    ASSERT_INT_EQ(parity_update_position(&g_s, 0, v, &failed), 0);
+    ASSERT_INT_EQ((int)failed, 0x3);
+    free(fp);
 
     array_close();
     fixture_remove();
@@ -679,8 +957,8 @@ static void test_scrub_scope(void)
     ASSERT_INT_EQ(r.parity_mismatches, 0);              /* the journal's to write */
     ASSERT_INT_EQ(r.parity_fixed, 0);
     ASSERT_INT_EQ(r.positions_pending, 1);
+    journal_done(&j);                   /* worker stopped before the pointer goes */
     g_s.journal = NULL;
-    journal_done(&j);
 
     volatile int stop = 1;
     ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, &stop), 1);
@@ -738,7 +1016,7 @@ static void test_drain_failure_is_per_level(void)
 
     ASSERT_INT_EQ((int)journal_stale_levels(&j, 0), 0x1);
     ASSERT_INT_EQ((int)journal_stale_levels(&j, 1), 0x1);
-    ASSERT_INT_EQ((int)g_s.parity_valid, 0x3);          /* a few failures: still in use */
+    ASSERT_INT_EQ((int)__atomic_load_n(&g_s.parity_valid, __ATOMIC_ACQUIRE), 0x3);          /* a few failures: still in use */
 
     /* Drive 0 goes missing: level 2 recovers the new contents. */
     unsigned char want[BS], got[BS];
@@ -754,21 +1032,22 @@ static void test_drain_failure_is_per_level(void)
     ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), LR_RECOVER_STALE);
     g_s.parity_valid = 0x3;
 
+    journal_done(&j);                   /* worker stopped before the pointer goes */
     g_s.journal = NULL;
-    journal_done(&j);
     array_close();
     fixture_remove();
 }
 
 /* Marks the positions of the test array over and over until told to stop
  * (or for 4 s at most). */
-static volatile int g_writer_stop;
+static int g_writer_stop;                   /* atomic */
 static void *steady_writer(void *arg)
 {
     lr_journal *j = arg;
     struct timespec t0, t;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (uint32_t pos = 0; !g_writer_stop; pos = (pos + 1) % 256) {
+    for (uint32_t pos = 0; !__atomic_load_n(&g_writer_stop, __ATOMIC_ACQUIRE);
+         pos = (pos + 1) % 256) {
         journal_mark_dirty_range(j, pos, 1);
         clock_gettime(CLOCK_MONOTONIC, &t);
         if (t.tv_sec - t0.tv_sec >= 4)
@@ -793,7 +1072,7 @@ static void test_flush_not_held_up_by_other_writers(void)
     g_s.journal = &j;
     ASSERT_INT_EQ(journal_start(&j), 0);
 
-    g_writer_stop = 0;
+    __atomic_store_n(&g_writer_stop, 0, __ATOMIC_RELEASE);
     pthread_t t;
     ASSERT_INT_EQ(pthread_create(&t, NULL, steady_writer, &j), 0);
     nap_ms(100);
@@ -810,12 +1089,12 @@ static void test_flush_not_held_up_by_other_writers(void)
             worst = dt;
         ASSERT_INT_EQ(journal_position_stale(&j, 300), 0);
     }
-    g_writer_stop = 1;
+    __atomic_store_n(&g_writer_stop, 1, __ATOMIC_RELEASE);
     pthread_join(t, NULL);
     ASSERT(worst < 1.5);
 
+    journal_done(&j);                   /* worker stopped before the pointer goes */
     g_s.journal = NULL;
-    journal_done(&j);
     array_close();
     fixture_remove();
 }
@@ -870,8 +1149,8 @@ static void test_failing_level_is_parked(void)
     ASSERT_INT_EQ(r.positions_checked, N);
     ASSERT_INT_EQ(r.parity_mismatches, 0);
 
+    journal_done(&j);                   /* worker stopped before the pointer goes */
     g_s.journal = NULL;
-    journal_done(&j);
     array_close();
     fixture_remove();
 }
@@ -894,9 +1173,9 @@ static void test_resync_writes_new_level(void)
     ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 1), 0);
     g_s.journal = &j;
     ASSERT_INT_EQ(journal_start(&j), 0);
-    for (int i = 0; i < 400 && g_s.parity_valid != 0x3; i++)
+    for (int i = 0; i < 400 && __atomic_load_n(&g_s.parity_valid, __ATOMIC_ACQUIRE) != 0x3; i++)
         nap_ms(10);
-    ASSERT_INT_EQ((int)g_s.parity_valid, 0x3);
+    ASSERT_INT_EQ((int)__atomic_load_n(&g_s.parity_valid, __ATOMIC_ACQUIRE), 0x3);
 
     lr_scrub_result r;
     ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
@@ -909,12 +1188,12 @@ static void test_resync_writes_new_level(void)
     char moved[PATH_MAX + 8];
     snprintf(moved, sizeof(moved), "%s.gone", f0->real_path);
     ASSERT_INT_EQ(rename(f0->real_path, moved), 0);
-    g_s.parity_valid = 0x2;
+    __atomic_store_n(&g_s.parity_valid, 0x2, __ATOMIC_RELEASE);
     ASSERT_INT_EQ(parity_recover_block(&g_s, 0, N - 1, got), 0);
     ASSERT(memcmp(want, got, BS) == 0);
 
+    journal_done(&j);                   /* worker stopped before the pointer goes */
     g_s.journal = NULL;
-    journal_done(&j);
     array_close();
     fixture_remove();
 }
@@ -942,8 +1221,8 @@ static void test_resync_needs_all_data(void)
     unsigned char got[BS];
     ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 3, got), 0);
 
+    journal_done(&j);                   /* worker stopped before the pointer goes */
     g_s.journal = NULL;
-    journal_done(&j);
     array_close();
     fixture_remove();
 }
@@ -972,5 +1251,11 @@ int main(void)
     RUN(test_resync_needs_all_data);
     RUN(test_flush_not_held_up_by_other_writers);
     RUN(test_full_parity_volume_noticed);
+    RUN(test_repair_rewrites_unreadable_parity);
+    RUN(test_matrix_full_array_decodable);
+    RUN(test_coefficients_known_answer);
+    RUN(test_recover_up_to_np_lost);
+    RUN(test_scrub_progress_and_stop);
+    RUN(test_repair_cannot_write);
     REPORT();
 }

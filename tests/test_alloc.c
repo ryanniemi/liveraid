@@ -189,6 +189,25 @@ static void test_free_multiple_extents_sorted(void)
     alloc_done(&a);
 }
 
+/* The position space ends at 2^32 - 1: an allocation that would run past
+ * it is refused (UINT32_MAX, nothing changed, a message on stderr); one that
+ * ends exactly there is given, and freed space below is still used. */
+static void test_alloc_exhausted(void)
+{
+    lr_pos_allocator a; alloc_init(&a);
+    a.next_free = UINT32_MAX - 10;
+    ASSERT_INT_EQ(alloc_positions(&a, 11), UINT32_MAX);
+    ASSERT_INT_EQ(a.next_free, UINT32_MAX - 10);
+    ASSERT_INT_EQ(alloc_positions(&a, 10), UINT32_MAX - 10);
+    ASSERT_INT_EQ(a.next_free, UINT32_MAX);
+    ASSERT_INT_EQ(alloc_positions(&a, 1), UINT32_MAX);
+    free_positions(&a, UINT32_MAX - 10, 4);
+    ASSERT_INT_EQ(alloc_positions(&a, 5), UINT32_MAX);      /* too big for it */
+    ASSERT_INT_EQ(alloc_positions(&a, 4), UINT32_MAX - 10);
+    ASSERT_INT_EQ(a.ext_count, 0);
+    alloc_done(&a);
+}
+
 /* alloc_take: growing a file in place. */
 static void test_take_at_high_water_mark(void)
 {
@@ -257,5 +276,6 @@ int main(void)
     RUN(test_take_at_high_water_mark);
     RUN(test_take_from_extent);
     RUN(test_take_refused);
+    RUN(test_alloc_exhausted);
     REPORT();
 }

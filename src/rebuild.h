@@ -2,11 +2,13 @@
 #define LR_REBUILD_H
 
 /*
- * Entry point for the "liveraid rebuild -c CONFIG -d DRIVE_NAME" subcommand.
- * Reconstructs all files assigned to the named drive from parity, writing
- * them to the drive's configured directory (which must be present and writable).
- * Does not mount FUSE; runs as a standalone offline operation.
- * Returns 0 if all files were rebuilt successfully, 1 otherwise.
+ * Entry point for the "liveraid rebuild -c CONFIG -d DRIVE_NAME [-o] [-i]"
+ * subcommand.  Reconstructs the files assigned to the named drive from
+ * parity, into the drive's directory.  When the array is mounted, the
+ * running process does it (through the control socket) and this relays its
+ * progress; otherwise it runs offline, without FUSE.
+ * Returns 0 if no file failed (files skipped as present or busy count as
+ * done: they are reported), 1 if a file failed or the rebuild could not run.
  */
 int cmd_rebuild(int argc, char *argv[]);
 

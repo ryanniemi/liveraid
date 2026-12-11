@@ -4,6 +4,7 @@
 
 #include "config.h"
 #include "state.h"
+#include "dcall.h"
 #include "metadata.h"
 #include "fuse_ops.h"
 #include "parity.h"
@@ -21,29 +22,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <getopt.h>
 #include <signal.h>
+#include <pthread.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
 #include <libgen.h>
 #include <limits.h>
-
-/* SIGUSR1 handler: request a scrub pass (verify parity, report mismatches) */
-static void sigusr1_handler(int sig)
-{
-    (void)sig;
-    if (g_state && g_state->journal)
-        g_state->journal->scrub_pending = 1;
-}
-
-/* SIGUSR2 handler: request a repair pass (verify and fix mismatched parity) */
-static void sigusr2_handler(int sig)
-{
-    (void)sig;
-    if (g_state && g_state->journal)
-        g_state->journal->repair_pending = 1;
-}
 
 /* SIGTERM, SIGINT, SIGHUP: leave the FUSE loop and shut down in order. */
 static void term_handler(int sig)
@@ -133,6 +118,7 @@ static void usage(const char *prog)
         "liveraid %s\n"
         "\n"
         "Usage: %s -c CONFIG [FUSE_OPTIONS] [MOUNTPOINT]\n"
+        "       %s CONFIG MOUNTPOINT [FUSE_OPTIONS]   (as mount.fuse3 runs it)\n"
         "       %s rebuild -c CONFIG -d DRIVE_NAME [-o] [-i]\n"
         "\n"
         "Options:\n"
@@ -148,11 +134,32 @@ static void usage(const char *prog)
         "\n"
         "Example:\n"
         "  %s -c /etc/liveraid.conf /mnt/array\n",
-        lr_version, prog, prog, prog);
+        lr_version, prog, prog, prog, prog);
 }
 
 int main(int argc, char *argv[])
 {
+    /* SIGUSR1/SIGUSR2 mean scrub and repair to a mounted array.  Their
+     * default action ends the process: a signal sent by name (pkill,
+     * killall) must not kill a rebuild, or a daemon still loading.  A
+     * rebuild ignores them; a mount blocks them here, before any thread
+     * exists, so that every thread inherits that, and the journal takes
+     * them on a thread of its own once it runs (journal_serve_signals).
+     * One sent meanwhile waits for it. */
+    if (argc >= 2 && strcmp(argv[1], "rebuild") == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        sigaction(SIGUSR1, &sa, NULL);
+        sigaction(SIGUSR2, &sa, NULL);
+    } else {
+        sigset_t usr;
+        sigemptyset(&usr);
+        sigaddset(&usr, SIGUSR1);
+        sigaddset(&usr, SIGUSR2);
+        pthread_sigmask(SIG_BLOCK, &usr, NULL);
+    }
+
     /* Dispatch subcommands before FUSE argument processing */
     if (argc >= 2 && strcmp(argv[1], "rebuild") == 0)
         return cmd_rebuild(argc - 1, argv + 1);
@@ -189,6 +196,27 @@ int main(int argc, char *argv[])
         }
     }
     fuse_argv[fuse_argc] = NULL;
+
+    /* mount.fuse3 (an fstab line of type fuse.liveraid) runs
+     * `liveraid SOURCE MOUNTPOINT -o OPTIONS`: with no -c, two arguments
+     * that are not options are the config and the mountpoint. */
+    if (!config_path) {
+        int pos[3], npos = 0;
+        for (int i = 1; i < fuse_argc && npos < 3; i++) {
+            if (strcmp(fuse_argv[i], "-o") == 0) {
+                i++;                    /* its value */
+                continue;
+            }
+            if (fuse_argv[i][0] != '-')
+                pos[npos++] = i;
+        }
+        if (npos == 2) {
+            config_path = fuse_argv[pos[0]];
+            memmove(&fuse_argv[pos[0]], &fuse_argv[pos[0] + 1],
+                    (size_t)(fuse_argc - pos[0]) * sizeof(char *));
+            fuse_argc--;
+        }
+    }
 
     /* Help is answered before anything is loaded or written. */
     if (show_help) {
@@ -588,12 +616,9 @@ int main(int argc, char *argv[])
     {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = sigusr1_handler;
-        sigaction(SIGUSR1, &sa, NULL);
-        sa.sa_handler = sigusr2_handler;
-        sigaction(SIGUSR2, &sa, NULL);
 
-        /* libfuse installs its own handlers for these only where it finds
+        /* (SIGUSR1/SIGUSR2 have their handlers from the start of main.)
+         * libfuse installs its own handlers for these only where it finds
          * the default, and puts the default back as soon as its loop ends,
          * which is before the destroy callback has saved anything.  Ours
          * stay for the life of the process. */
@@ -626,12 +651,14 @@ int main(int argc, char *argv[])
         free(state->journal);
         state->journal = NULL;
     }
+    dcall_done(state);      /* after the journal worker, which uses it */
     if (state->parity) {
         parity_close(state->parity);
         free(state->parity);
         state->parity = NULL;
     }
     lr_lock_release(state->lock_fd);
+    g_state = NULL;
     state_done(state);
     free(state);
     free(fuse_argv);
@@ -650,6 +677,7 @@ fail:
         free(state->parity);
     }
     lr_lock_release(state->lock_fd);
+    g_state = NULL;
     state_done(state);
     free(state);
     free(fuse_argv);

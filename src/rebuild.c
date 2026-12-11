@@ -47,7 +47,7 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
                         "%s\n", f->real_path, strerror(errno));
         return -1;
     }
-    fchmod(fd, ((f->mode & 07777) ? (f->mode & 07777) : 0644) | 0600);
+    fchmod(fd, (f->mode ? (f->mode & 07777) : 0644) | 0600);
 
     int ok = 1;
     for (uint32_t blk = 0; blk < f->block_count; blk++) {
@@ -77,6 +77,8 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
                 write_len = tail;
         }
 
+        if (drive_block_is_zero(block_buf, write_len))
+            continue;                   /* left a hole: sparse stays sparse */
         ssize_t n = pwrite(fd, block_buf, write_len, (off_t)blk * bs);
         if (n != (ssize_t)write_len) {
             fprintf(stderr, "rebuild:   pwrite failed at block %u: %s\n",
@@ -84,6 +86,11 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
             ok = 0;
             break;
         }
+    }
+    if (ok && ftruncate(fd, (off_t)f->size) != 0) {
+        fprintf(stderr, "rebuild:   cannot set the size of '%s': %s\n",
+                tmp_path, strerror(errno));
+        ok = 0;
     }
 
     if (ok && fsync(fd) != 0) {
@@ -107,7 +114,8 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
      * so that liveraid can always read and write the file. */
     int chown_rc = lchown(tmp_path, f->uid, f->gid);
     (void)chown_rc;
-    if (f->mode & 07777)
+    /* Only a mode of 0 is unknown: 000 permissions are what the owner set. */
+    if (f->mode)
         chmod(tmp_path, (f->mode & 07777) | 0600);
 
     if (f->mtime_sec != 0) {
@@ -219,8 +227,9 @@ static int do_rebuild(lr_state *s, unsigned drive_idx, int overwrite,
  * Attempt rebuild via the running process's control socket.
  *
  * Returns:
- *   0  — all files rebuilt successfully
- *   1  — some files failed
+ *   0  — no file failed (files skipped as present or busy count as done:
+ *        they are reported, and a later run picks them up)
+ *   1  — a file failed, the request was refused, or the connection was lost
  *  -2  — no live process listening (fall through to offline rebuild)
  *------------------------------------------------------------------*/
 static int try_live_rebuild(const char *sock_path, const char *drive_name,
@@ -264,8 +273,11 @@ static int try_live_rebuild(const char *sock_path, const char *drive_name,
         return -2;
     }
 
-    char line[1024];
-    while (fgets(line, sizeof(line), fp)) {
+    /* Whole lines, however long: a piece of a long one must not be taken
+     * for a line of its own. */
+    char  *line = NULL;
+    size_t line_cap = 0;
+    while (getline(&line, &line_cap, fp) > 0) {
         fputs(line, stdout);
         fflush(stdout);
         if (strncmp(line, "done ", 5) == 0) {
@@ -283,6 +295,7 @@ static int try_live_rebuild(const char *sock_path, const char *drive_name,
                 skipped_present = 1;
         }
     }
+    free(line);
     fclose(fp);  /* also closes fd */
 
     /* The reply ended without a verdict: the daemon went away mid-rebuild. */

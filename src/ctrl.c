@@ -1,5 +1,6 @@
 #define _GNU_SOURCE   /* accept4 */
 #include "ctrl.h"
+#include "dcall.h"
 #include "state.h"
 #include "parity.h"
 #include "journal.h"
@@ -28,9 +29,29 @@
  * MSG_NOSIGNAL: a client that disconnects must not raise SIGPIPE, whose
  * default action would kill the daemon with nothing saved.
  *------------------------------------------------------------------*/
+/* A name as it goes into a reply line: backslash and newline escaped as in
+ * the content file (\\ and \n), so a name cannot end the line it is on
+ * or make another.  Returns a malloc'd string, or NULL. */
+static char *reply_name(const char *name)
+{
+    size_t n = 0;
+    for (const char *p = name; *p; p++)
+        n += (*p == '\\' || *p == '\n') ? 2 : 1;
+    char *out = malloc(n + 1), *o = out;
+    if (!out)
+        return NULL;
+    for (const char *p = name; *p; p++) {
+        if (*p == '\\')      { *o++ = '\\'; *o++ = '\\'; }
+        else if (*p == '\n') { *o++ = '\\'; *o++ = 'n'; }
+        else                 *o++ = *p;
+    }
+    *o = '\0';
+    return out;
+}
+
 static int ctrl_send(lr_ctrl_conn *k, const char *fmt, ...)
 {
-    char buf[4096];
+    char buf[2 * PATH_MAX + 256];       /* an escaped name and the rest */
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -45,8 +66,12 @@ static int ctrl_send(lr_ctrl_conn *k, const char *fmt, ...)
     if (k->dead)
         return -1;
 
+    /* At unmount nothing waits on a client that does not read. */
+    int flags = MSG_NOSIGNAL;
+    if (__atomic_load_n(&k->ctrl->stop, __ATOMIC_ACQUIRE))
+        flags |= MSG_DONTWAIT;
     for (int done = 0; done < n; ) {
-        ssize_t w = send(k->fd, buf + done, (size_t)(n - done), MSG_NOSIGNAL);
+        ssize_t w = send(k->fd, buf + done, (size_t)(n - done), flags);
         if (w < 0) {
             if (errno == EINTR)
                 continue;
@@ -64,7 +89,7 @@ static int ctrl_send(lr_ctrl_conn *k, const char *fmt, ...)
  * client may do once it has sent its command). */
 static int ctrl_cancelled(lr_ctrl_conn *k)
 {
-    if (k->ctrl->stop || k->dead)
+    if (__atomic_load_n(&k->ctrl->stop, __ATOMIC_ACQUIRE) || k->dead)
         return 1;
     struct pollfd pfd = { .fd = k->fd, .events = 0, .revents = 0 };
     if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR)))
@@ -72,9 +97,10 @@ static int ctrl_cancelled(lr_ctrl_conn *k)
     return k->dead;
 }
 
-/* Take the server's one slot for a long command (what: "a scrub", ...).
- * Refuses, with "error busy: ...", while another connection holds it. */
-static int ctrl_claim(lr_ctrl_conn *k, const char *what)
+/* Take the server's one slot for a long command (what: "a scrub", ...;
+ * tag: the word status reports for it).  Refuses, with "error busy: ...",
+ * while another connection holds it. */
+static int ctrl_claim(lr_ctrl_conn *k, const char *what, const char *tag)
 {
     lr_ctrl *c = k->ctrl;
     char cur[sizeof(c->busy)];
@@ -82,8 +108,10 @@ static int ctrl_claim(lr_ctrl_conn *k, const char *what)
     int taken = c->busy[0] != '\0';
     if (taken)
         memcpy(cur, c->busy, sizeof(cur));
-    else
+    else {
         snprintf(c->busy, sizeof(c->busy), "%s", what);
+        snprintf(c->busy_tag, sizeof(c->busy_tag), "%s", tag);
+    }
     pthread_mutex_unlock(&c->conn_lock);
     if (taken) {
         ctrl_send(k, "error busy: %s is running\n", cur);
@@ -96,6 +124,7 @@ static void ctrl_release(lr_ctrl *c)
 {
     pthread_mutex_lock(&c->conn_lock);
     c->busy[0] = '\0';
+    c->busy_tag[0] = '\0';
     pthread_mutex_unlock(&c->conn_lock);
 }
 
@@ -128,9 +157,25 @@ static int same_dir(const char *a, const char *b)
  *   2   — gave up: the client went away or the filesystem is unmounting
  *  -1   — rebuild failed (error sent to conn)
  *------------------------------------------------------------------*/
+/* Is vpath still the record a rebuild took its snapshot of (f), unopened
+ * and unchanged?  Every open, write, truncate and attribute change bumps
+ * change_seq; unlink and rename take the record away from vpath.  Caller
+ * holds state_lock. */
+static int rebuild_same(lr_state *s, const char *vpath, const lr_file *f,
+                        unsigned drive_idx, uint32_t change_seq,
+                        uint32_t pos_start, uint32_t block_count,
+                        int64_t file_size)
+{
+    lr_file *now = state_find_file(s, vpath);
+    return now == f && now->drive_idx == drive_idx &&
+           now->open_count == 0 && now->change_seq == change_seq &&
+           now->parity_pos_start == pos_start &&
+           now->block_count == block_count && now->size == file_size;
+}
+
 static int live_rebuild_one_file(lr_ctrl_conn *k,
                                   unsigned drive_idx, const char *vpath,
-                                  int overwrite)
+                                  const char *shown, int overwrite)
 {
     lr_state *s = k->ctrl->state;
     uint32_t bs = s->cfg.block_size;
@@ -144,7 +189,7 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
     }
     if (f->open_count > 0) {
         pthread_rwlock_unlock(&s->state_lock);
-        ctrl_send(k, "skip %s busy\n", vpath);
+        ctrl_send(k, "skip %s busy\n", shown);
         return 1;
     }
 
@@ -164,14 +209,14 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
     /* A file that is there is left alone unless asked otherwise. */
     struct stat st;
     if (!overwrite && lstat(real_path, &st) == 0) {
-        ctrl_send(k, "skip %s present\n", vpath);
+        ctrl_send(k, "skip %s present\n", shown);
         return 1;
     }
 
     /* --- Create parent dirs --- */
     if (drive_mkdirs(s, drive_idx, real_path) != 0) {
         ctrl_send(k, "fail %s cannot create its directory: %s\n",
-                  vpath, strerror(errno));
+                  shown, strerror(errno));
         return -1;
     }
 
@@ -182,22 +227,23 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
     char tmp_path[PATH_MAX + 32];
     int fd = drive_open_temp(real_path, tmp_path, sizeof(tmp_path));
     if (fd < 0) {
-        ctrl_send(k, "fail %s cannot create: %s\n", vpath, strerror(errno));
+        ctrl_send(k, "fail %s cannot create: %s\n", shown, strerror(errno));
         return -1;
     }
-    fchmod(fd, ((mode & 07777) ? (mode & 07777) : 0644) | 0600);
+    fchmod(fd, (mode ? (mode & 07777) : 0644) | 0600);
 
     void *block_buf = malloc(bs);
     if (!block_buf) {
         close(fd);
         unlink(tmp_path);
-        ctrl_send(k, "fail %s out of memory\n", vpath);
+        ctrl_send(k, "fail %s out of memory\n", shown);
         return -1;
     }
 
     /* --- Recover blocks --- */
     int ok = 1;
     int gave_up = 0;
+    int moved = 0;
     for (uint32_t blk = 0; blk < block_count; blk++) {
         uint32_t pos = pos_start + blk;
 
@@ -216,10 +262,22 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
         pthread_rwlock_unlock(&s->write_lock);
 
         if (rc != 0) {
+            /* A file renamed, removed or written since the snapshot (its
+             * real file looked missing because it was being moved) can fail
+             * here, its positions waiting for the drain: not a failure of
+             * this rebuild. */
+            pthread_rwlock_rdlock(&s->state_lock);
+            moved = !rebuild_same(s, vpath, f, drive_idx, change_seq,
+                                  pos_start, block_count, file_size);
+            pthread_rwlock_unlock(&s->state_lock);
+            if (moved) {
+                ok = 0;
+                break;
+            }
             ctrl_send(k, rc == LR_RECOVER_STALE
                                 ? "fail %s parity not current at block %u\n"
                                 : "fail %s parity error at block %u\n",
-                      vpath, blk);
+                      shown, blk);
             ok = 0;
             break;
         }
@@ -231,13 +289,19 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
                 write_len = tail;
         }
 
+        if (drive_block_is_zero(block_buf, write_len))
+            continue;                   /* left a hole: sparse stays sparse */
         ssize_t n = pwrite(fd, block_buf, write_len, (off_t)blk * bs);
         if (n != (ssize_t)write_len) {
             ctrl_send(k, "fail %s write error at block %u: %s\n",
-                      vpath, blk, strerror(errno));
+                      shown, blk, strerror(errno));
             ok = 0;
             break;
         }
+    }
+    if (ok && ftruncate(fd, (off_t)file_size) != 0) {
+        ctrl_send(k, "fail %s cannot set its size: %s\n", shown, strerror(errno));
+        ok = 0;
     }
 
     free(block_buf);
@@ -245,16 +309,20 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
     /* The data must be on disk before the file takes the place of whatever
      * is there now. */
     if (ok && fsync(fd) != 0) {
-        ctrl_send(k, "fail %s fsync: %s\n", vpath, strerror(errno));
+        ctrl_send(k, "fail %s fsync: %s\n", shown, strerror(errno));
         ok = 0;
     }
     if (close(fd) != 0 && ok) {
-        ctrl_send(k, "fail %s close: %s\n", vpath, strerror(errno));
+        ctrl_send(k, "fail %s close: %s\n", shown, strerror(errno));
         ok = 0;
     }
 
     if (!ok) {
         unlink(tmp_path);
+        if (moved) {
+            ctrl_send(k, "skip %s busy\n", shown);
+            return 1;
+        }
         return gave_up ? 2 : -1;
     }
 
@@ -264,7 +332,8 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
      * write the file; the recorded mode is what the mount reports. */
     int chown_rc = lchown(tmp_path, uid, gid);
     (void)chown_rc;
-    if (mode & 07777)
+    /* Only a mode of 0 is unknown: 000 permissions are what the owner set. */
+    if (mode)
         chmod(tmp_path, (mode & 07777) | 0600);
     if (mtime_sec != 0) {
         struct timespec ts[2];
@@ -278,29 +347,26 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
      * unlink and rename) take state_lock for writing, so holding it here
      * makes the check and the rename one step. */
     pthread_rwlock_wrlock(&s->state_lock);
-    lr_file *now = state_find_file(s, vpath);
-    int same = now == f && now->drive_idx == drive_idx &&
-               now->open_count == 0 && now->change_seq == change_seq &&
-               now->parity_pos_start == pos_start &&
-               now->block_count == block_count && now->size == file_size;
+    int same = rebuild_same(s, vpath, f, drive_idx, change_seq, pos_start,
+                            block_count, file_size);
     int rename_errno = 0;
-    if (same && rename(tmp_path, real_path) != 0)
+    if (same && dc_rename(s, drive_idx, tmp_path, real_path) != 0)
         rename_errno = errno;
     pthread_rwlock_unlock(&s->state_lock);
 
     if (!same) {
         unlink(tmp_path);
-        ctrl_send(k, "skip %s busy\n", vpath);
+        ctrl_send(k, "skip %s busy\n", shown);
         return 1;
     }
     if (rename_errno) {
         ctrl_send(k, "fail %s cannot rename into place: %s\n",
-                  vpath, strerror(rename_errno));
+                  shown, strerror(rename_errno));
         unlink(tmp_path);
         return -1;
     }
 
-    ctrl_send(k, "ok %s\n", vpath);
+    ctrl_send(k, "ok %s\n", shown);
     return 0;
 }
 
@@ -412,9 +478,10 @@ static void live_do_rebuild(lr_ctrl_conn *k, const char *args, int overwrite)
         return;
     }
 
-    char what[96];
+    char what[96], tag[80];
     snprintf(what, sizeof(what), "a rebuild of drive %s", drive_name);
-    if (ctrl_claim(k, what) != 0) {
+    snprintf(tag, sizeof(tag), "rebuild:%s", drive_name);
+    if (ctrl_claim(k, what, tag) != 0) {
         free_paths(vpaths, total);
         return;
     }
@@ -446,8 +513,12 @@ static void live_do_rebuild(lr_ctrl_conn *k, const char *args, int overwrite)
             stopped = 1;
             break;
         }
-        ctrl_send(k, "progress %u %u %s\n", i + 1, total, vpaths[i]);
-        int rc = live_rebuild_one_file(k, drive_idx, vpaths[i], overwrite);
+        char *shown = reply_name(vpaths[i]);
+        ctrl_send(k, "progress %u %u %s\n", i + 1, total,
+                  shown ? shown : "(a file)");
+        int rc = live_rebuild_one_file(k, drive_idx, vpaths[i],
+                                       shown ? shown : "(a file)", overwrite);
+        free(shown);
         if (rc == 0)
             rebuilt++;
         else if (rc == 2) {
@@ -514,7 +585,11 @@ static const char *mask_list(uint32_t mask, char *buf, size_t sz)
  *   stale       positions whose parity could not be recomputed (data
  *               unreadable, or a parity write failed); retry_in seconds
  *               until they are tried again
- *   absent      drives treated as missing
+ *   absent      drives treated as missing (hung ones included)
+ *   hung        drives that did not answer within drive_timeout
+ *   busy        the long command a connection is running: rebuild:NAME,
+ *               scrub, repair, import, or -
+ *   scrub       1 while a scrub or repair runs (from a signal too)
  *   parity_full a parity volume ran out of space: files cannot grow
  */
 static void live_do_status(lr_ctrl_conn *k)
@@ -554,13 +629,54 @@ static void live_do_status(lr_ctrl_conn *k)
     if (n == 0)
         snprintf(absent, sizeof(absent), "-");
 
+    char hung[1024];
+    n = 0;
+    hung[0] = '\0';
+    for (unsigned d = 0; d < s->drive_count; d++) {
+        if (!__atomic_load_n(&s->drives[d].hung, __ATOMIC_ACQUIRE))
+            continue;
+        int w = snprintf(hung + n, sizeof(hung) - n, "%s%s",
+                         n ? "," : "", s->drives[d].name);
+        if (w < 0 || (size_t)w >= sizeof(hung) - n)
+            break;
+        n += (size_t)w;
+    }
+    if (n == 0)
+        snprintf(hung, sizeof(hung), "-");
+
+    char busy[sizeof(k->ctrl->busy_tag)];
+    pthread_mutex_lock(&k->ctrl->conn_lock);
+    snprintf(busy, sizeof(busy), "%s",
+             k->ctrl->busy_tag[0] ? k->ctrl->busy_tag : "-");
+    pthread_mutex_unlock(&k->ctrl->conn_lock);
+
+    char spos[32] = "-";
+    uint32_t end = __atomic_load_n(&s->scrub_end, __ATOMIC_RELAXED);
+    if (end > 0)
+        snprintf(spos, sizeof(spos), "%u/%u",
+                 __atomic_load_n(&s->scrub_pos, __ATOMIC_RELAXED), end);
+
     ctrl_send(k,
               "status levels=%u valid=%s parked=%s resync=%s dirty=%u "
-              "stale=%u retry_in=%u absent=%s parity_full=%d\n",
+              "stale=%u retry_in=%u absent=%s hung=%s busy=%s scrub=%d "
+              "scrub_pos=%s parity_full=%d\n",
               s->parity ? s->parity->levels : 0, vbuf, pbuf, rbuf,
-              js.dirty, js.stale, js.retry_in, absent,
+              js.dirty, js.stale, js.retry_in, absent, hung, busy, js.scrub,
+              spos,
               s->parity ? __atomic_load_n(&s->parity->nospace,
                                           __ATOMIC_RELAXED) : 0);
+}
+
+/* Ask the scrub or repair that is running, whoever started it, to stop. */
+static void live_do_scrub_stop(lr_ctrl_conn *k)
+{
+    lr_state *s = k->ctrl->state;
+    if (__atomic_load_n(&s->scrub_end, __ATOMIC_RELAXED) == 0) {
+        ctrl_send(k, "error no scrub is running\n");
+        return;
+    }
+    __atomic_store_n(&s->scrub_cancel, 1, __ATOMIC_RELEASE);
+    ctrl_send(k, "ok stopping\n");
 }
 
 static void live_do_scrub(lr_ctrl_conn *k, int repair)
@@ -572,7 +688,8 @@ static void live_do_scrub(lr_ctrl_conn *k, int repair)
         ctrl_send(k, "error no parity configured\n");
         return;
     }
-    if (ctrl_claim(k, repair ? "a repair" : "a scrub") != 0)
+    if (ctrl_claim(k, repair ? "a repair" : "a scrub",
+                   repair ? "repair" : "scrub") != 0)
         return;
 
     /* One at a time, with one started by signal too: two passes would
@@ -595,9 +712,10 @@ static void live_do_scrub(lr_ctrl_conn *k, int repair)
         return;
     }
     if (rc > 0) {
-        ctrl_send(k, "error scrub stopped after %u positions: the "
-                           "filesystem is unmounting\n",
-                  result.positions_checked);
+        ctrl_send(k, "error scrub stopped after %u positions: %s\n",
+                  result.positions_checked,
+                  __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)
+                      ? "the filesystem is unmounting" : "asked to stop");
         return;
     }
 
@@ -636,7 +754,7 @@ static void live_do_import(lr_ctrl_conn *k, const char *subtree)
     while (n > 1 && dir[n - 1] == '/')
         dir[--n] = '\0';
 
-    if (ctrl_claim(k, "an import") != 0)
+    if (ctrl_claim(k, "an import", "import") != 0)
         return;
     uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
     lr_import_result r;
@@ -667,11 +785,18 @@ static void handle_connection(lr_ctrl_conn *k)
     tv.tv_sec = 30;
     setsockopt(k->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    /* Read one line (up to newline or buffer full) */
+    /* Read one line (up to newline or buffer full).  A connection that
+     * ends, times out or is stopped (unmount) before sending anything gets
+     * no reply. */
+    int got_any = 0;
     while (len < (int)sizeof(line) - 1) {
         ssize_t n = read(k->fd, line + len, 1);
-        if (n <= 0)
+        if (n <= 0) {
+            if (!got_any)
+                return;
             break;
+        }
+        got_any = 1;
         if (line[len] == '\n') {
             line[len] = '\0';
             break;
@@ -694,6 +819,8 @@ static void handle_connection(lr_ctrl_conn *k)
         live_do_scrub(k, 0);
     else if (strcmp(line, "status") == 0)
         live_do_status(k);
+    else if (strcmp(line, "scrub-stop") == 0)
+        live_do_scrub_stop(k);
     else if (strcmp(line, "import") == 0)
         live_do_import(k, "/");
     else if (strncmp(line, "import ", 7) == 0)
@@ -708,7 +835,7 @@ static void *conn_thread(void *arg)
     lr_ctrl_conn *k = (lr_ctrl_conn *)arg;
     lr_ctrl      *c = k->ctrl;
 
-    if (!c->stop)
+    if (!__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE))
         handle_connection(k);
 
     pthread_mutex_lock(&c->conn_lock);
@@ -735,7 +862,7 @@ static void *ctrl_thread(void *arg)
 {
     lr_ctrl *c = (lr_ctrl *)arg;
 
-    while (c->running) {
+    while (__atomic_load_n(&c->running, __ATOMIC_ACQUIRE)) {
         int conn = accept4(c->sock_fd, NULL, NULL, SOCK_CLOEXEC);
         if (conn < 0) {
             if (errno == EINVAL || errno == EBADF || errno == ENOTSOCK)
@@ -763,7 +890,7 @@ static void *ctrl_thread(void *arg)
             if (!x->joinable && !k)
                 k = x;
         }
-        if (!k || c->stop) {
+        if (!k || __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&c->conn_lock);
             refuse(conn, "error busy: too many connections\n");
             continue;
@@ -858,8 +985,8 @@ void ctrl_stop(lr_ctrl *c)
     if (c->sock_fd < 0)
         return;
 
-    c->running = 0;
-    c->stop    = 1;
+    __atomic_store_n(&c->running, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->stop, 1, __ATOMIC_RELEASE);
 
     /* accept() returns once the socket is shut down; the descriptor is
      * closed only after the thread is gone, so it cannot meet a reused one. */
@@ -871,8 +998,28 @@ void ctrl_stop(lr_ctrl *c)
     close(c->sock_fd);
     c->sock_fd = -1;
 
-    /* Cut off the clients being served: a read waiting for a command
-     * returns, and replies stop blocking.  The commands see c->stop. */
+    /* Stop reading from the clients being served: a read waiting for a
+     * command returns.  The commands see c->stop and give up; their last
+     * reply (why they stopped) still goes out, sent without waiting
+     * (ctrl_send).  A thread that has not finished in 2 s (stuck in a send
+     * to a client that does not read) is cut off altogether. */
+    pthread_mutex_lock(&c->conn_lock);
+    for (unsigned i = 0; i < LR_CTRL_CONNS; i++)
+        if (c->conns[i].fd >= 0)
+            shutdown(c->conns[i].fd, SHUT_RD);
+    pthread_mutex_unlock(&c->conn_lock);
+
+    for (int wait = 0; wait < 200; wait++) {
+        int busy = 0;
+        pthread_mutex_lock(&c->conn_lock);
+        for (unsigned i = 0; i < LR_CTRL_CONNS; i++)
+            busy |= c->conns[i].joinable && !c->conns[i].finished;
+        pthread_mutex_unlock(&c->conn_lock);
+        if (!busy)
+            break;
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
     pthread_mutex_lock(&c->conn_lock);
     for (unsigned i = 0; i < LR_CTRL_CONNS; i++)
         if (c->conns[i].fd >= 0)

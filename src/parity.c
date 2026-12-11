@@ -1,5 +1,6 @@
 #define _GNU_SOURCE          /* fallocate, SEEK_DATA */
 #include "parity.h"
+#include "dcall.h"
 #include "journal.h"
 
 #include <stdio.h>
@@ -65,6 +66,9 @@ void **lr_alloc_vector(int n, uint32_t block_size, void **freeptr)
  * holds nothing yet, so contributes zeros) or a parity level therefore
  * leaves every existing parity block valid.
  */
+/* The coefficients, and so all parity on disk, depend on this value. */
+_Static_assert(LR_DRIVE_MAX == 250, "parity coefficients depend on LR_DRIVE_MAX");
+
 void parity_gen_matrix(uint8_t *m, unsigned nd, unsigned np)
 {
     memset(m, 0, (size_t)(nd + np) * nd);
@@ -192,7 +196,6 @@ int parity_open(lr_parity_handle *ph, const lr_config *cfg,
     memset(ph, 0, sizeof(*ph));
     ph->block_size = cfg->block_size;
     ph->levels     = np;
-    ph->nd         = nd;
 
     for (i = 0; i < LR_LEV_MAX; i++)
         ph->fds[i] = -1;
@@ -353,8 +356,7 @@ uint32_t parity_sync(lr_parity_handle *ph)
             continue;
         if (fdatasync(ph->fds[i]) != 0) {
             failed |= 1u << i;
-            if (ph->write_errno[i] == 0)
-                ph->write_errno[i] = errno ? errno : EIO;
+            parity_note_errno(ph, i, errno);
         }
     }
     return failed;
@@ -533,56 +535,20 @@ static int block_src_same(const block_src *a, const block_src *b)
     return strcmp(a->path, b->path) == 0;
 }
 
-/* 0 with the block in buf (block_size bytes), or -1. */
-static int block_src_read(const block_src *b, uint32_t bs, void *buf)
+/* 0 with the block in buf (block_size bytes), or -1.  Through the drive's
+ * pool (dcall.h): a drive that hangs makes it fail after drive_timeout,
+ * and is treated as missing from then on. */
+static int block_src_read(lr_state *s, unsigned d, const block_src *b,
+                          void *buf)
 {
+    uint32_t bs = s->cfg.block_size;
     if (b->absent)
         return -1;
     if (!b->path) {
         memset(buf, 0, bs);
         return 0;
     }
-
-    int fd = open(b->path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return -1;
-
-    off_t  offset = b->offset;
-    size_t want   = b->want;
-
-    /* A block that is all hole is zeros: no need to read it. */
-    struct stat st;
-    if (fstat(fd, &st) == 0 && st.st_size >= offset + (off_t)want) {
-        off_t data = lseek(fd, offset, SEEK_DATA);
-        if ((data < 0 && errno == ENXIO) ||
-            (data >= 0 && data >= offset + (off_t)want)) {
-            close(fd);
-            memset(buf, 0, bs);
-            return 0;
-        }
-    }
-
-    /* Only the bytes the record covers: parity must describe what the
-     * content file says the file holds, which is what a rebuild writes
-     * back, not anything the real file has beyond it. */
-    size_t done = 0;
-    while (done < want) {
-        ssize_t n = pread(fd, (char *)buf + done, want - done,
-                          offset + (off_t)done);
-        if (n > 0) {
-            done += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        break;
-    }
-    close(fd);
-    if (done < want)
-        return -1;
-    if (want < bs)
-        memset((char *)buf + want, 0, bs - want);
-    return 0;
+    return dc_read_block(s, d, b->path, b->offset, b->want, buf, bs);
 }
 
 /* Both steps at once.  Caller holds state_lock. */
@@ -591,7 +557,7 @@ static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
     block_src b;
     if (block_src_find(s, d, pos, &b) != 0)
         return -1;
-    int rc = block_src_read(&b, s->cfg.block_size, buf);
+    int rc = block_src_read(s, d, &b, buf);
     free(b.path);
     return rc;
 }
@@ -622,7 +588,6 @@ static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
 static int read_position(lr_state *s, uint32_t pos, void **v)
 {
     unsigned  nd = s->drive_count;
-    uint32_t  bs = s->cfg.block_size;
     block_src src[LR_DRIVE_MAX];
 
     for (int tries = 0; tries < READ_POSITION_TRIES; tries++) {
@@ -638,7 +603,7 @@ static int read_position(lr_state *s, uint32_t pos, void **v)
 
         unsigned bad = nd;
         for (unsigned d = 0; d < nd && !oom && bad == nd; d++)
-            if (block_src_read(&src[d], bs, v[d]) != 0)
+            if (block_src_read(s, d, &src[d], v[d]) != 0)
                 bad = d;
         int moved = __atomic_load_n(&s->path_seq, __ATOMIC_SEQ_CST) != seq;
 
@@ -705,8 +670,7 @@ int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
         if (parity_write_block(s->parity, p, pos, scratch_v[nd + p]) != 0) {
             if (failed_levels)
                 *failed_levels |= 1u << p;
-            if (s->parity->write_errno[p] == 0)
-                s->parity->write_errno[p] = errno ? errno : EIO;
+            parity_note_errno(s->parity, p, errno);
         }
     }
     return 0;
@@ -867,6 +831,45 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
 /* Scrub                                                                */
 /* ------------------------------------------------------------------ */
 
+/* Name a mismatching position and the files that hold it, so whoever reads
+ * the log can judge which side is wrong: there are no data checksums, and a
+ * repair makes parity agree with the data as read.  At most SCRUB_LIST
+ * positions a run.  Caller holds parity_lock, not state_lock. */
+#define SCRUB_LIST 100
+
+static void report_mismatch(lr_state *s, uint32_t pos, uint32_t levels,
+                            int repair, uint32_t *listed)
+{
+    const char *who = repair ? "repair" : "scrub";
+    if (*listed >= SCRUB_LIST) {
+        if (*listed == SCRUB_LIST)
+            fprintf(stderr, "%s: more mismatching positions; not listed\n", who);
+        (*listed)++;
+        return;
+    }
+    (*listed)++;
+
+    char lv[3 * LR_LEV_MAX + 1] = "";
+    for (unsigned p = 0; p < LR_LEV_MAX; p++)
+        if (levels & (1u << p))
+            snprintf(lv + strlen(lv), sizeof(lv) - strlen(lv), "%s%u",
+                     lv[0] ? "," : "", p + 1);
+    int several = (levels & (levels - 1)) != 0;
+    fprintf(stderr, "%s: parity level%s %s differ%s at position %u; data there:",
+            who, several ? "s" : "", lv, several ? "" : "s", pos);
+    int any = 0;
+    pthread_rwlock_rdlock(&s->state_lock);
+    for (unsigned d = 0; d < s->drive_count; d++) {
+        lr_file *f = state_find_file_at_pos(s, d, pos);
+        if (f) {
+            fprintf(stderr, " %s:%s", s->drives[d].name, f->vpath);
+            any = 1;
+        }
+    }
+    pthread_rwlock_unlock(&s->state_lock);
+    fprintf(stderr, "%s\n", any ? "" : " (none)");
+}
+
 int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
                  const volatile int *stop)
 {
@@ -898,11 +901,17 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
     pthread_rwlock_unlock(&s->state_lock);
 
     int stopped = 0;
+    uint32_t listed = 0;
+    __atomic_store_n(&s->scrub_cancel, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->scrub_pos, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->scrub_end, max_pos, __ATOMIC_RELAXED);
     for (uint32_t pos = 0; pos < max_pos; pos++) {
-        if (stop && *stop) {
+        if ((stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE)) ||
+            __atomic_load_n(&s->scrub_cancel, __ATOMIC_ACQUIRE)) {
             stopped = 1;
             break;
         }
+        __atomic_store_n(&s->scrub_pos, pos, __ATOMIC_RELAXED);
 
         /* Only levels in use are checked: one that is waiting to be
          * rewritten in full is known not to match, and the resync deals
@@ -936,15 +945,15 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
          * past the end of the parity file reads as zeros here, so parity
          * that was never written shows up as a mismatch and can be
          * repaired. */
-        uint32_t mismatch   = 0;
-        int parity_read_err = 0;
+        uint32_t mismatch = 0;
+        uint32_t unread   = 0;   /* levels whose stored block could not be read */
         for (unsigned p = 0; p < np; p++) {
             if (!(valid & (1u << p)))
                 continue;
             int r = parity_read_block(s->parity, p, pos, v[nd + np + p]);
             if (r < 0) {
-                parity_read_err = 1;
-                break;
+                unread |= 1u << p;
+                continue;
             }
             /* A block the file does not hold counts as a mismatch even if
              * zeros happen to be right: recovery will not read it. */
@@ -952,9 +961,13 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
                 mismatch |= 1u << p;
         }
 
-        if (parity_read_err) {
+        /* An unreadable parity block (a bad sector, say) is a read error to
+         * a scrub.  A repair writes the parity it has just computed over
+         * it, which is what makes the sector good again; until then
+         * recovery at this position fails. */
+        if (unread && !repair) {
             result->read_errors++;
-        } else if (mismatch) {
+        } else if (mismatch | unread) {
             /* A position waiting in the journal is not a mismatch: its
              * parity is about to be recomputed, and it is the journal's to
              * write.  Taking write_lock first lets any write that has
@@ -969,11 +982,16 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
                 }
             }
             result->parity_mismatches++;
+            report_mismatch(s, pos, mismatch | unread, repair, &listed);
             if (repair) {
                 int write_err = 0;
                 for (unsigned p = 0; p < np; p++) {
-                    if (!(mismatch & (1u << p)))
+                    if (!((mismatch | unread) & (1u << p)))
                         continue;
+                    if (unread & (1u << p))
+                        fprintf(stderr, "repair: parity level %u could not be "
+                                "read at position %u; rewriting it\n",
+                                p + 1, pos);
                     if (parity_write_block(s->parity, p, pos, v[nd + p]) != 0)
                         write_err = 1;
                 }
@@ -992,11 +1010,13 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
         if (sf) {
             fprintf(stderr, "repair: ERROR: syncing the repaired parity "
                             "failed (%s); run the repair again\n",
-                    strerror(s->parity->write_errno[__builtin_ctz(sf)]));
+                    strerror(parity_errno(s->parity, __builtin_ctz(sf))));
             result->read_errors++;
         }
     }
 
+    __atomic_store_n(&s->scrub_end, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->scrub_pos, 0, __ATOMIC_RELAXED);
     free(freeptr);
     return stopped;
 }

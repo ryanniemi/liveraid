@@ -108,13 +108,20 @@ typedef struct lr_journal {
     unsigned        nthreads;  /* number of threads to use when draining dirty positions */
 
     /* Scrub / repair */
-    volatile sig_atomic_t scrub_pending;  /* set by SIGUSR1 handler */
-    volatile sig_atomic_t repair_pending; /* set by SIGUSR2 handler */
+    int             scrub_pending;        /* requested (socket, test, signal);   */
+    int             repair_pending;       /* guarded by bitmap_lock              */
     int             scrub_running;        /* one scrub at a time; guarded by bitmap_lock */
     pthread_t       scrub_thread;         /* runs a scrub asked for by signal */
     int             scrub_thread_started;
     int             scrub_thread_repair;
-    volatile int    scrub_stop;           /* tells that thread to give up */
+    int             scrub_stop;           /* tells that thread to give up (atomic) */
+
+    /* SIGUSR1 / SIGUSR2 served on a thread of the journal's own
+     * (journal_serve_signals), from journal_start to journal_done. */
+    int             serve_signals;
+    pthread_t       signal_thread;
+    int             signal_thread_started;
+    int             signal_stop;          /* atomic */
 
     /* One save of the bitmap file at a time. */
     pthread_mutex_t save_lock;
@@ -160,6 +167,7 @@ typedef struct {
     uint32_t resync_levels;  /* levels being written in full ... */
     uint32_t resync_pos;     /* ... how far it has got ... */
     uint32_t resync_end;     /* ... of how many positions */
+    int      scrub;          /* a scrub or repair is running (signal or socket) */
 } lr_journal_status;
 void journal_status(lr_journal *j, lr_journal_status *st);
 
@@ -247,5 +255,12 @@ void journal_scrub_request(lr_journal *j);
  * Like scrub, but overwrites any mismatched parity with correct values.
  * Use after adding a new parity level or to fix parity after a crash. */
 void journal_repair_request(lr_journal *j);
+
+/* Take SIGUSR1 as a scrub request and SIGUSR2 as a repair request, on a
+ * thread that journal_start starts and journal_done stops (sigwait): the
+ * worker is woken at once.  Call before journal_start, with both signals
+ * blocked in every thread (main blocks them first thing, so the threads
+ * libfuse makes inherit that); one sent before the thread runs waits. */
+void journal_serve_signals(lr_journal *j);
 
 #endif /* LR_JOURNAL_H */

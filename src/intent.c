@@ -442,6 +442,15 @@ static int apply_record(lr_state *s, char *p)
         uint32_t want = blocks_for_size((uint64_t)f->size, s->cfg.block_size);
         if (f->block_count > want)
             f->block_count = want;
+        if (!metadata_vpath_ok(f->vpath, 0)) {
+            /* Joined to the drive's directory it would name something
+             * outside it.  Not replayed; its positions are recomputed. */
+            fprintf(stderr, "intent: a file record for '%s' is not a valid "
+                            "path; not replayed\n", f->vpath);
+            int rc = add_dirty(s, f->parity_pos_start, f->block_count);
+            lr_file_free(f);
+            return rc;
+        }
         if (drop_file(s, f->vpath) != 0 ||
             add_dirty(s, f->parity_pos_start, f->block_count) != 0) {
             lr_file_free(f);
@@ -455,6 +464,10 @@ static int apply_record(lr_state *s, char *p)
         lr_dir *d = metadata_parse_dir(p + 4, &err);
         if (!d)
             return err == LR_REC_NOMEM ? -1 : 0;
+        if (!metadata_vpath_ok(d->vpath, 1)) {
+            lr_dir_free(d);
+            return 0;
+        }
         lr_dir_free(state_remove_dir(s, d->vpath));
         state_insert_dir(s, d);
         return 0;
@@ -463,6 +476,10 @@ static int apply_record(lr_state *s, char *p)
         lr_symlink *sl = metadata_parse_symlink(p + 8, &err);
         if (!sl)
             return err == LR_REC_NOMEM ? -1 : 0;
+        if (!metadata_vpath_ok(sl->vpath, 0)) {
+            lr_symlink_free(sl);
+            return 0;
+        }
         lr_symlink_free(state_remove_symlink(s, sl->vpath));
         if (drop_file(s, sl->vpath) != 0) {
             lr_symlink_free(sl);
@@ -491,7 +508,8 @@ static int apply_record(lr_state *s, char *p)
         *to++ = '\0';
         metadata_unescape(from);
         metadata_unescape(to);
-        if (strlen(from) >= PATH_MAX || strlen(to) >= PATH_MAX)
+        if (strlen(from) >= PATH_MAX || strlen(to) >= PATH_MAX ||
+            !metadata_vpath_ok(from, 0) || !metadata_vpath_ok(to, 0))
             return 0;
         /* Whatever was at the destination was replaced. */
         if (drop_file(s, to) != 0)
@@ -771,7 +789,6 @@ int intent_recover(lr_state *s, const char *path, lr_intent_recovery *out)
         return -1;
     }
 
-    for (unsigned d = 0; d < s->drive_count; d++)
-        state_rebuild_pos_index(s, d);
+    state_rebuild_pos_indexes(s);
     return 0;
 }

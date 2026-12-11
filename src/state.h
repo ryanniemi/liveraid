@@ -18,6 +18,7 @@
 struct lr_parity_handle;
 struct lr_journal;
 struct lr_ctrl;
+struct lr_dpool;
 
 /*--------------------------------------------------------------------
  * Per-drive runtime info
@@ -26,7 +27,6 @@ typedef struct lr_drive {
     char             name[64];
     char             dir[PATH_MAX];    /* absolute path including trailing '/' */
     unsigned         idx;              /* index in state.drives[] */
-    uint32_t         rr_seq;           /* round-robin counter */
     lr_pos_allocator pos_alloc;        /* per-drive parity position allocator */
     int              absent;           /* treated as missing: no marker, or its
                                         * directory is gone (see drive.h); read
@@ -35,6 +35,11 @@ typedef struct lr_drive {
                                         * this drive (placement spreads new
                                         * files away from busy drives);
                                         * guarded by state_lock (write) */
+    int              hung;             /* a call into it outlasted
+                                        * drive_timeout and has not finished:
+                                        * treated as missing (dcall.h);
+                                        * __atomic */
+    struct lr_dpool *pool;             /* its threads for drive calls */
 } lr_drive;
 
 /*--------------------------------------------------------------------
@@ -154,6 +159,17 @@ typedef struct lr_state {
      * dirty, and a new file could be at the old path (parity.c). */
     uint64_t          path_seq;
 
+    /* Set (atomically) when a hung drive answers again; the journal worker
+     * clears it and retries what the drive held up. */
+    int               drive_answered;
+
+    /* The scrub or repair running (parity_scrub), for `status`: the
+     * position it has reached and where it ends, both 0 when none runs.
+     * scrub_cancel asks it to stop (`scrub-stop` on the socket); a scrub
+     * clears it when it starts.  All atomic. */
+    uint32_t          scrub_pos, scrub_end;
+    int               scrub_cancel;
+
     struct lr_parity_handle *parity;
     struct lr_journal        *journal;
 
@@ -241,10 +257,12 @@ typedef struct lr_state {
 
 extern lr_state *g_state;
 
-/* Is drive d treated as missing?  See drive.h. */
+/* Is drive d treated as missing?  Missing (no marker, see drive.h) or hung
+ * (a call into it outlasted drive_timeout, see dcall.h). */
 static inline int state_drive_absent(const lr_state *s, unsigned d)
 {
-    return __atomic_load_n(&s->drives[d].absent, __ATOMIC_RELAXED);
+    return __atomic_load_n(&s->drives[d].absent, __ATOMIC_RELAXED) ||
+           __atomic_load_n(&s->drives[d].hung, __ATOMIC_ACQUIRE);
 }
 
 /*--------------------------------------------------------------------
@@ -300,6 +318,16 @@ unsigned state_pick_drive(lr_state *s);
 /* The same, leaving out the drives with skip[d] set (already tried). */
 unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip);
 
+/* The policy's choice among n drives from figures already gathered:
+ * usable[d] (present, writable, not skipped), free_bytes[d], writers[d]
+ * (handles open for writing there).  floor is the free-space floor; r, in
+ * [0, 1), draws pfrd's pick; *rr_next is the round-robin cursor.  Returns
+ * UINT32_MAX when no drive is usable.  state_pick_drive_except calls it;
+ * split out so the policies can be tested without real filesystems. */
+unsigned state_place(int policy, uint64_t floor, unsigned n,
+                     const int *usable, const uint64_t *free_bytes,
+                     const unsigned *writers, double r, unsigned *rr_next);
+
 /*--------------------------------------------------------------------
  * Block-count helper
  *------------------------------------------------------------------*/
@@ -320,12 +348,30 @@ static inline uint64_t blocks_for_size64(uint64_t size, uint32_t block_size)
  * the allocator's failure value. */
 #define LR_MAX_FILE_BLOCKS (UINT32_MAX - 1u)
 
+/*
+ * Give f new_blocks positions on its drive, more than it has: in place when
+ * the positions right after its range are free (at the high-water mark, or
+ * in a free extent), so only the new blocks need parity; otherwise at a new
+ * range, the old one freed.  Returns 0 with [*dstart, +*dcount) the
+ * positions whose parity must be marked dirty, and [*ostart, +*ocount) the
+ * old range when the file moved (*ocount is 0 otherwise): parity there
+ * still encodes the file and must be recomputed too.  -EFBIG past
+ * LR_MAX_FILE_BLOCKS, -ENOSPC when the position space has no room; f is
+ * then as it was.  Caller holds state_lock for writing.
+ */
+int state_file_grow(lr_state *s, lr_file *f, uint64_t new_blocks,
+                    uint32_t *dstart, uint32_t *dcount,
+                    uint32_t *ostart, uint32_t *ocount);
+
 /*--------------------------------------------------------------------
  * Position index
  *------------------------------------------------------------------*/
 /* Build drive_idx's index from file_list (at load, and to recover from a
  * failed update). */
 void state_rebuild_pos_index(lr_state *s, unsigned drive_idx);
+
+/* Every drive's index at once, walking file_list twice in all (at load). */
+void state_rebuild_pos_indexes(lr_state *s);
 
 /* f's positions changed from (old_start, old_count) to its current ones (its
  * drive is unchanged): move its entry.  Nothing to do when the range is the

@@ -2,6 +2,7 @@
 #define LR_PARITY_H
 
 #include "state.h"
+#include <errno.h>
 #include <stdint.h>
 #include <isa-l/erasure_code.h>
 
@@ -14,7 +15,6 @@
 typedef struct lr_parity_handle {
     int      fds[LR_LEV_MAX];   /* open file descriptors, -1 if unused */
     unsigned levels;             /* number of parity levels (np) */
-    unsigned nd;                 /* number of data drives at open time */
     uint32_t block_size;
 
     /* ISA-L: (nd+np)*nd Cauchy encoding matrix and precomputed tables */
@@ -22,7 +22,9 @@ typedef struct lr_parity_handle {
     uint8_t *gftbls;             /* 32 * nd * np bytes */
 
     /* errno of the first failed write to each level since it was last
-     * reported (0 = none); for the message only. */
+     * reported (0 = none); for the message only.  Set with
+     * parity_note_errno (parallel drain threads write at once), read
+     * atomically. */
     int      write_errno[LR_LEV_MAX];
 
     /* A parity write failed for want of space (ENOSPC, EDQUOT).  While it
@@ -31,6 +33,20 @@ typedef struct lr_parity_handle {
      * again.  Accessed atomically. */
     int      nospace;
 } lr_parity_handle;
+
+/* level's write_errno (0 = none). */
+static inline int parity_errno(lr_parity_handle *ph, unsigned level)
+{
+    return __atomic_load_n(&ph->write_errno[level], __ATOMIC_RELAXED);
+}
+
+/* Record err as level's write_errno unless one is recorded already. */
+static inline void parity_note_errno(lr_parity_handle *ph, unsigned level, int err)
+{
+    int none = 0;
+    __atomic_compare_exchange_n(&ph->write_errno[level], &none, err ? err : EIO,
+                                0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
 
 /*
  * Fill m, an (nd+np) x nd matrix, with the encoding matrix: identity rows

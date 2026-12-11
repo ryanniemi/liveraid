@@ -2,6 +2,7 @@
 #include "state.h"
 #include "config.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -164,6 +165,41 @@ static void test_pos_index_rebuild_and_search(void)
     state_done(&s);
 }
 
+/* All drives' indexes in one pass give what one rebuild per drive gives:
+ * each drive's files, sorted, the same positions on other drives apart, and
+ * files with no blocks left out. */
+static void test_pos_indexes_all_drives(void)
+{
+    lr_config cfg; make_config(&cfg, 3);
+    lr_state s;    state_init(&s, &cfg);
+    lr_file *f[12];
+    for (int i = 0; i < 12; i++) {
+        char p[16];
+        snprintf(p, sizeof(p), "/f%d", i);
+        /* drive i % 3; positions out of order; every fourth file empty */
+        f[i] = make_file(p, (unsigned)(i % 3), (uint32_t)((11 - i) * 10),
+                         i % 4 == 3 ? 0 : 4);
+        state_insert_file(&s, f[i]);
+    }
+    s.pos_index_bad[1] = 1;             /* cleared by a rebuild that works */
+    state_rebuild_pos_indexes(&s);
+    for (unsigned d = 0; d < 3; d++) {
+        ASSERT_INT_EQ(s.pos_index_bad[d], 0);
+        uint32_t want = 0;
+        for (int i = 0; i < 12; i++)
+            want += i % 3 == (int)d && i % 4 != 3;
+        ASSERT_INT_EQ(s.pos_index_count[d], want);
+        for (uint32_t k = 1; k < s.pos_index_count[d]; k++)
+            ASSERT(s.pos_index[d][k - 1].pos_start < s.pos_index[d][k].pos_start);
+    }
+    for (int i = 0; i < 12; i++) {
+        lr_file *at = state_find_file_at_pos(&s, (unsigned)(i % 3),
+                                             (uint32_t)((11 - i) * 10 + 2));
+        ASSERT(at == (i % 4 == 3 ? NULL : f[i]));
+    }
+    state_done(&s);
+}
+
 /* A file with no blocks keeps whatever parity_pos_start it last had.  Such
  * a file must not hide the file that now owns those positions. */
 static void test_pos_index_ignores_empty_files(void)
@@ -198,13 +234,141 @@ static void test_pos_index_ignores_empty_files(void)
     state_done(&s);
 }
 
-/* Round-robin policy cycles through drives deterministically. */
-static void make_drive_dirs(const lr_config *cfg)
+/* Real directories for the drives (statvfs needs them), in this run's own
+ * directory. */
+static void make_drive_dirs(lr_config *cfg)
 {
-    for (unsigned i = 0; i < cfg->drive_count; i++)
+    for (unsigned i = 0; i < cfg->drive_count; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "drive%u", i);
+        test_path(cfg->drives[i].dir, PATH_MAX, name);
         mkdir(cfg->drives[i].dir, 0700);
+    }
 }
 
+/* The policies themselves, from free-space figures (state_place). */
+#define GB (1024ull * 1024 * 1024)
+static void test_place_policies(void)
+{
+    int      use[4]  = { 1, 1, 1, 1 };
+    uint64_t fr[4]   = { 5 * GB, 9 * GB, 2 * GB, 7 * GB };
+    unsigned wr[4]   = { 0, 0, 0, 0 };
+    unsigned rr      = 0;
+    uint64_t floor   = 1 * GB;
+
+    /* mostfree: the most free; lfs: the least free above the floor. */
+    ASSERT_INT_EQ(state_place(LR_PLACE_MOSTFREE, floor, 4, use, fr, wr, 0, &rr), 1);
+    ASSERT_INT_EQ(state_place(LR_PLACE_LFS,      floor, 4, use, fr, wr, 0, &rr), 2);
+
+    /* Below the floor a drive is passed over while another is above it. */
+    fr[2] = GB / 2;
+    ASSERT_INT_EQ(state_place(LR_PLACE_LFS,      floor, 4, use, fr, wr, 0, &rr), 0);
+    rr = 2;
+    ASSERT_INT_EQ(state_place(LR_PLACE_ROUNDROBIN, floor, 4, use, fr, wr, 0, &rr), 3);
+    ASSERT_INT_EQ(rr, 4);
+    fr[2] = 2 * GB;
+
+    /* Writers divide a drive's figure for mostfree: two files being written
+     * on drive 1 make 9/3 = 3 GB, so drive 3 (7 GB) wins. */
+    wr[1] = 2;
+    ASSERT_INT_EQ(state_place(LR_PLACE_MOSTFREE, floor, 4, use, fr, wr, 0, &rr), 3);
+    wr[1] = 0;
+
+    /* Unusable drives are never picked, whatever their space. */
+    use[1] = 0;
+    ASSERT_INT_EQ(state_place(LR_PLACE_MOSTFREE, floor, 4, use, fr, wr, 0, &rr), 3);
+    use[1] = 1;
+
+    /* Every drive below the floor: the one with the most space, for every
+     * policy. */
+    uint64_t low[4] = { 100, 300, 200, 50 };
+    for (int pol = 0; pol <= LR_PLACE_PFRD; pol++)
+        ASSERT_INT_EQ(state_place(pol, floor, 4, use, low, wr, 0.99, &rr), 1);
+
+    /* None usable. */
+    int none[4] = { 0, 0, 0, 0 };
+    ASSERT_INT_EQ(state_place(LR_PLACE_MOSTFREE, floor, 4, none, fr, wr, 0, &rr),
+                  UINT32_MAX);
+
+    /* pfrd: r splits [0, total) in proportion to free space, drives in
+     * order: 5, 9, 2 and 7 GB of 23. */
+    struct { double r; unsigned want; } cut[] = {
+        { 0.0,          0 }, { 4.99 / 23,   0 }, { 5.01 / 23,  1 },
+        { 13.99 / 23,   1 }, { 14.01 / 23,  2 }, { 15.99 / 23, 2 },
+        { 16.01 / 23,   3 }, { 0.999999,    3 },
+    };
+    for (unsigned c = 0; c < sizeof(cut) / sizeof(cut[0]); c++)
+        ASSERT_INT_EQ(state_place(LR_PLACE_PFRD, floor, 4, use, fr, wr,
+                                  cut[c].r, &rr), (int)cut[c].want);
+
+    /* pfrd leaves out a drive below the floor. */
+    fr[0] = GB / 2;
+    ASSERT_INT_EQ(state_place(LR_PLACE_PFRD, floor, 4, use, fr, wr, 0.0, &rr), 1);
+}
+
+/* Growing a file's positions (state_file_grow): in place when the next
+ * positions are free, at a new range when they are not (the old range given
+ * back for its parity to be recomputed), and near the end of the position
+ * space: up to it, never past it, the file unchanged when there is no room. */
+static void test_file_grow(void)
+{
+    lr_config cfg; make_config(&cfg, 1);
+    lr_state s; state_init(&s, &cfg);
+    lr_pos_allocator *pa = &s.drives[0].pos_alloc;
+    uint32_t ds = 0, dc = 0, os = 0, oc = 0;
+
+    lr_file *a = make_file("/a", 0, 0, 0);
+    lr_file *b = make_file("/b", 0, 0, 0);
+    state_insert_file(&s, a);
+    state_insert_file(&s, b);
+    ASSERT_INT_EQ(state_file_grow(&s, a, 5, &ds, &dc, &os, &oc), 0);
+    ASSERT_INT_EQ(a->parity_pos_start, 0);
+    ASSERT_INT_EQ(ds, 0); ASSERT_INT_EQ(dc, 5); ASSERT_INT_EQ(oc, 0);
+    ASSERT_INT_EQ(state_file_grow(&s, b, 5, &ds, &dc, &os, &oc), 0);
+    ASSERT_INT_EQ(b->parity_pos_start, 5);
+
+    /* b is in the way: a moves to the end, its old range given back. */
+    ASSERT_INT_EQ(state_file_grow(&s, a, 8, &ds, &dc, &os, &oc), 0);
+    ASSERT_INT_EQ(a->parity_pos_start, 10);
+    ASSERT_INT_EQ(a->block_count, 8);
+    ASSERT_INT_EQ(ds, 10); ASSERT_INT_EQ(dc, 8);
+    ASSERT_INT_EQ(os, 0);  ASSERT_INT_EQ(oc, 5);
+    ASSERT(state_find_file_at_pos(&s, 0, 12) == a);
+    ASSERT(state_find_file_at_pos(&s, 0, 2) == NULL);
+
+    /* In place at the high-water mark. */
+    ASSERT_INT_EQ(state_file_grow(&s, a, 9, &ds, &dc, &os, &oc), 0);
+    ASSERT_INT_EQ(ds, 18); ASSERT_INT_EQ(dc, 1); ASSERT_INT_EQ(oc, 0);
+    ASSERT_INT_EQ(pa->next_free, 19);
+
+    /* Near the end of the position space. */
+    lr_file *g = make_file("/g", 0, 0, 0);
+    state_insert_file(&s, g);
+    pa->next_free = UINT32_MAX - 20;
+    ASSERT_INT_EQ(state_file_grow(&s, g, 15, &ds, &dc, &os, &oc), 0);
+    ASSERT_INT_EQ(g->parity_pos_start, UINT32_MAX - 20);
+    ASSERT_INT_EQ(state_file_grow(&s, g, 21, &ds, &dc, &os, &oc), -ENOSPC);
+    ASSERT_INT_EQ(g->parity_pos_start, UINT32_MAX - 20);       /* unchanged */
+    ASSERT_INT_EQ(g->block_count, 15);
+    ASSERT_INT_EQ(pa->next_free, UINT32_MAX - 5);
+    ASSERT(state_find_file_at_pos(&s, 0, UINT32_MAX - 6) == g);
+    ASSERT_INT_EQ(state_file_grow(&s, g, 20, &ds, &dc, &os, &oc), 0);  /* to the end */
+    ASSERT_INT_EQ(ds, UINT32_MAX - 5); ASSERT_INT_EQ(dc, 5);
+    ASSERT_INT_EQ(pa->next_free, UINT32_MAX);
+    ASSERT(state_find_file_at_pos(&s, 0, UINT32_MAX - 1) == g);
+    ASSERT_INT_EQ(state_file_grow(&s, g, 21, &ds, &dc, &os, &oc), -ENOSPC);
+
+    /* More blocks than positions: refused before anything is looked at. */
+    ASSERT_INT_EQ(state_file_grow(&s, a, (uint64_t)LR_MAX_FILE_BLOCKS + 1,
+                                  &ds, &dc, &os, &oc), -EFBIG);
+    ASSERT_INT_EQ(a->block_count, 9);
+    /* Block counts for sizes past 2^32 blocks do not wrap. */
+    ASSERT(blocks_for_size64((uint64_t)UINT32_MAX * 65536 + 1, 65536) ==
+           (uint64_t)UINT32_MAX + 1);
+    state_done(&s);
+}
+
+/* Round-robin policy cycles through drives deterministically. */
 static void test_pick_drive_roundrobin(void)
 {
     lr_config cfg;
@@ -247,8 +411,6 @@ static void test_pick_drive_except(void)
     state_done(&s);
 }
 
-/* The position index follows files as their ranges change, without a
- * rebuild; with the index marked bad, lookups scan the file list. */
 /* The directory index against a walk of every record, through random
  * inserts, removes and subtree renames of files, directory records and
  * symlinks. */
@@ -276,6 +438,25 @@ static int below_scan(lr_state *s, const char *dir)
         }
     }
     return 0;
+}
+
+/* Records at or below path (path itself included), by walking every list. */
+static int count_in_tree(lr_state *s, const char *path)
+{
+    size_t n = strlen(path);
+    int c = 0;
+    for (int w = 0; w < 3; w++) {
+        lr_list_node *node = lr_list_head(w == 0 ? &s->file_list :
+                                          w == 1 ? &s->dir_list :
+                                                   &s->symlink_list);
+        for (; node; node = node->next) {
+            const char *v = w == 0 ? ((lr_file *)node->data)->vpath :
+                            w == 1 ? ((lr_dir *)node->data)->vpath :
+                                     ((lr_symlink *)node->data)->vpath;
+            c += strncmp(v, path, n) == 0 && (v[n] == '/' || v[n] == '\0');
+        }
+    }
+    return c;
 }
 
 typedef struct { char names[64][32]; int n; } child_set;
@@ -363,7 +544,11 @@ static void test_dir_index(void)
                 } else if (sl) {
                     state_move_symlink(&s, sl, strdup(to));
                 } else {
+                    /* Every record under p moves, found through the index. */
+                    int had = count_in_tree(&s, p);
                     ASSERT_INT_EQ(state_rename_tree(&s, p, to), 0);
+                    ASSERT_INT_EQ(count_in_tree(&s, p), 0);
+                    ASSERT_INT_EQ(count_in_tree(&s, to), had);
                 }
             }
         }
@@ -414,6 +599,20 @@ static void test_record_paths(void)
     /* Nothing below the source: nothing changes. */
     ASSERT_INT_EQ(state_rename_tree(&s, "/none", "/other"), 0);
     ASSERT_INT_EQ(s.file_list.count, 3);
+
+    /* Without the directory index (memory ran out keeping it) the records
+     * are found by walking the lists, with the same result. */
+    s.dindex_bad = 1;
+    ASSERT_INT_EQ(state_rename_tree(&s, "/zz/top", "/back"), 0);
+    ASSERT(state_find_file(&s, "/back/x.bin") == a);
+    ASSERT_STR_EQ(a->real_path, "/tmp/lr_test_drive1/back/x.bin");
+    ASSERT(state_find_dir(&s, "/back/sub") != NULL);
+    ASSERT(state_find_symlink(&s, "/back/l") != NULL);
+    ASSERT_INT_EQ(count_in_tree(&s, "/zz"), 0);
+    ASSERT(state_find_file(&s, "/ab") != NULL);
+    ASSERT_INT_EQ(state_rename_tree(&s, "/back", "/zz/top"), 0);
+    s.dindex_bad = 0;       /* the index was not kept meanwhile, but the
+                             * paths are back where it last saw them */
 
     /* lr_file_set_path on a record out of the tables. */
     state_unlink_file(&s, a);
@@ -480,7 +679,10 @@ int main(void)
     RUN(test_dir_insert_find_remove);
     RUN(test_blocks_for_size);
     RUN(test_pos_index_rebuild_and_search);
+    RUN(test_pos_indexes_all_drives);
     RUN(test_pos_index_ignores_empty_files);
+    RUN(test_place_policies);
+    RUN(test_file_grow);
     RUN(test_pick_drive_roundrobin);
     RUN(test_pick_drive_except);
     RUN(test_index_incremental);

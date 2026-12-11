@@ -86,6 +86,25 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len)
 /* Records                                                             */
 /* ------------------------------------------------------------------ */
 
+int metadata_vpath_ok(const char *vpath, int root_ok)
+{
+    if (vpath[0] != '/')
+        return 0;
+    if (vpath[1] == '\0')
+        return root_ok;
+    const char *c = vpath + 1;
+    for (;;) {
+        const char *e = strchr(c, '/');
+        size_t n = e ? (size_t)(e - c) : strlen(c);
+        if (n == 0 || (n == 1 && c[0] == '.') ||
+            (n == 2 && c[0] == '.' && c[1] == '.'))
+            return 0;
+        if (!e)
+            return 1;
+        c = e + 1;
+    }
+}
+
 /* Split off the next '|'-separated field of *p; NULL when there is none. */
 static char *next_field(char **p)
 {
@@ -350,12 +369,19 @@ static void copy_read(const char *path, content_copy *c)
  * A copy is usable only if it ends with a `# crc32:` footer that matches
  * everything before it.  A copy cut short by a full disk or a crash has no
  * footer; one with a flipped bit has the wrong one.  Neither may be loaded:
- * the state built from it would be saved over the good copies.
+ * the state built from it would be saved over the good copies.  Nor may a
+ * file that does not start with the `# liveraid content` line.
  */
 static void copy_validate(content_copy *c)
 {
     uint32_t crc = 0xFFFFFFFFU;
     size_t   pos = 0;
+
+    static const char magic[] = "# liveraid content\n";
+    if (c->len < sizeof(magic) - 1 || memcmp(c->buf, magic, sizeof(magic) - 1) != 0) {
+        c->why = "not a liveraid content file";
+        return;
+    }
 
     while (pos < c->len) {
         const char *line = c->buf + pos;
@@ -385,6 +411,13 @@ static void copy_validate(content_copy *c)
         pos += raw;
     }
     c->why = "no CRC footer (truncated)";
+}
+
+/* Is there a record of any kind at vpath already? */
+static int record_taken(lr_state *s, const char *vpath)
+{
+    return state_find_file(s, vpath) || state_find_dir(s, vpath) ||
+           state_find_symlink(s, vpath);
 }
 
 int metadata_load(lr_state *s)
@@ -558,37 +591,34 @@ int metadata_load(lr_state *s)
             continue;
         }
         if (strncmp(p, "# drive_next_free:", 18) == 0) {
-            char dname[64]; uint32_t nfp;
-            if (sscanf(p + 18, "%63s %u", dname, &nfp) == 2) {
-                for (unsigned di = 0; di < s->drive_count; di++) {
-                    if (strcmp(s->drives[di].name, dname) == 0) {
-                        if (nfp > s->drives[di].pos_alloc.next_free)
-                            s->drives[di].pos_alloc.next_free = nfp;
-                        /* These lines are written in config order, and a
-                         * drive's weight in parity is fixed by its place in
-                         * that order.  A drive that has held data and now
-                         * sits somewhere else (a `data` line before it was
-                         * removed, inserted or moved) no longer matches any
-                         * parity written so far. */
-                        if (di != saved_drive_idx && nfp > 0)
-                            s->drive_order_changed = 1;
-                        break;
-                    }
-                }
-                saved_drive_idx++;
+            char dname[64], num[16], extra;
+            unsigned long long nfv = 0;
+            char *nend = NULL;
+            int got = sscanf(p + 18, "%63s %15s %c", dname, num, &extra);
+            if (got == 2 && num[0] >= '0' && num[0] <= '9')
+                nfv = strtoull(num, &nend, 10);
+            if (got != 2 || !nend || *nend != '\0' || nfv > UINT32_MAX) {
+                fprintf(stderr, "metadata: line %d: bad drive_next_free line; "
+                                "skipped\n", lineno);
+                continue;
             }
-            continue;
-        }
-        if (strncmp(p, "# drive_free_extent:", 20) == 0) {
-            char dname[64]; uint32_t start, cnt;
-            if (sscanf(p + 20, "%63s %u %u", dname, &start, &cnt) == 3) {
-                for (unsigned di = 0; di < s->drive_count; di++) {
-                    if (strcmp(s->drives[di].name, dname) == 0) {
-                        free_positions(&s->drives[di].pos_alloc, start, cnt);
-                        break;
-                    }
+            uint32_t nfp = (uint32_t)nfv;
+            for (unsigned di = 0; di < s->drive_count; di++) {
+                if (strcmp(s->drives[di].name, dname) == 0) {
+                    if (nfp > s->drives[di].pos_alloc.next_free)
+                        s->drives[di].pos_alloc.next_free = nfp;
+                    /* These lines are written in config order, and a
+                     * drive's weight in parity is fixed by its place in
+                     * that order.  A drive that has held data and now
+                     * sits somewhere else (a `data` line before it was
+                     * removed, inserted or moved) no longer matches any
+                     * parity written so far. */
+                    if (di != saved_drive_idx && nfp > 0)
+                        s->drive_order_changed = 1;
+                    break;
                 }
             }
+            saved_drive_idx++;
             continue;
         }
         /* Skip remaining comments/empty lines */
@@ -606,6 +636,15 @@ int metadata_load(lr_state *s)
                             lineno);
                 continue;
             }
+            if (!metadata_vpath_ok(dir->vpath, 1) || record_taken(s, dir->vpath)) {
+                fprintf(stderr, "metadata: line %d: dir record for '%s' %s; "
+                                "skipped\n", lineno, dir->vpath,
+                        metadata_vpath_ok(dir->vpath, 1)
+                            ? "repeats a path already loaded"
+                            : "is not a valid path");
+                lr_dir_free(dir);
+                continue;
+            }
             state_insert_dir(s, dir);
             continue;
         }
@@ -620,6 +659,15 @@ int metadata_load(lr_state *s)
                     fprintf(stderr,
                             "metadata: symlink vpath/target too long at line %d, skipping\n",
                             lineno);
+                continue;
+            }
+            if (!metadata_vpath_ok(sl->vpath, 0) || record_taken(s, sl->vpath)) {
+                fprintf(stderr, "metadata: line %d: symlink record for '%s' "
+                                "%s; skipped\n", lineno, sl->vpath,
+                        metadata_vpath_ok(sl->vpath, 0)
+                            ? "repeats a path already loaded"
+                            : "is not a valid path");
+                lr_symlink_free(sl);
                 continue;
             }
             state_insert_symlink(s, sl);
@@ -650,6 +698,28 @@ int metadata_load(lr_state *s)
             } else if (err == LR_REC_LONG) {
                 fprintf(stderr, "metadata: file vpath too long at line %d, skipping\n",
                         lineno);
+            }
+            continue;
+        }
+
+        /* A path the mount could not have made (joined to the drive's
+         * directory it would name something outside it), or one already
+         * loaded: the record is dropped, and parity at the positions it
+         * held is recomputed, since it may still carry that file's data. */
+        if (!metadata_vpath_ok(file->vpath, 0) || record_taken(s, file->vpath)) {
+            fprintf(stderr, "metadata: line %d: file record for '%s' %s; "
+                            "skipped\n", lineno, file->vpath,
+                    metadata_vpath_ok(file->vpath, 0)
+                        ? "repeats a path already loaded"
+                        : "is not a valid path");
+            int bad = file->block_count > 0 &&
+                      (uint64_t)file->parity_pos_start + file->block_count <= UINT32_MAX &&
+                      state_add_recover_dirty(s, file->parity_pos_start,
+                                              file->block_count) != 0;
+            lr_file_free(file);
+            if (bad) {
+                rc = -1;
+                break;
             }
             continue;
         }
@@ -701,6 +771,17 @@ int metadata_load(lr_state *s)
         state_insert_file(s, file);
     }
 
+    /* The loop ends at the footer (copy_validate found one), or on an
+     * error: getline gives -1 for both an end of file and a buffer it
+     * could not allocate.  Records left unread must not pass for an array
+     * without them. */
+    if (nread == -1 && rc == 0) {
+        fprintf(stderr, "metadata: reading '%s' stopped at line %d: %s\n",
+                s->cfg.content_paths[content_idx], lineno + 1,
+                errno ? strerror(errno) : "unexpected end");
+        rc = -1;
+    }
+
     free(line);
     fclose(f);
     for (i = 0; i < ncopies; i++)
@@ -737,35 +818,77 @@ int metadata_load(lr_state *s)
         return -1;
     }
 
-    /* Files whose positions did not match their size: their stored range is
-     * dropped (its parity is recomputed), the free positions are worked out
-     * again from the records, and each gets a range of its own, all of it
-     * dirty. */
-    if (nfix > 0) {
-        for (size_t k = 0; k < nfix; k++)
-            if (state_add_recover_dirty(s, fix[k].start, fix[k].count) != 0)
-                rc = -1;
-        state_rebuild_allocators(s);
-        for (size_t k = 0; k < nfix && rc == 0; k++) {
-            lr_file *ff = fix[k].f;
-            uint32_t pos = alloc_positions(&s->drives[ff->drive_idx].pos_alloc,
-                                           fix[k].want);
-            if (pos == UINT32_MAX) {
-                fprintf(stderr, "metadata: %s: no positions left; it has no "
-                                "parity\n", ff->vpath);
-                continue;
+    /* Two files on one drive whose ranges overlap cannot both have their
+     * data in parity there: the second (by position) joins the files below,
+     * and its range is recomputed with the rest. */
+    state_rebuild_pos_indexes(s);
+    for (i = 0; i < s->drive_count && rc == 0; i++) {
+        lr_pos_entry *idx = s->pos_index[i];
+        uint32_t      cnt = s->pos_index_count[i];
+        uint64_t      end = 0;
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint64_t e = (uint64_t)idx[k].pos_start + idx[k].block_count;
+            if (k > 0 && idx[k].pos_start < end) {
+                lr_file *ff = idx[k].file;
+                fprintf(stderr, "metadata: %s: its positions (%u at %u) "
+                                "overlap another file's on drive '%s'; it is "
+                                "given new ones\n", ff->vpath, ff->block_count,
+                        ff->parity_pos_start, s->drives[i].name);
+                if (nfix == capfix) {
+                    size_t nc = capfix ? capfix * 2 : 16;
+                    struct load_fix *g = realloc(fix, nc * sizeof(*g));
+                    if (!g) {
+                        rc = -1;
+                        break;
+                    }
+                    fix    = g;
+                    capfix = nc;
+                }
+                fix[nfix].f     = ff;
+                fix[nfix].start = ff->parity_pos_start;
+                fix[nfix].count = ff->block_count;
+                fix[nfix].want  = ff->block_count;
+                nfix++;
+                ff->block_count      = 0;
+                ff->parity_pos_start = 0;
             }
-            ff->parity_pos_start = pos;
-            ff->block_count      = fix[k].want;
-            if (state_add_recover_dirty(s, pos, fix[k].want) != 0)
-                rc = -1;
-        }
-        free(fix);
-        if (rc != 0) {
-            fprintf(stderr, "metadata: out of memory\n");
-            return -1;
+            if (e > end)
+                end = e;
         }
     }
+
+    /* The free positions are whatever no file holds below each drive's
+     * high-water mark: worked out from the records, never read from the
+     * file, so a free range can never overlap a file's.  Files whose
+     * stored range was dropped (it did not match their size, or overlapped
+     * another) then get a range of their own, and both ranges are dirty. */
+    if (rc == 0)
+        state_rebuild_allocators(s);
+    for (size_t k = 0; k < nfix && rc == 0; k++)
+        if (fix[k].count > 0 &&
+            state_add_recover_dirty(s, fix[k].start, fix[k].count) != 0)
+            rc = -1;
+    for (size_t k = 0; k < nfix && rc == 0; k++) {
+        lr_file *ff = fix[k].f;
+        uint32_t pos = alloc_positions(&s->drives[ff->drive_idx].pos_alloc,
+                                       fix[k].want);
+        if (pos == UINT32_MAX) {
+            fprintf(stderr, "metadata: %s: no positions left; it has no "
+                            "parity\n", ff->vpath);
+            continue;
+        }
+        ff->parity_pos_start = pos;
+        ff->block_count      = fix[k].want;
+        if (state_add_recover_dirty(s, pos, fix[k].want) != 0)
+            rc = -1;
+    }
+    free(fix);
+    if (rc != 0) {
+        fprintf(stderr, "metadata: out of memory\n");
+        return -1;
+    }
+    if (nfix > 0)
+        state_rebuild_pos_indexes(s);
 
     /* A content file from before these headers existed says nothing about
      * parity: take the configured levels as they are. */
@@ -782,30 +905,6 @@ int metadata_load(lr_state *s)
                 "parity was written (a line was removed, inserted or moved). "
                 "Existing parity no longer matches and will be recomputed in "
                 "full; nothing can be recovered from it until that is done.\n");
-
-    /* Rebuild position indexes */
-    for (i = 0; i < s->drive_count; i++)
-        state_rebuild_pos_index(s, i);
-
-    /* Integrity check: warn if any two files on the same drive have
-     * overlapping parity position ranges (indicates a corrupt content file). */
-    for (i = 0; i < s->drive_count; i++) {
-        lr_pos_entry *idx = s->pos_index[i];
-        uint32_t     cnt  = s->pos_index_count[i];
-        for (uint32_t k = 1; k < cnt; k++) {
-            uint32_t prev_end = idx[k-1].pos_start + idx[k-1].block_count;
-            if (idx[k].pos_start < prev_end) {
-                fprintf(stderr,
-                        "metadata: WARNING: overlapping parity positions on "
-                        "drive '%s': [%u,%u) and [%u,%u) — content file may "
-                        "be corrupt\n",
-                        s->drives[i].name,
-                        idx[k-1].pos_start, prev_end,
-                        idx[k].pos_start,
-                        idx[k].pos_start + idx[k].block_count);
-            }
-        }
-    }
 
     return 0;
 }
@@ -858,12 +957,9 @@ static int build_content(lr_state *s, char **out_buf, size_t *out_len)
     fputc('\n', mf);
     for (unsigned d = 0; d < s->drive_count; d++) {
         lr_pos_allocator *pa = &s->drives[d].pos_alloc;
+        /* The free positions are not written: the load works them out
+         * from the records. */
         fprintf(mf, "# drive_next_free: %s %u\n", s->drives[d].name, pa->next_free);
-        for (uint32_t ei = 0; ei < pa->ext_count; ei++)
-            fprintf(mf, "# drive_free_extent: %s %u %u\n",
-                    s->drives[d].name,
-                    pa->extents[ei].start,
-                    pa->extents[ei].count);
     }
 
     lr_list_node *node;

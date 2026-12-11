@@ -79,6 +79,11 @@ storage where total array loss is a worse outcome than partial file loss.
 - `libisal-dev` (`apt install libisal-dev`) — Intel ISA-L erasure coding
 - gcc, make, pkg-config
 
+The whole file table is kept in memory: about 0.5 kB per file (a test with
+100,000 files in one directory used 44 MB), plus the dirty bitmap, one bit
+per parity position. Mounting that array took about a tenth of a second, a
+plain listing of the directory a third of a second.
+
 ## Build
 
 ```sh
@@ -90,9 +95,12 @@ make
 The binary `liveraid` is placed in the current directory.
 
 ```sh
-make test                  # build and run the unit test suite (108 tests, no extra deps)
-bash tests/integration.sh  # live FUSE integration tests (requires fusermount3, ~500 MiB /tmp)
+make test                  # build and run the unit test suite (163 tests, no extra deps)
+bash tests/integration.sh  # live FUSE integration tests (requires fusermount3, ~500 MiB /tmp);
+                           # LIVERAID_BIN=PATH runs them with another build (make tsan)
 make clean                 # remove objects, binary, and test binaries
+make install               # /usr/local/bin/liveraid and the example config under
+                           # /usr/local/share/doc/liveraid (PREFIX, DESTDIR honoured)
 ```
 
 ## Configuration
@@ -128,6 +136,10 @@ mountpoint /srv/array
 
 # Seconds between periodic bitmap+metadata saves (default 300, range 1–86400)
 #bitmap_interval 300
+
+# Seconds a call into a drive may take before the drive is treated as hung
+# (default 30, range 0–3600; 0 = no limit)
+#drive_timeout 30
 ```
 
 **Directives:**
@@ -143,6 +155,7 @@ mountpoint /srv/array
 | `minfree MiB` | no | Free space below which a drive is passed over for new files (default 4096, range 0–2³⁰). When every drive is below it, the one with the most space left takes the file. Files that are already on a drive keep growing there whatever its free space. |
 | `parity_threads N` | no | Threads used to drain the dirty-parity bitmap in parallel (default 1, max 64). Each thread processes an independent subset of dirty positions. |
 | `bitmap_interval N` | no | Seconds between periodic saves of the content file and the dirty bitmap (default 300, range 1–86400). Changes between saves are kept in the intent log (see [Unclean shutdown](#unclean-shutdown)), which each save cuts back: the interval bounds how long it grows and how much a mount after a crash replays. Saves keep to the interval during long parity drains, and writes on the mount do not wait for them. |
+| `drive_timeout N` | no | Seconds a call into a data drive may take before liveraid gives up on it (default 30, range 0–3600). The call fails with `EIO` and the drive is treated as missing until the call finishes: its files are read through parity, nothing on it can be created or changed, and new files go to other drives. Without a limit (`0`), a drive that hangs holds up every operation that needs the file table while one of them waits on it (see [Limitations](#limitations)). |
 
 Every path must be absolute. The parity files and content files must all be
 different files, none of them a data directory, and the mountpoint must not
@@ -281,6 +294,7 @@ fusermount3 -u /srv/array
 kill -USR1 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 
 # Repair parity (rewrite any mismatched blocks — use after a machine crash)
+# A `liveraid rebuild` ignores both signals.
 kill -USR2 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 
 # Rebuild a replaced drive from parity.
@@ -293,6 +307,9 @@ kill -USR2 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 # Scrub/repair via control socket (filesystem must be mounted)
 echo "scrub"        | nc -U /var/lib/liveraid/liveraid.content.ctrl
 echo "scrub repair" | nc -U /var/lib/liveraid/liveraid.content.ctrl
+# Stop the scrub or repair running (socket- or signal-started); what a repair
+# fixed so far stays fixed, and its client gets "error scrub stopped ..."
+echo "scrub-stop"   | nc -U /var/lib/liveraid/liveraid.content.ctrl
 
 # Adopt files put on the drives behind liveraid's back (all, or one directory)
 echo "import"       | nc -U /var/lib/liveraid/liveraid.content.ctrl
@@ -305,7 +322,7 @@ echo "status"       | nc -U /var/lib/liveraid/liveraid.content.ctrl
 `status` answers with one line:
 
 ```
-status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- parity_full=0
+status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- hung=- busy=- scrub=0 scrub_pos=- parity_full=0
 ```
 
 | Key | Meaning |
@@ -317,14 +334,56 @@ status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- 
 | `dirty` | positions whose parity is waiting to be recomputed (normal for a few seconds after writes) |
 | `stale` | positions whose parity could not be recomputed: data unreadable (a drive or file missing) or a parity write failed. Blocks there may not be recoverable. |
 | `retry_in` | seconds until the stale positions are tried again |
-| `absent` | drives treated as missing |
+| `absent` | drives treated as missing (hung ones included) |
+| `hung` | drives that did not answer within `drive_timeout`, until they do |
+| `busy` | the long command running on the socket: `rebuild:NAME`, `scrub`, `repair`, `import`, or `-` |
+| `scrub` | 1 while a scrub or repair runs, whether started on the socket or by a signal |
+| `scrub_pos` | how far it has got, as `POSITION/END`, or `-` |
 | `parity_full` | 1 while a parity volume is out of space (files cannot grow) |
 
 The socket serves up to four connections at once, one command each. One
 long command (`rebuild`, `scrub` or `import`) runs at a time: another one
 asked for meanwhile is answered `error busy: a rebuild of drive 1 is
 running` (or whichever is running), and `liveraid rebuild` exits 1 on it.
-`status` is always answered.
+`status` and `scrub-stop` are always answered.
+
+### Mounting at boot
+
+`mount.fuse3` runs `liveraid CONFIG MOUNTPOINT -o OPTIONS`, which liveraid
+takes as `-c CONFIG MOUNTPOINT`, so an fstab line works once `liveraid` is
+on root's `PATH` (`make install`):
+
+```
+/etc/liveraid.conf  /srv/array  fuse.liveraid  allow_other,nofail,x-systemd.requires-mounts-for=/mnt/disk1,x-systemd.requires-mounts-for=/mnt/disk2,x-systemd.requires-mounts-for=/mnt/parity1  0 0
+```
+
+Give one `x-systemd.requires-mounts-for` for each data, parity and content
+directory, so the array is mounted after them and unmounted before them.
+`mount.fuse3` drops `nofail` and `_netdev`; `x-` options never reach it.
+
+As a service instead (foreground, so systemd sees the process):
+
+```ini
+[Unit]
+Description=liveraid array
+RequiresMountsFor=/mnt/disk1 /mnt/disk2 /mnt/parity1 /var/lib/liveraid
+
+[Service]
+ExecStartPre=-/usr/bin/fusermount3 -uz /srv/array
+ExecStart=/usr/local/bin/liveraid -c /etc/liveraid.conf -f -o allow_other
+TimeoutStopSec=600
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+systemd stops it with SIGTERM, which unmounts and saves like `fusermount3
+-u`; the final parity drain and save can take a while, hence the long stop
+timeout. A daemon that died leaves its mountpoint dead ("Transport endpoint
+is not connected") until `fusermount3 -uz MOUNTPOINT` clears it, which the
+`ExecStartPre` line does before each start. `allow_other` needs
+`user_allow_other` in `/etc/fuse.conf` unless the array runs as root.
 
 ### Messages
 
@@ -377,8 +436,9 @@ are ignored, so a service manager that follows the unmount with SIGTERM does
 no harm; because the saves come first, even SIGKILL at that point costs only
 the parity drain, which the next mount resumes from the bitmap.
 
-A scrub or repair started by signal runs on its own thread and is abandoned
-at unmount; a rebuild or scrub running on the control socket is told to stop,
+A scrub or repair started by signal begins at once, runs on its own thread
+and is abandoned at unmount (one asked for but not yet begun is reported in
+the log as not run); a rebuild or scrub running on the control socket is told to stop,
 and its client gets an `error ... the filesystem is unmounting` line.
 
 ### Unclean shutdown
@@ -504,8 +564,11 @@ skip /photos/img.jpg busy
 done 2 0 skipped=1
 ```
 
-Files that are currently open, or that were touched while being
-reconstructed, are skipped with `skip PATH busy`; files that are present on
+In these lines a backslash in a file name is shown as `\\` and a newline as
+`\n`, so every line is one reply.
+
+Files that are currently open, or that were touched, renamed or removed
+while being reconstructed, are skipped with `skip PATH busy`; files that are present on
 the drive are skipped with `skip PATH present` (see below). Both are counted
 in the `skipped=N` summary. Busy files can be rebuilt in a subsequent run once
 they are closed.
@@ -554,7 +617,8 @@ rebuild: complete — 2 rebuilt, 1 failed, 0 skipped (already present)
 2. Skips files that are present on the drive, unless `-o` was given.
 3. For each remaining file, reconstructs every block via
    `parity_recover_block` into a temporary file (`.lr-rebuild.XXXXXX`) in
-   the directory of its final location, and syncs it.
+   the directory of its final location, and syncs it. Blocks of zeros are
+   left as holes, so a sparse file comes back sparse.
 4. Restores the file's mode, uid, gid, and mtime from stored metadata.
 5. Renames the temporary file to `<drive_dir>/<virtual_path>`.
 
@@ -685,6 +749,14 @@ This section lists the limits that are part of the design. Defects found by
 review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 **Parity / recovery**
+- There are no data checksums. A scrub finds positions where data and
+  parity disagree but cannot tell which side is wrong, and a repair makes
+  the parity agree with the data as it reads now: silent corruption on a
+  data drive becomes matching parity and can no longer be undone from it.
+  Scrub and repair log each mismatching position (the first 100 a run)
+  with the files there. Check those files (against a backup, say) before a
+  repair; a drive whose files are corrupt can be rebuilt from parity with
+  `rebuild -o` first.
 - After the machine itself goes down (power, kernel crash), a block written
   in the last few seconds before it, whose data reached the disk before the
   log recording its position did, may have stale parity that nothing on disk
@@ -717,13 +789,20 @@ review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
   are parity levels *in use*. A level that is being written in full (new,
   replaced, back after being away, or after the drive order changed) does not
   count until that is done, and the pass starts over at each mount.
-- A drive that hangs (rather than fails) holds up the parity drain, so
-  `fsync` and the final drain at unmount wait for it. Lookups, listings and
-  writes elsewhere go on while the drain waits, but an operation that changes
-  a file or directory on the hung drive (or creates, renames or truncates
-  one there) waits too, and while it does, everything else that needs the
-  file table does as well. The content file and bitmap are saved before the
-  final drain, so killing the process then loses no metadata.
+- A data drive that hangs (rather than fails) is waited for up to
+  `drive_timeout` seconds (default 30) by whatever calls it first, and by
+  everything else that needs the file table meanwhile; after that it is
+  treated as missing until the call it hung on finishes. A call that
+  finishes after liveraid gave up on it is undone where it can be (a file
+  it created is removed, a rename put back); a truncate or attribute change
+  that lands late is not, and is logged. Reads of files on the drive by a
+  program that already has them open wait for the drive (they hold no
+  lock). A parity volume that hangs is not covered: the drain, `fsync` and
+  unmount wait for it. With `drive_timeout 0` a hung data drive holds up
+  `fsync` and the final drain at unmount, and an operation that changes
+  something on it holds up everything that needs the file table. The
+  content file and bitmap are saved before the final drain, so killing the
+  process then loses no metadata.
 
 **Filesystem**
 - No hard links. FIFOs, sockets and device nodes cannot be created either
@@ -751,7 +830,8 @@ review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
   reads and writes the real file through its own cache.
 - A file stays on the drive chosen when it was created and must fit there:
   a write that fills that drive fails with `ENOSPC` even if others have room,
-  while `df` on the mount reports the free space of all drives together.
+  while `df` on the mount reports the free space (and free inodes) of all
+  drives together: each filesystem once, missing drives left out.
   `minfree` and the placement weighting make this less likely, not
   impossible.
 - A directory removed while a drive is missing comes back, empty, when the
@@ -766,12 +846,20 @@ review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
   or equivalent after rebuild to restore them. While a drive is missing, its
   files report no extended attributes.
 - Symlinks cannot carry extended attributes.
+- A file unlinked while open loses its name at once, as on any filesystem,
+  and reads, writes, `ftruncate`, `fstat` and `fsync` through its handles
+  keep working; `fchmod`, `fchown` and `futimens` on it fail with `ENOENT`
+  (libfuse looks the file up by its name). Names made of `.fuse_hidden` and
+  16 hexadecimal digits are libfuse's: they cannot be created, and renaming
+  a file to one removes it.
+- `rename` supports `RENAME_NOREPLACE`; an exchange or whiteout fails with
+  `EINVAL`.
 
 **Allocator**
-- Free extents are persisted in the content file as `# drive_free_extent:`
-  header lines and restored on remount, so deleted files' positions are reused
-  across sessions. The parity file is never truncated; its size is bounded by
-  the high-water mark of positions ever allocated.
+- Deleted files' positions are reused, across remounts too: the free
+  positions are worked out from the file records at each mount. The parity
+  file is never truncated; its size is bounded by the high-water mark of
+  positions ever allocated.
 
 ## License
 

@@ -56,11 +56,17 @@ void free_positions(lr_pos_allocator *a, uint32_t start, uint32_t count)
     if (count == 0)
         return;
 
-    /* Find sorted insertion point */
-    for (i = 0; i < a->ext_count; i++) {
-        if (a->extents[i].start > start)
-            break;
+    /* Sorted insertion point: the first extent that starts after start
+     * (binary search; the mount frees every gap in ascending order). */
+    uint32_t lo = 0, hi = a->ext_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (a->extents[mid].start > start)
+            hi = mid;
+        else
+            lo = mid + 1;
     }
+    i = lo;
 
     merge_prev = (i > 0 &&
                   a->extents[i - 1].start + a->extents[i - 1].count == start);
