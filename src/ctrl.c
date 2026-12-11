@@ -1,7 +1,10 @@
+#define _GNU_SOURCE   /* accept4 */
 #include "ctrl.h"
 #include "state.h"
 #include "parity.h"
 #include "journal.h"
+#include "drive.h"
+#include "import.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,29 +64,6 @@ static int ctrl_cancelled(const lr_ctrl *c)
 }
 
 /*--------------------------------------------------------------------
- * mkdir -p for the parent directory of real_file_path.
- *------------------------------------------------------------------*/
-static void ctrl_mkdirs(const char *real_file_path)
-{
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", real_file_path);
-
-    char *slash = strrchr(tmp, '/');
-    if (!slash || slash == tmp)
-        return;
-    *slash = '\0';
-
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/')
-            continue;
-        *p = '\0';
-        mkdir(tmp, 0755);
-        *p = '/';
-    }
-    mkdir(tmp, 0755);
-}
-
-/*--------------------------------------------------------------------
  * Rebuild one file from parity while the filesystem is live.
  *
  * Looks up the file under rdlock, checks that it is not currently
@@ -140,21 +120,23 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     }
 
     /* --- Create parent dirs --- */
-    ctrl_mkdirs(real_path);
+    if (drive_mkdirs(s, drive_idx, real_path) != 0) {
+        ctrl_send(c, conn, "fail %s cannot create its directory: %s\n",
+                  vpath, strerror(errno));
+        return -1;
+    }
 
     /* --- Open the output file ---
      * The file is built under a temporary name and renamed into place once
      * complete: a file that is still there is not destroyed by a rebuild
      * that fails, and nothing ever sees a partly written file. */
-    char tmp_path[PATH_MAX + 16];
-    snprintf(tmp_path, sizeof(tmp_path), "%s" LR_REBUILD_SUFFIX, real_path);
-
-    mode_t create_mode = (mode & 07777) ? (mode & 07777) : 0644;
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, create_mode);
+    char tmp_path[PATH_MAX + 32];
+    int fd = drive_open_temp(real_path, tmp_path, sizeof(tmp_path));
     if (fd < 0) {
         ctrl_send(c, conn, "fail %s cannot create: %s\n", vpath, strerror(errno));
         return -1;
     }
+    fchmod(fd, ((mode & 07777) ? (mode & 07777) : 0644) | 0600);
 
     void *block_buf = malloc(bs);
     if (!block_buf) {
@@ -227,12 +209,14 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
         return gave_up ? 2 : -1;
     }
 
-    /* --- Restore metadata --- */
-    if (mode & 07777)
-        chmod(tmp_path, mode & 07777);
-    /* Best-effort: may fail if not running as root */
+    /* --- Restore metadata ---
+     * Owner first (best effort, it needs root): a change of owner clears
+     * setuid/setgid.  The mode is widened so liveraid can always read and
+     * write the file; the recorded mode is what the mount reports. */
     int chown_rc = lchown(tmp_path, uid, gid);
     (void)chown_rc;
+    if (mode & 07777)
+        chmod(tmp_path, (mode & 07777) | 0600);
     if (mtime_sec != 0) {
         struct timespec ts[2];
         ts[0].tv_sec  = mtime_sec;  ts[0].tv_nsec = mtime_nsec;
@@ -274,10 +258,19 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
 /*--------------------------------------------------------------------
  * Rebuild all files on drive_name; stream progress to conn.
  *------------------------------------------------------------------*/
-static void live_do_rebuild(lr_ctrl *c, int conn, const char *drive_name,
+static void live_do_rebuild(lr_ctrl *c, int conn, const char *args,
                             int overwrite)
 {
     lr_state *s = c->state;
+
+    /* "DRIVE" or "DRIVE init" (drive names hold no spaces) */
+    char drive_name[64] = "", extra[16] = "";
+    int  nargs = sscanf(args, "%63s %15s", drive_name, extra);
+    int  force_init = nargs == 2 && strcmp(extra, "init") == 0;
+    if (nargs < 1 || (nargs == 2 && !force_init)) {
+        ctrl_send(c, conn, "error usage: rebuild DRIVE [init]\n");
+        return;
+    }
 
     /* --- Find drive index under rdlock --- */
     pthread_rwlock_rdlock(&s->state_lock);
@@ -324,10 +317,22 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *drive_name,
     }
     pthread_rwlock_unlock(&s->state_lock);
 
+    /* Is the disk at the drive's directory this drive's (or a new one)? */
+    char why[256];
+    if (drive_prepare_rebuild(s, drive_idx, force_init, why) != 0) {
+        free(vpaths);
+        ctrl_send(c, conn, "error refusing to write to drive '%s': %s\n",
+                  drive_name, why);
+        return;
+    }
+
     /* Bring parity up to date before decoding with it.  Positions that
      * cannot be updated stay stale and are refused by the recovery. */
     if (s->journal)
         journal_flush(s->journal);
+
+    /* Directories whose only copy was on this drive. */
+    drive_restore_dirs(s, drive_idx);
 
     ctrl_send(c, conn, "progress 0 %u (starting)\n", total);
 
@@ -363,8 +368,10 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *drive_name,
         return;
     }
 
-    /* Data may be back: parity that could not be updated without it is
-     * tried again now rather than at the next periodic retry. */
+    /* The drive is back (if it was treated as missing), and so may be
+     * data: parity that could not be updated without it is tried again now
+     * rather than at the next periodic retry. */
+    drive_recheck_absent(s);
     if (s->journal)
         journal_retry_stale(s->journal);
 
@@ -375,6 +382,83 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *drive_name,
  * Run a scrub or repair pass and stream the result to conn.
  * repair=0: verify only; repair=1: verify and fix mismatched parity.
  *------------------------------------------------------------------*/
+/* "1,3" for a level mask (levels numbered from 1), "-" for none. */
+static const char *mask_list(uint32_t mask, char *buf, size_t sz)
+{
+    size_t n = 0;
+    buf[0] = '\0';
+    for (unsigned p = 0; p < LR_LEV_MAX; p++) {
+        if (!(mask & (1u << p)))
+            continue;
+        int w = snprintf(buf + n, sz - n, "%s%u", n ? "," : "", p + 1);
+        if (w < 0 || (size_t)w >= sz - n)
+            break;
+        n += (size_t)w;
+    }
+    if (n == 0)
+        snprintf(buf, sz, "-");
+    return buf;
+}
+
+/*
+ * status: one line of KEY=VALUE pairs saying how protected the array is.
+ *   levels      parity levels configured
+ *   valid       levels in use (recovery decodes with them)
+ *   parked      levels taken out of use until the next mount (writes failed)
+ *   resync      levels being written in full, and how far: L:POS/END
+ *   dirty       positions waiting for their parity to be recomputed
+ *   stale       positions whose parity could not be recomputed (data
+ *               unreadable, or a parity write failed); retry_in seconds
+ *               until they are tried again
+ *   absent      drives treated as missing
+ *   parity_full a parity volume ran out of space: files cannot grow
+ */
+static void live_do_status(lr_ctrl *c, int conn)
+{
+    lr_state *s = c->state;
+    lr_journal_status js;
+    memset(&js, 0, sizeof(js));
+    if (s->journal)
+        journal_status(s->journal, &js);
+
+    uint32_t open_mask = s->parity ? parity_open_mask(s->parity) : 0;
+    uint32_t valid     = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED);
+    char vbuf[32], pbuf[32], rbuf[80], absent[1024];
+
+    mask_list(valid & open_mask, vbuf, sizeof(vbuf));
+    mask_list(js.parked, pbuf, sizeof(pbuf));
+    if (js.resync_levels) {
+        char lbuf[32];
+        snprintf(rbuf, sizeof(rbuf), "%s:%u/%u",
+                 mask_list(js.resync_levels, lbuf, sizeof(lbuf)),
+                 js.resync_pos, js.resync_end);
+    } else {
+        snprintf(rbuf, sizeof(rbuf), "-");
+    }
+
+    size_t n = 0;
+    absent[0] = '\0';
+    for (unsigned d = 0; d < s->drive_count; d++) {
+        if (!state_drive_absent(s, d))
+            continue;
+        int w = snprintf(absent + n, sizeof(absent) - n, "%s%s",
+                         n ? "," : "", s->drives[d].name);
+        if (w < 0 || (size_t)w >= sizeof(absent) - n)
+            break;
+        n += (size_t)w;
+    }
+    if (n == 0)
+        snprintf(absent, sizeof(absent), "-");
+
+    ctrl_send(c, conn,
+              "status levels=%u valid=%s parked=%s resync=%s dirty=%u "
+              "stale=%u retry_in=%u absent=%s parity_full=%d\n",
+              s->parity ? s->parity->levels : 0, vbuf, pbuf, rbuf,
+              js.dirty, js.stale, js.retry_in, absent,
+              s->parity ? __atomic_load_n(&s->parity->nospace,
+                                          __ATOMIC_RELAXED) : 0);
+}
+
 static void live_do_scrub(lr_ctrl *c, int conn, int repair)
 {
     lr_state *s = c->state;
@@ -421,6 +505,38 @@ static void live_do_scrub(lr_ctrl *c, int conn, int repair)
 }
 
 /*--------------------------------------------------------------------
+ * Adopt files on the drives that the content file does not know, under
+ * the directory `subtree` ("" or "/" for everything).
+ *------------------------------------------------------------------*/
+static void live_do_import(lr_ctrl *c, int conn, const char *subtree)
+{
+    lr_state *s = c->state;
+    char dir[PATH_MAX];
+    if (!subtree[0])
+        subtree = "/";
+    if (subtree[0] != '/' || strstr(subtree, "/../") || strstr(subtree, "/./") ||
+        (strlen(subtree) >= 3 && strcmp(subtree + strlen(subtree) - 3, "/..") == 0)) {
+        ctrl_send(c, conn, "error the directory must be an absolute path in "
+                           "the array\n");
+        return;
+    }
+    snprintf(dir, sizeof(dir), "%s", subtree);
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/')
+        dir[--n] = '\0';
+
+    uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
+    lr_import_result r;
+    if (import_untracked(s, all, dir, 1, &r) != 0) {
+        ctrl_send(c, conn, "error out of memory after adopting %u file(s)\n",
+                  r.files);
+        return;
+    }
+    ctrl_send(c, conn, "done %u %u skipped=%u\n", r.files, r.symlinks,
+              r.skipped);
+}
+
+/*--------------------------------------------------------------------
  * Handle one connection: read command line, dispatch.
  *------------------------------------------------------------------*/
 static void handle_connection(lr_ctrl *c, int conn)
@@ -461,6 +577,12 @@ static void handle_connection(lr_ctrl *c, int conn)
         live_do_scrub(c, conn, 1);
     else if (strcmp(line, "scrub") == 0)
         live_do_scrub(c, conn, 0);
+    else if (strcmp(line, "status") == 0)
+        live_do_status(c, conn);
+    else if (strcmp(line, "import") == 0)
+        live_do_import(c, conn, "/");
+    else if (strncmp(line, "import ", 7) == 0)
+        live_do_import(c, conn, line + 7);
     else
         ctrl_send(c, conn, "error unknown command\n");
 }
@@ -473,13 +595,17 @@ static void *ctrl_thread(void *arg)
     lr_ctrl *c = (lr_ctrl *)arg;
 
     while (c->running) {
-        int conn = accept(c->sock_fd, NULL, NULL);
+        int conn = accept4(c->sock_fd, NULL, NULL, SOCK_CLOEXEC);
         if (conn < 0) {
             if (errno == EINVAL || errno == EBADF || errno == ENOTSOCK)
                 break;  /* socket was closed by ctrl_stop */
-            if (errno == EINTR)
+            if (errno == EINTR || errno == ECONNABORTED)
                 continue;
-            break;
+            /* Out of descriptors or memory, for now: the socket must stay
+             * served once that passes. */
+            struct timespec pause = { 0, 200 * 1000 * 1000 };
+            nanosleep(&pause, NULL);
+            continue;
         }
         pthread_mutex_lock(&c->conn_lock);
         c->conn_fd   = conn;
@@ -523,7 +649,7 @@ int ctrl_open(lr_ctrl *c, struct lr_state *s)
     if (strlen(c->sock_path) >= sizeof(sa.sun_path))
         return -1;
 
-    c->sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    c->sock_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (c->sock_fd < 0)
         return -1;
 
@@ -535,7 +661,11 @@ int ctrl_open(lr_ctrl *c, struct lr_state *s)
     sa.sun_family = AF_UNIX;
     memcpy(sa.sun_path, c->sock_path, strlen(c->sock_path) + 1);
 
+    /* Whoever can connect can start a scrub, a repair or a rebuild: the
+     * owner only.  Nothing is accepted before listen(), so setting the mode
+     * after bind() leaves no window. */
     if (bind(c->sock_fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 ||
+        chmod(c->sock_path, 0600) != 0 ||
         listen(c->sock_fd, 4) != 0) {
         close(c->sock_fd);
         c->sock_fd = -1;

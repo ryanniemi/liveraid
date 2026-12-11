@@ -65,9 +65,20 @@
 #      since the last save survive; parity follows
 #  42. A real file that has lost its tail is read in full, the missing part
 #      from parity
+#  43. Identity: drive markers, parity headers, mountpoint and modes
+#  44. Namespace: files already on a drive and strays are adopted (at a new
+#      drive, after a crash, at create, at rmdir, by the import command);
+#      liveraid's own names are refused; modes; directory times; O_DIRECT;
+#      nothing on a missing drive changes; record-only directories survive
+#      and are rebuilt
+#  45. Positions: a file grows in place into free positions; sizes past
+#      2^32 blocks are refused with EFBIG; parity for holes is a hole
+#  46. Journal: an in-place write just before a crash is found in the intent
+#      log and its parity recomputed; the status command; the exit status
+#      after a clean unmount and after one that leaves parity stale
 #
 # Tests 1-9 use 4 drives + 2 parity levels + parity_threads=4.
-# Tests 10-42 use various configs as noted inline.
+# Tests 10-46 use various configs as noted inline.
 # Drives and parity are created under /tmp/lrt/ and wiped before each test.
 
 set -euo pipefail
@@ -133,9 +144,18 @@ unmount_fs() {
 wipe_data() {
     unmount_fs
     rm -rf /tmp/lrt/d1/* /tmp/lrt/d2/* /tmp/lrt/d3/* /tmp/lrt/d4/* \
+            /tmp/lrt/d[1-4]/.liveraid-drive /tmp/lrt/d[1-4]/.lr-rebuild.* \
             /tmp/lrt/parity1/* /tmp/lrt/parity2/* /tmp/lrt/content/* 2>/dev/null || true
     > /tmp/lrt/liveraid.log
 }
+
+# The bitmap file is kept at every save; with nothing out of date it is just
+# its 8-byte header and 4-byte checksum.
+bitmap_clean() { [ "$(stat -c %s "$1" 2>/dev/null)" = "12" ]; }
+bitmap_dirty() { [ "$(stat -c %s "$1" 2>/dev/null || echo 0)" -gt 12 ]; }
+
+# Parity files start with a 4096-byte header.
+PHDR=4096
 
 # ===================================================================
 echo ""
@@ -336,7 +356,7 @@ done
 sleep 4   # > bitmap_interval=3; first timer fires at ~3s, saves bitmap BEFORE drain
 
 bitmap_path=/tmp/lrt/content/liveraid.content.bitmap
-[ -f "$bitmap_path" ] \
+bitmap_dirty "$bitmap_path" \
     && pass "crash recovery: bitmap saved before drain (bitmap_interval=3)" \
     || fail "crash recovery" "bitmap not present after 4s"
 
@@ -347,7 +367,7 @@ sleep 0.5
 fusermount3 -u $MNT 2>/dev/null || true   # detach orphaned FUSE endpoint
 sleep 0.3
 
-[ -f "$bitmap_path" ] \
+bitmap_dirty "$bitmap_path" \
     && pass "crash recovery: bitmap persists after kill -9" \
     || fail "crash recovery" "bitmap gone after kill -9"
 
@@ -1419,9 +1439,9 @@ else
                || fail "background mount" "fsync failed"
 
     psize=$(stat -c %s /tmp/lrt/parity1/liveraid.parity)
-    [ "$psize" = "$((65536 * 5))" ] \
+    [ "$psize" = "$((PHDR + 65536 * 5))" ] \
         && pass "background mount: parity written" \
-        || fail "background mount" "parity file is $psize bytes (want $((65536 * 5)))"
+        || fail "background mount" "parity file is $psize bytes (want $((PHDR + 65536 * 5)))"
 
     scrub_result=$(ctrl_cmd scrub)
     echo "  scrub: $scrub_result"
@@ -1442,7 +1462,7 @@ else
         fail "background mount" "daemon still running after unmount"
         pkill -9 -x liveraid || true
     elif [ "$(content_size /bg.bin)" = "$((65536 * 5))" ] \
-         && [ ! -e /tmp/lrt/content/liveraid.content.bitmap ]; then
+         && bitmap_clean /tmp/lrt/content/liveraid.content.bitmap; then
         pass "background mount: clean shutdown saves the content file"
     else
         fail "background mount" "content file or bitmap wrong after unmount"
@@ -1487,7 +1507,8 @@ mount_two
 
 # Round-robin puts X, A, C and later B on one drive, the p files on the other.
 # X takes positions 0-2, A 3-5, C 6.  Deleting X and emptying A frees 0-5,
-# which B then takes; A stays behind with no blocks and a start of 3.
+# which B then takes; A stays behind with no blocks (recorded as start 0,
+# which lies in B's range).
 for spec in X:3 p1:1 A:3 p2:1 C:1 p3:1; do
     dd if=/dev/urandom of=$MNT/${spec%:*} bs=65536 count=${spec#*:} 2>/dev/null
 done
@@ -1505,7 +1526,7 @@ cmp -s $MNT/B /tmp/lrt/B.orig \
     || fail "empty file in range" "recovered B differs"
 mv /tmp/lrt/B.gone $real
 unmount_fs
-grep -q '^file|[^|]*|/A|0|3|0|' /tmp/lrt/content/liveraid.content \
+grep -q '^file|[^|]*|/A|0|0|0|' /tmp/lrt/content/liveraid.content \
     && grep -q '^file|[^|]*|/B|393216|0|6|' /tmp/lrt/content/liveraid.content \
     && pass "empty file in range: layout is the one the test means to exercise" \
     || fail "empty file in range" "unexpected layout: $(grep '^file' /tmp/lrt/content/liveraid.content | tr '\n' ' ')"
@@ -1636,7 +1657,7 @@ mv $realF /tmp/lrt/F.gone
 dd if=/dev/urandom of=$MNT/G bs=65536 count=1 seek=2 conv=notrunc 2>/dev/null
 flush_parity $MNT/G
 unmount_fs
-[ -s /tmp/lrt/content/liveraid.content.bitmap ] \
+bitmap_dirty /tmp/lrt/content/liveraid.content.bitmap \
     && pass "missing drive: stale positions are saved at unmount" \
     || fail "missing drive" "no bitmap file after unmounting with stale parity"
 out=$($BIN rebuild -c /tmp/lrt/two.conf -d $driveF 2>&1 || true)
@@ -1658,9 +1679,9 @@ else
 fi
 mv /tmp/lrt/F.gone $realF
 unmount_fs
-[ ! -e /tmp/lrt/content/liveraid.content.bitmap ] \
-    && pass "missing drive: bitmap file removed once nothing is stale" \
-    || fail "missing drive" "bitmap file left behind"
+bitmap_clean /tmp/lrt/content/liveraid.content.bitmap \
+    && pass "missing drive: bitmap file empty once nothing is stale" \
+    || fail "missing drive" "bitmap file still lists positions"
 rm -f /tmp/lrt/F.orig /tmp/lrt/F.first /tmp/lrt/G.orig
 
 # ===================================================================
@@ -1859,8 +1880,8 @@ wait $idle_client 2>/dev/null || true
 grep -q "^file|[^|]*|/three.txt|" $CONTENT \
     && pass "ctrl: content file saved at that unmount" \
     || fail "ctrl" "three.txt missing from the content file"
-[ ! -e $CONTENT.log ] && [ ! -e $CONTENT.bitmap ] \
-    && pass "clean unmount leaves no intent log and no bitmap" \
+[ ! -e $CONTENT.log ] && bitmap_clean $CONTENT.bitmap \
+    && pass "clean unmount leaves no intent log and an empty bitmap" \
     || fail "clean unmount" "left: $(ls /tmp/lrt/content | tr '\n' ' ')"
 
 # ===================================================================
@@ -2321,6 +2342,508 @@ sys.exit(0 if got == want else 1)
     || fail "short file" "backing file is $(stat -c %s $realA) bytes"
 unmount_fs
 rm -f /tmp/lrt/A.orig
+
+# ===================================================================
+echo ""
+echo "=== Identity: drive markers, parity headers, mountpoint and modes ==="
+wipe_data
+
+out=$($BIN -c /tmp/lrt/two.conf --help 2>&1) && rc=0 || rc=$?
+[ "$rc" = "0" ] && echo "$out" | grep -q "^Usage:" && [ ! -e $CONTENT.lock ] && [ ! -e $CONTENT ] \
+    && pass "help: answered without touching the array" \
+    || fail "help" "rc=$rc, files: $(ls /tmp/lrt/content | tr '\n' ' ')"
+
+# No mountpoint on the command line: the config's.  The daemon runs with a
+# strict umask of its own, which must not narrow the caller's modes.
+(umask 077; exec $BIN -c /tmp/lrt/two.conf -f >>/tmp/lrt/liveraid.log 2>&1) &
+sleep 1.5
+grep -q lrt /proc/mounts \
+    && pass "mountpoint: taken from the config when none is given" \
+    || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
+grep -q "^name: d1$" /tmp/lrt/d1/.liveraid-drive && grep -q "^name: d2$" /tmp/lrt/d2/.liveraid-drive \
+    && [ "$(grep '^array: ' /tmp/lrt/d1/.liveraid-drive)" = "$(grep '^array: ' /tmp/lrt/d2/.liveraid-drive)" ] \
+    && pass "markers: written on new drives" \
+    || fail "markers" "d1: $(cat /tmp/lrt/d1/.liveraid-drive 2>&1 | tr '\n' ' ')"
+[ "$(stat -c %a /tmp/lrt/parity1/liveraid.parity)" = "600" ] \
+    && [ "$(stat -c %a $CONTENT.ctrl)" = "600" ] \
+    && [ "$(head -c 16 /tmp/lrt/parity1/liveraid.parity)" = "liveraid parity" ] \
+    && pass "modes: parity file and control socket are owner-only; parity has a header" \
+    || fail "modes" "parity $(stat -c %a /tmp/lrt/parity1/liveraid.parity), socket $(stat -c %a $CONTENT.ctrl)"
+(umask 002; echo g > $MNT/group.txt; mkdir $MNT/groupdir)
+[ "$(stat -c %a $MNT/group.txt)" = "664" ] && [ "$(stat -c %a $MNT/groupdir)" = "775" ] \
+    && pass "modes: the caller's umask is applied, and only once" \
+    || fail "modes" "file $(stat -c %a $MNT/group.txt), dir $(stat -c %a $MNT/groupdir) (want 664, 775)"
+dd if=/dev/urandom of=$MNT/m1.bin bs=65536 count=2 2>/dev/null
+dd if=/dev/urandom of=$MNT/m2.bin bs=65536 count=2 2>/dev/null
+cp $MNT/m1.bin /tmp/lrt/m1.orig
+flush_parity $MNT/m2.bin
+unmount_fs
+drv1=$(basename $(dirname $(ls /tmp/lrt/d*/m1.bin)))
+drv2=$([ "$drv1" = "d1" ] && echo d2 || echo d1)
+
+# Two disks mounted at each other's places.
+sed 's|^data d1 /tmp/lrt/d1$|data d1 /tmp/lrt/d2|; t; s|^data d2 /tmp/lrt/d2$|data d2 /tmp/lrt/d1|' \
+    /tmp/lrt/two.conf > /tmp/lrt/swapdirs.conf
+out=$(try_mount /tmp/lrt/swapdirs.conf) && rc=0 || rc=$?
+[ "$rc" != "0" ] && echo "$out" | grep -q "holds the marker of drive" \
+    && pass "markers: drives at each other's places refuse the mount" \
+    || fail "markers" "rc=$rc out: $(echo "$out" | tr '\n' ';')"
+
+# A mountpoint inside a data directory.
+mkdir -p /tmp/lrt/$drv2/inner
+out=$(timeout 10 $BIN -c /tmp/lrt/two.conf -f /tmp/lrt/$drv2/inner 2>&1) && rc=0 || rc=$?
+rmdir /tmp/lrt/$drv2/inner
+[ "$rc" != "0" ] && echo "$out" | grep -q "must not contain each other" \
+    && pass "mountpoint: one inside a data directory is refused" \
+    || fail "mountpoint" "rc=$rc out: $(echo "$out" | tr '\n' ';')"
+
+# m1's disk is not mounted: the directory underneath is empty but for a
+# stale copy.  The drive is treated as missing: m1 is read through parity,
+# not from the stale copy, and new files go elsewhere.
+mv /tmp/lrt/$drv1 /tmp/lrt/$drv1.away
+mkdir /tmp/lrt/$drv1
+echo stale > /tmp/lrt/$drv1/m1.bin
+> /tmp/lrt/liveraid.log
+mount_two
+grep -q "holds no liveraid marker" /tmp/lrt/liveraid.log && cmp -s $MNT/m1.bin /tmp/lrt/m1.orig \
+    && pass "markers: an unmounted drive is read through parity, not from what is underneath" \
+    || fail "markers" "log: $(grep -i marker /tmp/lrt/liveraid.log | tr '\n' ';')"
+touch $MNT/new1 $MNT/new2
+[ -e /tmp/lrt/$drv2/new1 ] && [ -e /tmp/lrt/$drv2/new2 ] && [ ! -e /tmp/lrt/$drv1/.liveraid-drive ] \
+    && pass "markers: nothing new is put on a missing drive, and it is not marked" \
+    || fail "markers" "new files: $(ls /tmp/lrt/d1 /tmp/lrt/d2 | tr '\n' ' ')"
+
+# Rebuilding onto it: a plain directory without a marker needs "init".
+out=$(ctrl_cmd "rebuild-overwrite $drv1")
+echo "$out" | grep -q "^error refusing to write to drive '$drv1'.*not a mount point" \
+    && pass "rebuild: an unmarked plain directory is refused" \
+    || fail "rebuild" "said '$out'"
+out=$(ctrl_cmd "rebuild-overwrite $drv1 init")
+echo "$out" | grep -q "^done [1-9][0-9]* 0 " && cmp -s /tmp/lrt/$drv1/m1.bin /tmp/lrt/m1.orig \
+    && grep -q "^name: $drv1$" /tmp/lrt/$drv1/.liveraid-drive \
+    && ! ls -A /tmp/lrt/$drv1 | grep -q '^\.lr-rebuild\.' \
+    && pass "rebuild: with init the drive is marked and rebuilt" \
+    || fail "rebuild" "said '$out'"
+grep -q "drive '$drv1' .* is back" /tmp/lrt/liveraid.log && cmp -s $MNT/m1.bin /tmp/lrt/m1.orig \
+    && pass "rebuild: the rebuilt drive is taken back into use" \
+    || fail "rebuild" "log: $(grep -i "$drv1" /tmp/lrt/liveraid.log | tail -3 | tr '\n' ';')"
+unmount_fs
+rm -rf /tmp/lrt/$drv1.away
+
+# Parity files exchanged.
+sed 's|^parity 1 .*|&\nparity 2 /tmp/lrt/parity2/liveraid.parity|' /tmp/lrt/two.conf > /tmp/lrt/twolev.conf
+> /tmp/lrt/liveraid.log
+$BIN -c /tmp/lrt/twolev.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+wait_log "parity level(s) 2 written in full and in use" || true
+unmount_fs
+sed 's|^parity 1 /tmp/lrt/parity1/|parity 1 /tmp/lrt/parityX/|; s|^parity 2 /tmp/lrt/parity2/|parity 2 /tmp/lrt/parity1/|; s|/tmp/lrt/parityX/|/tmp/lrt/parity2/|' \
+    /tmp/lrt/twolev.conf > /tmp/lrt/swappar.conf
+out=$(try_mount /tmp/lrt/swappar.conf) && rc=0 || rc=$?
+[ "$rc" != "0" ] && echo "$out" | grep -q "holds parity level . of this array but is configured as level" \
+    && pass "parity: exchanged parity files refuse the mount" \
+    || fail "parity" "rc=$rc out: $(echo "$out" | tr '\n' ';')"
+
+# Bitmap copies beside every content file.
+sed 's|^content .*|&\ncontent /tmp/lrt/parity2/liveraid.content2|' /tmp/lrt/twolev.conf > /tmp/lrt/twobm.conf
+> /tmp/lrt/liveraid.log
+$BIN -c /tmp/lrt/twobm.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+unmount_fs
+bitmap_clean $CONTENT.bitmap && bitmap_clean /tmp/lrt/parity2/liveraid.content2.bitmap \
+    && pass "bitmap: a copy is kept beside every content file" \
+    || fail "bitmap" "$(ls -l /tmp/lrt/content /tmp/lrt/parity2 | tr '\n' ';')"
+rm -f $CONTENT.bitmap
+> /tmp/lrt/liveraid.log
+$BIN -c /tmp/lrt/twobm.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+unmount_fs
+! grep -q "recomputed" /tmp/lrt/liveraid.log \
+    && pass "bitmap: one copy is enough" \
+    || fail "bitmap" "log: $(grep -i bitmap /tmp/lrt/liveraid.log | tr '\n' ';')"
+rm -f $CONTENT.bitmap /tmp/lrt/parity2/liveraid.content2.bitmap
+> /tmp/lrt/liveraid.log
+$BIN -c /tmp/lrt/twobm.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+sleep 1.5
+grep -q "no bitmap file was found" /tmp/lrt/liveraid.log \
+    && wait_log "written in full and in use" \
+    && pass "bitmap: none at all on an array with data recomputes all parity" \
+    || fail "bitmap" "log: $(grep -i 'bitmap\|parity level' /tmp/lrt/liveraid.log | tr '\n' ';')"
+unmount_fs
+rm -f /tmp/lrt/m1.orig /tmp/lrt/swapdirs.conf /tmp/lrt/twolev.conf /tmp/lrt/swappar.conf \
+      /tmp/lrt/twobm.conf /tmp/lrt/parity2/liveraid.content2*
+
+# ===================================================================
+echo ""
+echo "=== Namespace: strays, import, reserved names, missing drives, modes ==="
+wipe_data
+cat > /tmp/lrt/one.conf << 'CONFEOF'
+data d1 /tmp/lrt/d1
+parity 1 /tmp/lrt/parity1/liveraid.parity
+content /tmp/lrt/d1/meta/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+CONFEOF
+ONECONTENT=/tmp/lrt/d1/meta/liveraid.content
+mkdir -p /tmp/lrt/d1/meta
+one_ctrl() {
+    python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect('$ONECONTENT.ctrl')
+s.sendall(sys.argv[1].encode() + b'\n')
+data = b''
+while True:
+    chunk = s.recv(4096)
+    if not chunk: break
+    data += chunk
+print(data.decode().strip().splitlines()[-1])
+" "$1"
+}
+mount_one() {
+    $BIN -c /tmp/lrt/one.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+    sleep 1.5
+    if ! grep -q lrt /proc/mounts; then
+        echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+    fi
+}
+
+# A drive that joins with data on it: the data is adopted, with parity.
+dd if=/dev/urandom of=/tmp/lrt/d1/pre.bin bs=65536 count=3 2>/dev/null
+mkdir -p /tmp/lrt/d1/pdir; echo inside > /tmp/lrt/d1/pdir/in.txt
+ln -s pre.bin /tmp/lrt/d1/prelink
+cp /tmp/lrt/d1/pre.bin /tmp/lrt/pre.orig
+mount_one
+cmp -s $MNT/pre.bin /tmp/lrt/pre.orig && [ "$(cat $MNT/pdir/in.txt)" = "inside" ] \
+    && [ "$(readlink $MNT/prelink)" = "pre.bin" ] && [ ! -L /tmp/lrt/d1/prelink ] \
+    && grep -q "adopted 2 file(s) and 1 symlink(s)" /tmp/lrt/liveraid.log \
+    && pass "import: a new drive's files and symlinks are adopted" \
+    || fail "import" "log: $(grep -i adopt /tmp/lrt/liveraid.log | tr '\n' ';')"
+flush_parity $MNT/pre.bin
+scrub_result=$(one_ctrl scrub)
+echo "$scrub_result" | grep -q "^done [1-9][0-9]* 0 errors=0" \
+    && pass "import: adopted files get parity" \
+    || fail "import" "scrub said '$scrub_result'"
+
+# liveraid's own files inside the data directory are not part of the array.
+# (touch and mkdir print EPERM as "Permission denied": ask for the errno)
+out=$(python3 -c "
+import os, errno
+r = []
+for op in (lambda: os.open('$MNT/meta/liveraid.content.tmp', os.O_CREAT | os.O_WRONLY, 0o644),
+           lambda: os.mkdir('$MNT/.liveraid-drive'),
+           lambda: os.symlink('x', '$MNT/meta/liveraid.content.bitmap')):
+    try:
+        op(); r.append('ok')
+    except OSError as e:
+        r.append(errno.errorcode[e.errno])
+print(' '.join(r))
+")
+[ "$out" = "EPERM EPERM EPERM" ] && ! ls -A $MNT/meta | grep -q . \
+    && pass "reserved: the content file's names and the marker cannot be created" \
+    || fail "reserved" "create/mkdir/symlink: $out; meta: $(ls -A $MNT/meta | tr '\n' ' ')"
+
+# A stray real file where a new file is created: adopted, never clobbered
+# unannounced, and an exclusive create says it exists.
+printf 'old' > /tmp/lrt/d1/stray.txt
+out=$(python3 -c "
+import os, errno
+try:
+    os.open('$MNT/stray.txt', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    print('created')
+except OSError as e:
+    print(errno.errorcode[e.errno])
+")
+[ "$out" = "EEXIST" ] && [ "$(cat $MNT/stray.txt)" = "old" ] \
+    && pass "create: an exclusive create over a stray says EEXIST and adopts it" \
+    || fail "create" "said $out, reads '$(cat $MNT/stray.txt 2>&1)'"
+printf 'old2' > /tmp/lrt/d1/stray2.txt
+echo new > $MNT/stray2.txt
+[ "$(cat $MNT/stray2.txt)" = "new" ] && [ "$(cat /tmp/lrt/d1/stray2.txt)" = "new" ] \
+    && pass "create: a plain create over a stray truncates the adopted file" \
+    || fail "create" "reads '$(cat $MNT/stray2.txt 2>&1)'"
+
+# A directory with something the content file does not know in it: rmdir
+# says so, and makes it visible so it can be removed.
+mkdir $MNT/rd
+echo hidden > /tmp/lrt/d1/rd/hidden.txt
+out=$(rmdir $MNT/rd 2>&1) && rc=0 || rc=$?
+[ "$rc" != "0" ] && [ "$(cat $MNT/rd/hidden.txt 2>&1)" = "hidden" ] \
+    && rm $MNT/rd/hidden.txt && rmdir $MNT/rd && [ ! -e /tmp/lrt/d1/rd ] \
+    && pass "rmdir: untracked contents are adopted, then can be removed" \
+    || fail "rmdir" "rc=$rc out=$out; ls: $(ls -A /tmp/lrt/d1/rd 2>&1 | tr '\n' ' ')"
+
+# The import command.
+mkdir -p /tmp/lrt/d1/imp
+echo a > /tmp/lrt/d1/imp/a.txt
+ln -s a.txt /tmp/lrt/d1/imp/l
+mkfifo /tmp/lrt/d1/imp/fifo
+out=$(one_ctrl "import /imp")
+[ "$out" = "done 1 1 skipped=1" ] && [ "$(cat $MNT/imp/a.txt)" = "a" ] \
+    && [ "$(readlink $MNT/imp/l)" = "a.txt" ] && [ ! -L /tmp/lrt/d1/imp/l ] \
+    && pass "import: the control command adopts files and symlinks, skips the rest" \
+    || fail "import" "said '$out'"
+out=$(one_ctrl "import")
+[ "$out" = "done 0 0 skipped=1" ] \
+    && pass "import: adopted files are not adopted again" \
+    || fail "import" "second run said '$out'"
+rm -f /tmp/lrt/d1/imp/fifo
+
+# Modes: what is asked for is reported and enforced by the kernel; the real
+# file stays readable to liveraid, so parity keeps up.
+dd if=/dev/urandom of=$MNT/locked.bin bs=65536 count=2 2>/dev/null
+chmod 000 $MNT/locked.bin
+[ "$(stat -c %a $MNT/locked.bin)" = "0" ] && [ "$(stat -c %a /tmp/lrt/d1/locked.bin)" = "600" ] \
+    && pass "modes: chmod 000 is reported as such; the real file stays 600" \
+    || fail "modes" "mount $(stat -c %a $MNT/locked.bin), real $(stat -c %a /tmp/lrt/d1/locked.bin)"
+flush_parity $MNT/pre.bin
+scrub_result=$(one_ctrl scrub)
+echo "$scrub_result" | grep -q "^done [1-9][0-9]* 0 errors=0" \
+    && pass "modes: parity covers a file its owner cannot read" \
+    || fail "modes" "scrub said '$scrub_result'"
+chmod 644 $MNT/locked.bin
+
+# Directory times: a directory's mtime moves when its contents change.
+mkdir $MNT/td
+touch -d '2001-01-01' $MNT/td
+touch $MNT/td/newfile
+[ "$(stat -c %Y $MNT/td)" -gt 1000000000 ] && [ "$(stat -c %Y $MNT/td)" -gt "$(date -d 2002-01-01 +%s)" ] \
+    && pass "dirs: creating a file moves its directory's mtime" \
+    || fail "dirs" "mtime $(stat -c %y $MNT/td)"
+
+# O_DIRECT through the mount.
+out=$(python3 -c "
+import os, mmap
+fd = os.open('$MNT/direct.bin', os.O_CREAT | os.O_RDWR | os.O_DIRECT, 0o644)
+buf = mmap.mmap(-1, 65536)
+buf.write(b'D' * 65536)
+os.write(fd, buf)
+os.lseek(fd, 0, 0)
+rb = mmap.mmap(-1, 65536)
+n = os.readv(fd, [rb])
+os.close(fd)
+print(n, rb[:4].decode())
+" 2>&1)
+[ "$out" = "65536 DDDD" ] \
+    && pass "O_DIRECT: writes and reads work" \
+    || fail "O_DIRECT" "$out"
+
+# After a crash, files that reached the drive but not the content file are
+# adopted.
+cp $MNT/pre.bin /tmp/lrt/pre.orig
+crash_fs
+echo late > /tmp/lrt/d1/late.txt
+> /tmp/lrt/liveraid.log
+mount_one
+[ "$(cat $MNT/late.txt 2>&1)" = "late" ] && ! ls -A $MNT/meta | grep -q . \
+    && grep -q "adopted" /tmp/lrt/liveraid.log \
+    && pass "import: after an unclean shutdown untracked files are adopted, liveraid's own are not" \
+    || fail "import" "late: $(cat $MNT/late.txt 2>&1); meta: $(ls -A $MNT/meta | tr '\n' ' ')"
+unmount_fs
+rm -rf /tmp/lrt/d1/meta /tmp/lrt/pre.orig /tmp/lrt/one.conf
+wipe_data
+
+# A missing drive: nothing on it can be changed, and a directory whose only
+# copy was on it is still there, and comes back with a rebuild.
+mount_two
+mkdir $MNT/only1 $MNT/only2
+dd if=/dev/urandom of=$MNT/f1.bin bs=65536 count=2 2>/dev/null
+dd if=/dev/urandom of=$MNT/f2.bin bs=65536 count=2 2>/dev/null
+flush_parity $MNT/f2.bin
+unmount_fs
+drvA=$(basename $(dirname $(ls /tmp/lrt/d*/f1.bin)))
+onlyA=$(ls -d /tmp/lrt/$drvA/only* | head -1); onlyA=$(basename $onlyA)
+mv /tmp/lrt/$drvA /tmp/lrt/$drvA.away
+mkdir /tmp/lrt/$drvA
+> /tmp/lrt/liveraid.log
+mount_two
+r1=$(rm $MNT/f1.bin 2>&1) && rc1=0 || rc1=$?
+r2=$(chmod 600 $MNT/f1.bin 2>&1) && rc2=0 || rc2=$?
+r3=$(sh -c "echo x >> $MNT/f1.bin" 2>&1) && rc3=0 || rc3=$?
+r4=$(mv $MNT/f1.bin $MNT/f1.moved 2>&1) && rc4=0 || rc4=$?
+[ "$rc1" != "0" ] && [ "$rc2" != "0" ] && [ "$rc3" != "0" ] && [ "$rc4" != "0" ] \
+    && echo "$r1$r2$r3$r4" | grep -q "Read-only file system" && [ -e $MNT/f1.bin ] \
+    && pass "missing drive: its files cannot be removed, changed or renamed" \
+    || fail "missing drive" "rm: $r1; chmod: $r2; append: $r3; mv: $r4"
+[ -d $MNT/$onlyA ] && ls $MNT | grep -qx "$onlyA" \
+    && out=$(mkdir $MNT/$onlyA 2>&1; true) && echo "$out" | grep -q "File exists" \
+    && pass "dirs: a directory whose only copy is on a missing drive is still there" \
+    || fail "dirs" "ls: $(ls $MNT | tr '\n' ' '); mkdir: $out"
+out=$(ctrl_cmd "rebuild $drvA init")
+echo "$out" | grep -q "^done 1 0 " && [ -d /tmp/lrt/$drvA/$onlyA ] && cmp -s $MNT/f1.bin /tmp/lrt/$drvA.away/f1.bin \
+    && pass "rebuild: files and directories that only it had come back" \
+    || fail "rebuild" "said '$out'; $(ls -A /tmp/lrt/$drvA | tr '\n' ' ')"
+unmount_fs
+rm -rf /tmp/lrt/$drvA.away
+
+# ===================================================================
+echo ""
+echo "=== Positions: growth in place, files too large, sparse data ==="
+wipe_data
+cat > /tmp/lrt/pos.conf << 'CONFEOF'
+data d1 /tmp/lrt/d1
+parity 1 /tmp/lrt/parity1/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+CONFEOF
+mount_pos() {
+    $BIN -c /tmp/lrt/pos.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+    sleep 1.5
+    if ! grep -q lrt /proc/mounts; then
+        echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+    fi
+}
+# Positions: x 0-3, a 4-5, b 6-7, c 8-9.  With x and b gone, a grows into
+# b's old positions and stays where it is, rather than moving to 0.
+mount_pos
+for f in x:4 a:2 b:2 c:2; do
+    dd if=/dev/urandom of=$MNT/${f%:*}.bin bs=65536 count=${f#*:} 2>/dev/null
+    flush_parity $MNT/${f%:*}.bin
+done
+rm $MNT/x.bin $MNT/b.bin
+dd if=/dev/urandom bs=65536 count=1 2>/dev/null >> $MNT/a.bin
+cp $MNT/a.bin /tmp/lrt/a.orig
+flush_parity $MNT/a.bin
+scrub_result=$(ctrl_cmd scrub)
+unmount_fs
+grep -q '^file|d1|/a.bin|196608|4|3|' $CONTENT \
+    && echo "$scrub_result" | grep -q "^done [1-9][0-9]* 0 errors=0" \
+    && pass "growth: a file grows into the free positions after it, in place" \
+    || fail "growth" "record: $(grep '/a.bin' $CONTENT); scrub: $scrub_result"
+mv /tmp/lrt/d1/a.bin /tmp/lrt/a.gone
+mount_pos
+cmp -s $MNT/a.bin /tmp/lrt/a.orig \
+    && pass "growth: the grown file recovers from parity" \
+    || fail "growth" "a.bin read through parity differs"
+unmount_fs
+mv /tmp/lrt/a.gone /tmp/lrt/d1/a.bin
+
+# A size the positions cannot cover (2^32 blocks) is refused, and nothing
+# changes.
+mount_pos
+out=$(python3 -c "
+import os, errno
+r = []
+try:
+    os.truncate('$MNT/c.bin', 1 << 48); r.append('ok')
+except OSError as e:
+    r.append(errno.errorcode[e.errno])
+fd = os.open('$MNT/c.bin', os.O_WRONLY)
+try:
+    os.pwrite(fd, b'x', 1 << 48); r.append('ok')
+except OSError as e:
+    r.append(errno.errorcode[e.errno])
+os.close(fd)
+print(' '.join(r))
+")
+[ "$out" = "EFBIG EFBIG" ] && [ "$(stat -c %s $MNT/c.bin)" = "131072" ] \
+    && [ "$(stat -c %s /tmp/lrt/d1/c.bin)" = "131072" ] \
+    && pass "large: truncate and write past what positions cover say EFBIG and change nothing" \
+    || fail "large" "said '$out', size $(stat -c %s $MNT/c.bin), real $(stat -c %s /tmp/lrt/d1/c.bin)"
+
+# Sparse data: positions holding only holes get parity that is a hole too.
+unmount_fs
+wipe_data
+mount_pos
+truncate -s 8M $MNT/sparse.bin
+flush_parity $MNT/sparse.bin
+psize=$(stat -c %s /tmp/lrt/parity1/liveraid.parity)
+pused=$(( $(stat -c %b /tmp/lrt/parity1/liveraid.parity) * 512 ))
+scrub_result=$(ctrl_cmd scrub)
+[ "$psize" -ge $((PHDR + 8388608)) ] && [ "$pused" -lt 2097152 ] \
+    && echo "$scrub_result" | grep -q "^done 128 0 errors=0" \
+    && pass "sparse: parity for holes takes no space, and scrubs clean" \
+    || fail "sparse" "parity size $psize, using $pused bytes; scrub: $scrub_result"
+unmount_fs
+rm -f /tmp/lrt/pos.conf /tmp/lrt/a.orig
+
+# ===================================================================
+echo ""
+echo "=== Journal: in-place writes across a crash, status, exit status ==="
+wipe_data
+cat > /tmp/lrt/jrn.conf << 'CONFEOF'
+data d1 /tmp/lrt/d1
+data d2 /tmp/lrt/d2
+parity 1 /tmp/lrt/parity1/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+placement roundrobin
+CONFEOF
+mount_jrn() {
+    $BIN -c /tmp/lrt/jrn.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+    jrn_pid=$!
+    sleep 1.5
+    if ! grep -q lrt /proc/mounts; then
+        echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1
+    fi
+}
+# Unmount; the daemon's exit status goes to $jrn_rc.
+unmount_jrn() {
+    fusermount3 -u $MNT 2>/dev/null || true
+    jrn_rc=0
+    wait $jrn_pid || jrn_rc=$?
+}
+
+mount_jrn
+out=$(ctrl_cmd status)
+[ "$out" = "status levels=1 valid=1 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- parity_full=0" ] \
+    && pass "status: an idle array with every level in use" \
+    || fail "status" "said '$out'"
+
+# A on one drive, B on the other, positions 0-3, parity current.
+dd if=/dev/urandom of=$MNT/A bs=65536 count=4 2>/dev/null
+dd if=/dev/urandom of=$MNT/B bs=65536 count=4 2>/dev/null
+flush_parity $MNT/A
+flush_parity $MNT/B
+realA=/tmp/lrt/d1/A; [ -f $realA ] || realA=/tmp/lrt/d2/A
+
+# Overwrite a block of A in place and kill the daemon at once.  No bitmap
+# file is saved in between (bitmap_interval is 300 s): only the intent log
+# says that parity at that position is behind.
+dd if=/dev/urandom of=$MNT/A bs=65536 count=1 seek=2 conv=notrunc 2>/dev/null
+cp $MNT/A /tmp/lrt/A.orig
+kill -9 $jrn_pid
+wait $jrn_pid 2>/dev/null || true
+fusermount3 -u $MNT 2>/dev/null || true
+> /tmp/lrt/liveraid.log
+mount_jrn
+grep -q "[1-9][0-9]* logged range(s) of positions being written" /tmp/lrt/liveraid.log \
+    && pass "crash: the in-place write is found in the intent log" \
+    || fail "crash" "$(grep 'not clean' /tmp/lrt/liveraid.log || echo 'no unclean-shutdown message')"
+flush_parity $MNT/B
+scrub_result=$(ctrl_cmd scrub)
+[ "$scrub_result" = "done 4 0 errors=0" ] \
+    && pass "crash: parity at the overwritten block is recomputed at mount" \
+    || fail "crash" "scrub said '$scrub_result'"
+mv $realA /tmp/lrt/A.gone
+cmp -s $MNT/A /tmp/lrt/A.orig \
+    && pass "crash: the overwritten file recovers from parity" \
+    || fail "crash" "A read through parity differs"
+mv /tmp/lrt/A.gone $realA
+unmount_jrn
+[ "$jrn_rc" = "0" ] \
+    && pass "exit status: 0 after a clean unmount" \
+    || fail "exit status" "$jrn_rc after a clean unmount"
+
+# A position left stale: reported by status, and by the exit status.
+> /tmp/lrt/liveraid.log
+mount_jrn
+mv $realA /tmp/lrt/A.gone
+dd if=/dev/urandom of=$MNT/B bs=65536 count=1 seek=1 conv=notrunc 2>/dev/null
+flush_parity $MNT/B
+out=$(ctrl_cmd status)
+echo "$out" | grep -q " dirty=0 stale=1 retry_in=[1-9][0-9]* " \
+    && pass "status: the stale position is reported, with when it is tried again" \
+    || fail "status" "said '$out'"
+unmount_jrn
+[ "$jrn_rc" = "2" ] \
+    && grep -q "exiting with status 2: parity is out of date at 1 position" /tmp/lrt/liveraid.log \
+    && pass "exit status: 2 when parity is left out of date" \
+    || fail "exit status" "$jrn_rc; $(grep 'exiting' /tmp/lrt/liveraid.log || true)"
+mv /tmp/lrt/A.gone $realA
+rm -f /tmp/lrt/jrn.conf /tmp/lrt/A.orig
 
 # ===================================================================
 echo ""

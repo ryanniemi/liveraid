@@ -62,7 +62,7 @@ storage where total array loss is a worse outcome than partial file loss.
 - **Full metadata survival**: file and directory mode, uid, gid, and mtime are stored in the content file and served from stored state when the backing drive is unavailable
 - **Offline rebuild**: `./liveraid rebuild -c CONFIG -d DRIVE_NAME` reconstructs all files on a replaced drive from parity, restoring permissions and timestamps
 - **Live rebuild**: if the filesystem is mounted, `liveraid rebuild` automatically connects via a Unix domain socket and rebuilds without unmounting; files currently open are skipped and reported
-- **Crash recovery**: namespace changes are logged as they happen and replayed after an unclean shutdown; the dirty bitmap is saved to disk periodically and restored (see [Unclean shutdown](#unclean-shutdown) for what is and is not covered)
+- **Crash recovery**: namespace changes, and every position whose parity falls behind, are logged as they happen and replayed after an unclean shutdown; the dirty bitmap is saved to disk periodically and restored (see [Unclean shutdown](#unclean-shutdown) for what is and is not covered)
 - **One process per array**: a lock file keeps a second mount or an offline rebuild off a mounted array
 - **Scrub**: `kill -USR1 <pid>` verifies parity against data; `kill -USR2 <pid>` repairs any mismatches
 - **Persistent metadata**: content file saved atomically on unmount and periodically (default every 5 min, configurable)
@@ -113,7 +113,7 @@ parity 2 /mnt/parity2/liveraid.parity
 content /var/lib/liveraid/liveraid.content
 content /mnt/disk1/liveraid.content
 
-# Mount point
+# Mount point, used when none is given on the command line
 mountpoint /srv/array
 
 # Block size in KiB (default 256); the resulting byte count must be a multiple of 64
@@ -121,6 +121,10 @@ mountpoint /srv/array
 
 # Drive selection policy for new files: mostfree | lfs | pfrd | roundrobin
 #placement mostfree
+
+# Free space (MiB) below which a drive takes new files only when every drive
+# is below it (default 4096)
+#minfree 4096
 
 # Seconds between periodic bitmap+metadata saves (default 300, range 1–86400)
 #bitmap_interval 300
@@ -130,14 +134,48 @@ mountpoint /srv/array
 
 | Directive | Required | Description |
 |-----------|----------|-------------|
-| `data NAME DIR` | yes (≥1) | Register a data drive. `NAME` is used in the content file; `DIR` is the real path on disk. |
+| `data NAME DIR` | yes (≥1) | Register a data drive. `NAME` identifies the drive in the content file and in its marker (see [Drive and parity identity](#drive-and-parity-identity)): unique, under 64 bytes, printable ASCII without spaces, `\|` or `\\`. `DIR` is the real path on disk. |
 | `parity LEVEL PATH` | no | Parity file for the given level (1–6). Levels must be contiguous starting from 1. Level 1 recovers 1 failed drive; each additional level recovers one more. |
-| `content PATH` | yes (≥1) | Where to save file metadata. List multiple paths, on different disks, for redundancy: every path is written on each save, and at mount the newest copy that passes its checksum is loaded. The first path's directory also holds the working files `PATH.lock`, `PATH.log`, `PATH.bitmap` and `PATH.ctrl` (see [Files next to the content file](#files-next-to-the-content-file)). |
-| `mountpoint PATH` | yes | FUSE mount point. |
+| `content PATH` | yes (≥1) | Where to save file metadata. List multiple paths, on different disks, for redundancy: every path is written on each save, and at mount the newest copy that passes its checksum is loaded. The first path's directory also holds the working files `PATH.lock`, `PATH.log` and `PATH.ctrl`, and must be there for the array to mount (see [Files next to the content file](#files-next-to-the-content-file)). |
+| `mountpoint PATH` | no | FUSE mount point, used when none is given on the command line. |
 | `blocksize KiB` | no | Parity block size in KiB (default 256). Must be a multiple of 64 bytes. |
-| `placement POLICY` | no | `mostfree` (default) — most free space; `lfs` — least free space (fill fullest drive first); `pfrd` — weighted random by free space; `roundrobin` — cycle in config order. |
+| `placement POLICY` | no | `mostfree` (default) — most free space; `lfs` — least free space (fill fullest drive first); `pfrd` — weighted random by free space; `roundrobin` — cycle in config order. `mostfree` and `pfrd` divide each drive's free space by one plus the number of files open for writing on it, so files created together spread out instead of all landing on the drive that looked emptiest. Missing and read-only drives are passed over; if the chosen drive refuses the file (full, read-only, quota, permission), the others are tried before the create fails. |
+| `minfree MiB` | no | Free space below which a drive is passed over for new files (default 4096, range 0–2³⁰). When every drive is below it, the one with the most space left takes the file. Files that are already on a drive keep growing there whatever its free space. |
 | `parity_threads N` | no | Threads used to drain the dirty-parity bitmap in parallel (default 1, max 64). Each thread processes an independent subset of dirty positions. |
-| `bitmap_interval N` | no | Seconds between periodic saves of the content file and the dirty bitmap (default 300, range 1–86400). Lower values shorten the window described under [Unclean shutdown](#unclean-shutdown) at the cost of more frequent disk writes. A save is taken between two parity drains, so a long drain delays it. |
+| `bitmap_interval N` | no | Seconds between periodic saves of the content file and the dirty bitmap (default 300, range 1–86400). Changes between saves are kept in the intent log (see [Unclean shutdown](#unclean-shutdown)), which each save cuts back: the interval bounds how long it grows and how much a mount after a crash replays. Saves keep to the interval during long parity drains, and writes on the mount do not wait for them. |
+
+Every path must be absolute. The parity files and content files must all be
+different files, none of them a data directory, and the mountpoint must not
+be, contain or lie inside any of them. A directive other than `data` and
+`content` may be given once; `#` starts a comment at the start of a line or
+after a space, so `#` inside a path is kept.
+
+## Drive and parity identity
+
+Each array has a random ID, kept in the content file. At its first mount
+every data drive gets a marker file, `.liveraid-drive`, in its directory,
+naming the array and the drive. At each mount, and before a rebuild writes to
+a drive, the markers are read:
+
+| What is found in the drive directory | What happens |
+|---|---|
+| This drive's marker | The drive is used. |
+| No marker, and the drive has no files | A new drive: the marker is written. |
+| No marker, but the drive has files; or the directory is missing | The drive's disk is probably not mounted. The drive is treated as **missing**, with a warning: its files are read through parity, nothing new is put on it, and nothing is read from the directory underneath. |
+| Another drive's marker (two disks mounted at each other's places), another array's marker, or a file that is not a marker | The mount is refused. |
+
+A drive that loses its marker while mounted (its disk was unmounted
+underneath) is treated as missing from then on. A missing drive whose marker
+comes back is taken back into use within a minute.
+
+Each parity file starts with a 4096-byte header naming the array, the level
+and the block size. A parity file that belongs to another array, holds
+another level (the parity paths or disks were exchanged), or was written with
+another block size refuses the mount, as does a file that is not a liveraid
+parity file: using any of them would decode garbage, and rewriting them would
+destroy what they hold. A parity file holding only a header is rewritten
+freely. Each parity file is locked while an array uses it, so two arrays
+cannot share one, and its mode is 0600: parity reveals the data it protects.
 
 ## Storage overhead
 
@@ -161,19 +199,40 @@ and leave headroom, because the figure that matters is positions, not bytes:
 - Every non-empty file takes a whole number of blocks, so a drive full of
   small files uses more positions than its data would suggest (see
   [Block size](#block-size)).
-- A file that grows when the positions after it are taken is moved to the
-  end of its drive's position range, and the gap it leaves is only reused by
-  files that fit in it. Several files growing at once on one drive push the
-  high-water mark up.
+- A file grows in place when the positions after it are free; when they are
+  taken it is moved (to a free range that fits, or the end of its drive's
+  position range), and the gap it leaves is only reused by files that fit in
+  it. Several files growing at once on one drive push the high-water mark
+  up.
+- Positions follow a file's apparent size, so a sparse file takes as many
+  as its size says. Parity for positions that hold only holes is kept as
+  holes in the parity file (where its filesystem can punch them), so it
+  takes little space, but it still counts towards the parity file's size.
 - Each parity level is a single file, which must fit under the maximum file
   size of the filesystem it is on (16 TiB on ext4 with 4 KiB blocks; use XFS
   or similar for larger arrays).
 
 If a parity file cannot be written (volume full, file-size limit, I/O error)
-the write is reported on stderr with the reason. A few failed positions are
-retried; a level that keeps failing is taken out of use as a whole and
-rewritten in full at a later mount. The other levels go on protecting the
-array, and reads and writes on the mount are not affected.
+the write is reported with the reason. A few failed positions are retried; a
+level that keeps failing is taken out of use as a whole and rewritten in
+full at a later mount. The other levels go on protecting the array, and
+reads and writes on the mount are not affected, with one exception: while a
+parity volume is out of space (`ENOSPC`, `EDQUOT`), no file is given more
+parity positions, so writes and truncates that would grow a file fail with
+`ENOSPC` (writes within what files already hold go on). Once a minute
+liveraid checks the parity volumes, and when each has room again (64 MiB
+plus a few blocks) files can grow, and the failed positions are retried at
+once.
+
+Positions whose parity could not be brought up to date are tried again a
+minute later, then at doubling intervals up to an hour while tries get none
+of them done; at once when a missing drive comes back, room is made on a
+full parity volume, or a rebuild asks for it. `fsync` does not wait for these
+tries.
+
+Parity writes are made durable (`fdatasync` of each parity file) at the end
+of every drain, before the positions are dropped from the bitmap file and
+before a waiting `fsync` returns.
 
 The parity file is never truncated; its size grows to the high-water mark of
 positions ever allocated across all drives. Deleted files' positions are
@@ -210,14 +269,14 @@ rebuilding the array from scratch.
 # Mount in the foreground (useful for debugging)
 ./liveraid -c /etc/liveraid.conf -f /srv/array
 
-# Mount in the background
-./liveraid -c /etc/liveraid.conf /srv/array
+# Mount in the background (at the config's `mountpoint` when none is given)
+./liveraid -c /etc/liveraid.conf
 
 # Unmount (SIGTERM, SIGINT or SIGHUP to the process does the same)
 fusermount3 -u /srv/array
 
-# Verify parity (read-only, reports mismatches to stderr; a background mount
-# has no stderr, so use the control socket below to see the result)
+# Verify parity (read-only, reports mismatches in the log: stderr, or
+# syslog for a background mount; see "Messages" below)
 kill -USR1 $(pidof liveraid)
 
 # Repair parity (rewrite any mismatched blocks — use after a crash)
@@ -226,14 +285,78 @@ kill -USR2 $(pidof liveraid)
 # Rebuild a replaced drive from parity.
 # Automatically runs live (via socket) if mounted, offline otherwise.
 # Files that are present on the drive are left alone; add -o to replace them.
+# The drive directory must hold the drive's marker or be a mount point; -i
+# allows a plain directory.
 ./liveraid rebuild -c /etc/liveraid.conf -d 1
 
 # Scrub/repair via control socket (filesystem must be mounted)
 echo "scrub"        | nc -U /var/lib/liveraid/liveraid.content.ctrl
 echo "scrub repair" | nc -U /var/lib/liveraid/liveraid.content.ctrl
+
+# Adopt files put on the drives behind liveraid's back (all, or one directory)
+echo "import"       | nc -U /var/lib/liveraid/liveraid.content.ctrl
+echo "import /dir"  | nc -U /var/lib/liveraid/liveraid.content.ctrl
+
+# How protected is the array right now?
+echo "status"       | nc -U /var/lib/liveraid/liveraid.content.ctrl
 ```
 
+`status` answers with one line:
+
+```
+status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- parity_full=0
+```
+
+| Key | Meaning |
+|-----|---------|
+| `levels` | parity levels configured |
+| `valid` | levels in use: recovery decodes with them |
+| `parked` | levels taken out of use until the next mount (their writes kept failing) |
+| `resync` | levels being written in full, as `LEVELS:POSITION/END`, or `-` |
+| `dirty` | positions whose parity is waiting to be recomputed (normal for a few seconds after writes) |
+| `stale` | positions whose parity could not be recomputed: data unreadable (a drive or file missing) or a parity write failed. Blocks there may not be recoverable. |
+| `retry_in` | seconds until the stale positions are tried again |
+| `absent` | drives treated as missing |
+| `parity_full` | 1 while a parity volume is out of space (files cannot grow) |
+
+The socket serves one command at a time, so `status` is answered once a
+running `rebuild`, `scrub` or `import` on the socket has finished.
+
+### Messages
+
+liveraid writes its messages to stderr. Mounted without `-f` it runs in the
+background, where libfuse has pointed stderr at `/dev/null`; there liveraid
+sends them to syslog instead (facility `daemon`, identifier `liveraid`), at
+`err` for lines that say `ERROR`, `warning` for those that say `WARNING`,
+and `notice` for the rest:
+
+```sh
+journalctl -t liveraid
+```
+
+A message that cannot be passed on at once (syslog not keeping up) is dropped
+rather than holding up the filesystem.
+
+### Exit status
+
+The process exits with 0 after a clean unmount. It exits with **2** when it
+unmounted but left the array in a state that needs attention: positions whose
+parity is out of date, a parity level taken out of use because its writes
+failed, or a content file that could not be saved. The last log line says
+which. A service manager can treat 2 as a failure to report. It exits with 1
+when the mount could not be brought up.
+
 Standard FUSE options (`-d`, `-s`, `-o allow_other`, etc.) are passed through.
+liveraid always adds `-o default_permissions`, so the kernel checks every
+access against the modes and owners the filesystem reports; it does no checks
+of its own, and all real files are accessed with the daemon's credentials.
+Use `allow_other` only with that in mind. It also adds `-o max_threads=64`
+unless `max_threads` is given: each request waiting on a slow drive holds a
+thread, and libfuse's default of 10 is soon used up.
+
+The daemon raises its open-file limit to the hard limit at start: every open
+file on the mount holds a descriptor, and each parity update opens one data
+file per drive.
 
 ### One process per array
 
@@ -244,7 +367,7 @@ mounted, are refused.
 
 `fusermount3 -u` returns as soon as the filesystem is detached. The process
 then saves the content file and the dirty bitmap, brings parity up to date,
-and exits. A mount or rebuild started in that interval waits for it instead of
+and exits (see [Exit status](#exit-status)). A mount or rebuild started in that interval waits for it instead of
 reading files that are about to be replaced. Signals sent during the shutdown
 are ignored, so a service manager that follows the unmount with SIGTERM does
 no harm; because the saves come first, even SIGKILL at that point costs only
@@ -259,28 +382,38 @@ and its client gets an `error ... the filesystem is unmounting` line.
 Between two saves of the content file, every change to the namespace
 (create, delete, rename, mkdir, rmdir, symlink, truncate, chmod, chown,
 utimens, and each change of the parity positions a file occupies) is appended
-to `<first_content_path>.log` as it is made. A clean unmount removes the log.
-If the log is there at mount, the last run did not shut down cleanly, and
-liveraid says so and:
+to `<first_content_path>.log` as it is made, and so is every range of
+positions whose parity falls behind because of a write. A clean unmount
+removes the log. If the log is there at mount, the last run did not shut down
+cleanly, and liveraid says so and:
 
 1. applies the logged changes on top of the content file;
 2. compares each file's recorded size with the real file and takes the real
    one (a file whose drive is missing is left as recorded);
-3. marks every position touched by 1 and 2 dirty, together with those in the
-   saved bitmap, so their parity is recomputed.
+3. marks every position touched by 1 and 2 dirty, together with the logged
+   positions and those in the saved bitmap, so their parity is recomputed;
+4. adopts files and symlinks found on the drives that are still unknown (see
+   [Files the content file does not know](#files-the-content-file-does-not-know)),
+   and removes the temporary files of a rebuild that was interrupted.
 
 What this covers: after the daemon is killed or crashes, files created,
 deleted, renamed or resized since the last save are as the application left
-them. Log appends are not individually synced; `fsync` on a file and `fsync`
-on a directory sync the log (and the backing file or directories), and it is
-also synced every few seconds, so after a power failure at most the last few
-seconds of namespace changes that nobody fsynced can be missing.
+them, and parity is recomputed wherever it had fallen behind, including
+blocks overwritten in place. Log appends are not individually synced;
+`fsync` on a file and `fsync` on a directory sync the log (and the backing
+file or directories), and it is also synced every few seconds.
 
-What it does not cover: a block overwritten *in place* after the last bitmap
-save. Its position is marked dirty only in memory, so after a crash the
-parity there can be out of date without anything on disk saying so. Run a
-repair after an unclean shutdown (`kill -USR2`, or `scrub repair` on the
-control socket) to be sure; the mount log reminds you.
+What it does not cover: when the machine itself goes down (power, kernel
+crash), the last few seconds of log appends that nobody fsynced can be
+missing. Namespace changes from those seconds can then be lost, and a block
+written in those seconds that did reach its disk can have parity that is
+out of date with nothing on disk saying so. After such a crash run a repair
+(`kill -USR2`, or `scrub repair` on the control socket) to be sure; the
+mount log reminds you.
+
+The periodic save does its disk writes with no lock held that the mount
+needs, so writes on the mount do not wait for it, and it is not held up by
+a long parity drain: the interval between two saves stays `bitmap_interval`.
 
 ### Files next to the content file
 
@@ -288,10 +421,52 @@ control socket) to be sure; the mount log reminds you.
 |------|---------|
 | `PATH.lock` | Instance lock; holds `running PID` or `stopping PID`. Safe to leave; never delete it while a liveraid process is running. |
 | `PATH.log` | Intent log (see above). Present while mounted; removed by a clean unmount. |
-| `PATH.bitmap` | Positions whose parity is out of date. Written at each periodic save and at unmount; removed when nothing is out of date. |
-| `PATH.ctrl` | Control socket (rebuild, scrub). |
+| `PATH.bitmap` | Positions whose parity is out of date. Written at each periodic save and at unmount (empty when nothing is out of date), beside **every** content path. |
+| `PATH.ctrl` | Control socket (rebuild, scrub, import, status); only the owner may connect. |
 
-`PATH` is the first `content` path.
+`PATH` is the first `content` path, except for the bitmap. Its directory must
+be there for the array to mount; if its disk is gone, put another `content`
+line first.
+
+At mount the copies of the bitmap that are there are merged. A copy that
+cannot be read, or no copy at all on an array that holds data, means the
+out-of-date positions are unknown: all parity is then recomputed, and nothing
+is recovered from it until that is done.
+
+If a content path, or a parity file, lies inside a data directory, its name
+(and those of the files beside it) is reserved there: it is not shown in the
+mount, cannot be created, renamed onto or used as a directory or symlink name
+(`EPERM`), and is never adopted. So is `.liveraid-drive` at the top of every
+drive.
+
+### Files the content file does not know
+
+The namespace is the content file. A file that is on a drive but not in it
+— there before the drive joined the array, written into a data directory
+behind liveraid's back, or made after the last save by a process that was
+then killed — is **adopted**: it gets a record with its size, mode, owner and
+mtime, and parity positions that are computed at the next drain. A real
+symlink becomes a symlink record (liveraid keeps symlinks only in the content
+file) and the real symlink is removed. Other file types (FIFOs, sockets,
+devices) are left alone.
+
+Adoption happens:
+
+- at mount, on a drive that joins the array (no marker, no files recorded),
+  and on every drive after an unclean shutdown;
+- when a file is created through the mount over such a file: the create opens
+  the adopted file as an existing one (an `O_EXCL` create fails with
+  `EEXIST`);
+- when `rmdir` finds such files in the directory: it fails with `ENOTEMPTY`
+  and they appear in the mount, to be dealt with;
+- on demand: `import` or `import /dir` on the control socket answers
+  `done FILES SYMLINKS skipped=N`.
+
+A name already taken (the same path on two drives keeps the first, a path
+under a file or symlink) is left alone and reported. liveraid's own files,
+libfuse's `.fuse_hidden*` files and rebuild temporary files are never
+adopted, nor is anything on another filesystem mounted inside a data
+directory.
 
 ## Rebuild
 
@@ -363,8 +538,8 @@ rebuild: complete — 2 rebuilt, 1 failed, 0 skipped (already present)
 1. Loads the content file to find all files assigned to the named drive.
 2. Skips files that are present on the drive, unless `-o` was given.
 3. For each remaining file, reconstructs every block via
-   `parity_recover_block` into a temporary file (`<name>.lr-rebuild`) next to
-   its final location, and syncs it.
+   `parity_recover_block` into a temporary file (`.lr-rebuild.XXXXXX`) in
+   the directory of its final location, and syncs it.
 4. Restores the file's mode, uid, gid, and mtime from stored metadata.
 5. Renames the temporary file to `<drive_dir>/<virtual_path>`.
 
@@ -385,8 +560,19 @@ not current is one such case (`fail PATH parity not current at block N` live,
 A live rebuild first waits for pending parity updates; an offline rebuild
 honours the bitmap file left by a crash or by an unmount with a drive missing.
 
-After a successful rebuild, remount (if needed) — the drive is fully
-operational.
+**The target must be the drive's disk.** Before writing anything, the
+rebuild reads the drive's marker (see
+[Drive and parity identity](#drive-and-parity-identity)). Another drive's or
+another array's marker is refused. With no marker, the drive directory must
+exist and be a mount point: a replacement disk mounted there. A rebuild never
+creates the drive directory, and refuses an unmarked plain directory, because
+that is what an unmounted disk's mountpoint looks like, and the files written
+there would land on the filesystem underneath. To rebuild into a plain
+directory on purpose, pass `-i` (live, the command is `rebuild DRIVE init`).
+The marker is written before the first file.
+
+After a live rebuild the drive is taken back into use at once, if it was
+treated as missing. After an offline one, mount as usual.
 
 ## Array management
 
@@ -395,7 +581,10 @@ operational.
 1. Register the new drive in the config by adding `data N /mnt/diskN/` **after
    the existing `data` lines**.
 2. Unmount and remount. New files will be placed on the new drive according to
-   the placement policy; existing files are unaffected.
+   the placement policy; existing files are unaffected. Files already on the
+   new drive are adopted (see
+   [Files the content file does not know](#files-the-content-file-does-not-know)),
+   and their parity is computed in the background.
 
 Existing parity stays valid: a drive's weight in each parity level depends only
 on its position among the `data` lines, and the new drive holds nothing yet.
@@ -481,19 +670,21 @@ This section lists the limits that are part of the design. Defects found by
 review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 **Parity / recovery**
-- After an unclean shutdown, blocks that were overwritten in place since the
-  last bitmap save may have stale parity that nothing on disk records (see
-  [Unclean shutdown](#unclean-shutdown)). Recovering such a block gives
-  silently wrong data until a repair (`kill -USR2`) has fixed the parity.
-  Changes to the namespace and to file sizes do not have this problem: they
-  are logged as they happen.
-- The bitmap is saved every `bitmap_interval` seconds, between two parity
-  drains. A drain that takes longer than the interval delays the save, so the
-  window above can be longer than the configured interval under heavy writing.
+- After the machine itself goes down (power, kernel crash), a block written
+  in the last few seconds before it, whose data reached the disk before the
+  log recording its position did, may have stale parity that nothing on disk
+  records (see [Unclean shutdown](#unclean-shutdown)). Recovering such a
+  block gives silently wrong data until a repair (`kill -USR2`) has fixed
+  the parity. A daemon that is killed or crashes on a machine that keeps
+  running does not have this problem.
 - Parity is updated in the background: after a write returns, the positions
   it touched are out of date until the next drain (every 5 seconds) or until
-  `fsync` is called on any file, which waits for it. Closing a file does not
-  wait.
+  `fsync` is called on any file, which waits for the positions that were out
+  of date when it was called (not for writes others make meanwhile). Closing
+  a file does not wait. `fsync` returns success even where parity could not
+  be brought up to date (a drive missing, a parity write failing): the data
+  is on its disk; `status` on the control socket, the log and the exit status
+  say where parity is behind.
 - Read recovery requires parity to be current for the affected position.
   Positions that liveraid knows are not current (waiting to be recomputed, or
   recorded in the bitmap file) are refused: reads return `EIO` and rebuild
@@ -502,7 +693,8 @@ review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
   files occupy. If data on another drive at one of those positions is changed
   or deleted in the meantime, the missing drive's block there can no longer be
   recovered, and the changed data is not protected until the drive is back.
-  liveraid reports this (`journal: parity is stale at N position(s)`), leaves
+  liveraid reports this (`journal: WARNING: parity is stale at N position(s)`,
+  and `stale=N` in `status`), leaves
   the old parity alone, and retries once the data returns; the affected
   positions survive an unmount in the bitmap file. Rebuild a failed drive
   before writing much to the array.
@@ -519,17 +711,32 @@ review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
   (`mknod` is not implemented).
 - For a directory that was created with `mkdir` through the mount, or has had
   its mode, owner or time changed, liveraid stores mode, owner and mtime; the
-  stored mtime changes only with `utimens`, not when entries are added or
-  removed, and atime/ctime are reported as zero. Other directories report the
-  attributes of the first backing directory found, or mode 0755 and epoch
-  times when no drive has one.
-- A file whose drive is missing can be read (through parity) and deleted, but
-  cannot be opened for writing, truncated, renamed, have its mode, owner,
-  times or extended attributes changed, or be deleted while it is open
-  (`ENOENT`); use `rebuild` to restore the drive first.
-- Renaming a directory while one of the drives holding part of it is missing
-  leaves that drive's files recorded under the new name and stored under the
-  old one.
+  stored mtime moves when entries are created, removed or renamed in it
+  (this is not logged, so a crash can lose it), and atime and ctime are
+  reported equal to it. Such a directory exists even when its only backing
+  directory was on a drive that is missing, and `rebuild` makes it again.
+  Other directories report the attributes of the first backing directory
+  found, or mode 0755 and epoch times when no drive has one.
+- Real files are kept readable and writable by the daemon's user (mode at
+  least 0600, directories 0700), since parity must read every file; the mount
+  reports, and the kernel enforces, the mode that was set.
+- Nothing on a missing drive can be changed: its files can be read (through
+  parity), but opening one for writing, truncating, deleting, renaming it or
+  changing its mode, owner or times fails with `EROFS`, and so does renaming a
+  directory that holds files on it. Use `rebuild` to restore the drive first.
+- `O_DIRECT` opens work, with the kernel page cache bypassed; liveraid itself
+  reads and writes the real file through its own cache.
+- A file stays on the drive chosen when it was created and must fit there:
+  a write that fills that drive fails with `ENOSPC` even if others have room,
+  while `df` on the mount reports the free space of all drives together.
+  `minfree` and the placement weighting make this less likely, not
+  impossible.
+- A directory removed while a drive is missing comes back, empty, when the
+  drive does (its backing directory there was out of reach); remove it
+  again.
+- A file can have at most 2³² − 2 blocks (positions are 32-bit): about
+  1 PiB at the default 256 KiB block size, 4 TiB at 1 KiB. A truncate or
+  write beyond that fails with `EFBIG`.
 - Live rebuild skips files that are currently open; a subsequent `rebuild` run
   (or remount) is needed to recover them.
 - Extended attributes are not reconstructed by `rebuild`; run `rsync --xattrs`

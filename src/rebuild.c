@@ -6,6 +6,7 @@
 #include "journal.h"
 #include "lock.h"
 #include "lr_list.h"
+#include "drive.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,31 +23,6 @@
 #include <limits.h>
 
 /*--------------------------------------------------------------------
- * Create parent directories for real_file_path (simple mkdir -p).
- *------------------------------------------------------------------*/
-static void mkdirs_for_rebuild(const char *real_file_path)
-{
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", real_file_path);
-
-    /* Find parent */
-    char *slash = strrchr(tmp, '/');
-    if (!slash || slash == tmp)
-        return;
-    *slash = '\0';
-
-    /* Walk components left to right, creating each missing one */
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/')
-            continue;
-        *p = '\0';
-        mkdir(tmp, 0755);
-        *p = '/';
-    }
-    mkdir(tmp, 0755);
-}
-
-/*--------------------------------------------------------------------
  * Reconstruct one file from parity onto its drive path.
  * Returns 0 on success, -1 on failure.
  *------------------------------------------------------------------*/
@@ -56,20 +32,22 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
     uint32_t bs = s->cfg.block_size;
 
     /* Ensure parent directories exist */
-    mkdirs_for_rebuild(f->real_path);
+    if (drive_mkdirs(s, drive_idx, f->real_path) != 0) {
+        fprintf(stderr, "rebuild:   cannot create the directories of '%s': "
+                        "%s\n", f->real_path, strerror(errno));
+        return -1;
+    }
 
     /* Build the file under a temporary name and rename it into place once
      * complete, so a failed rebuild never replaces a file that is there. */
-    char tmp_path[PATH_MAX + 16];
-    snprintf(tmp_path, sizeof(tmp_path), "%s" LR_REBUILD_SUFFIX, f->real_path);
-
-    mode_t create_mode = (f->mode & 07777) ? (f->mode & 07777) : 0644;
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, create_mode);
+    char tmp_path[PATH_MAX + 32];
+    int fd = drive_open_temp(f->real_path, tmp_path, sizeof(tmp_path));
     if (fd < 0) {
-        fprintf(stderr, "rebuild:   cannot create '%s': %s\n",
-                tmp_path, strerror(errno));
+        fprintf(stderr, "rebuild:   cannot create a temporary file for '%s': "
+                        "%s\n", f->real_path, strerror(errno));
         return -1;
     }
+    fchmod(fd, ((f->mode & 07777) ? (f->mode & 07777) : 0644) | 0600);
 
     int ok = 1;
     for (uint32_t blk = 0; blk < f->block_count; blk++) {
@@ -124,13 +102,13 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
         return -1;
     }
 
-    /* Restore file metadata */
-    if (f->mode & 07777)
-        chmod(tmp_path, f->mode & 07777);
-
-    /* Best-effort: may fail if not running as root */
+    /* Restore file metadata: owner first (best effort, it needs root),
+     * since a change of owner clears setuid/setgid; then the mode, widened
+     * so that liveraid can always read and write the file. */
     int chown_rc = lchown(tmp_path, f->uid, f->gid);
     (void)chown_rc;
+    if (f->mode & 07777)
+        chmod(tmp_path, (f->mode & 07777) | 0600);
 
     if (f->mtime_sec != 0) {
         struct timespec ts[2];
@@ -154,7 +132,8 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
 /*--------------------------------------------------------------------
  * Iterate all files on drive_idx and reconstruct each from parity.
  *------------------------------------------------------------------*/
-static int do_rebuild(lr_state *s, unsigned drive_idx, int overwrite)
+static int do_rebuild(lr_state *s, unsigned drive_idx, int overwrite,
+                      int force_init)
 {
     uint32_t bs = s->cfg.block_size;
 
@@ -170,6 +149,18 @@ static int do_rebuild(lr_state *s, unsigned drive_idx, int overwrite)
 
     fprintf(stderr, "rebuild: drive '%s' (%s) — %u file(s) to reconstruct\n",
             s->drives[drive_idx].name, s->drives[drive_idx].dir, total);
+
+    char why[256];
+    if (drive_prepare_rebuild(s, drive_idx, force_init, why) != 0) {
+        fprintf(stderr, "rebuild: refusing to write to drive '%s': %s\n",
+                s->drives[drive_idx].name, why);
+        return 1;
+    }
+
+    int dirs = drive_restore_dirs(s, drive_idx);
+    if (dirs > 0)
+        fprintf(stderr, "rebuild: %d director%s that had no copy on any other "
+                        "drive made again\n", dirs, dirs == 1 ? "y" : "ies");
 
     if (total == 0) {
         fprintf(stderr, "rebuild: nothing to do\n");
@@ -233,7 +224,7 @@ static int do_rebuild(lr_state *s, unsigned drive_idx, int overwrite)
  *  -2  — no live process listening (fall through to offline rebuild)
  *------------------------------------------------------------------*/
 static int try_live_rebuild(const char *sock_path, const char *drive_name,
-                            int overwrite)
+                            int overwrite, int force_init)
 {
     struct sockaddr_un sa;
     if (strlen(sock_path) >= sizeof(sa.sun_path))
@@ -254,8 +245,9 @@ static int try_live_rebuild(const char *sock_path, const char *drive_name,
 
     /* Send command */
     char cmd[256];
-    int  n = snprintf(cmd, sizeof(cmd), "%s %s\n",
-                      overwrite ? "rebuild-overwrite" : "rebuild", drive_name);
+    int  n = snprintf(cmd, sizeof(cmd), "%s %s%s\n",
+                      overwrite ? "rebuild-overwrite" : "rebuild", drive_name,
+                      force_init ? " init" : "");
     if (n >= (int)sizeof(cmd) ||
         send(fd, cmd, (size_t)n, MSG_NOSIGNAL) != n) {
         close(fd);
@@ -312,17 +304,19 @@ int cmd_rebuild(int argc, char *argv[])
     char *config_path = NULL;
     char *drive_name  = NULL;
     int   overwrite   = 0;
+    int   force_init  = 0;
     int   opt;
 
     optind = 1; /* reset getopt state */
-    while ((opt = getopt(argc, argv, "c:d:o")) != -1) {
+    while ((opt = getopt(argc, argv, "c:d:oi")) != -1) {
         switch (opt) {
         case 'c': config_path = optarg; break;
         case 'd': drive_name  = optarg; break;
         case 'o': overwrite   = 1;      break;
+        case 'i': force_init  = 1;      break;
         default:
             fprintf(stderr,
-                    "Usage: liveraid rebuild -c CONFIG -d DRIVE_NAME [-o]\n");
+                    "Usage: liveraid rebuild -c CONFIG -d DRIVE_NAME [-o] [-i]\n");
             return 1;
         }
     }
@@ -330,8 +324,10 @@ int cmd_rebuild(int argc, char *argv[])
     if (!config_path || !drive_name) {
         fprintf(stderr,
                 "rebuild: -c CONFIG and -d DRIVE_NAME are required\n"
-                "Usage: liveraid rebuild -c CONFIG -d DRIVE_NAME [-o]\n"
-                "  -o   also replace files that are present on the drive\n");
+                "Usage: liveraid rebuild -c CONFIG -d DRIVE_NAME [-o] [-i]\n"
+                "  -o   also replace files that are present on the drive\n"
+                "  -i   the drive's directory has no liveraid marker and is not\n"
+                "       a mount point: write to it anyway\n");
         return 1;
     }
 
@@ -356,7 +352,7 @@ int cmd_rebuild(int argc, char *argv[])
         char sock_path[PATH_MAX + 8];
         snprintf(sock_path, sizeof(sock_path), "%s.ctrl",
                  cfg->content_paths[0]);
-        int lr = try_live_rebuild(sock_path, drive_name, overwrite);
+        int lr = try_live_rebuild(sock_path, drive_name, overwrite, force_init);
         if (lr >= 0) {
             free(cfg);
             return lr;
@@ -426,6 +422,23 @@ int cmd_rebuild(int argc, char *argv[])
         return 1;
     }
 
+    /* Which drives are there?  A drive whose disk is not mounted is read
+     * as missing, never through whatever lies underneath. */
+    if (!s->array_id[0]) {
+        fprintf(stderr, "rebuild: the content file has no array ID: has the "
+                        "array ever been mounted?\n");
+        state_done(s);
+        free(s);
+        lr_lock_release(lock_fd);
+        return 1;
+    }
+    if (drive_check_all(s, NULL, 0) != 0) {
+        state_done(s);
+        free(s);
+        lr_lock_release(lock_fd);
+        return 1;
+    }
+
     /* Open parity */
     lr_parity_handle *ph = calloc(1, sizeof(lr_parity_handle));
     if (!ph) {
@@ -436,7 +449,7 @@ int cmd_rebuild(int argc, char *argv[])
         return 1;
     }
     /* Never create a parity file here: one that is missing is missing. */
-    if (parity_open(ph, &s->cfg, s->cfg.parity_levels) != 0) {
+    if (parity_open(ph, &s->cfg, s->array_id, s->cfg.parity_levels) != 0) {
         fprintf(stderr, "rebuild: cannot open parity files\n");
         free(ph);
         state_done(s);
@@ -454,15 +467,26 @@ int cmd_rebuild(int argc, char *argv[])
     lr_journal *j = NULL;
     if (s->cfg.content_count > 0 && (j = calloc(1, sizeof(*j))) != NULL) {
         if (journal_init(j, s, 0, 1) == 0) {
-            char bm_path[PATH_MAX + 8];
-            snprintf(bm_path, sizeof(bm_path), "%s.bitmap",
-                     s->cfg.content_paths[0]);
-            if (journal_set_bitmap_path(j, bm_path) != 0) {
+            char        bm_paths[8][PATH_MAX + 8];
+            const char *bm_ptrs[8];
+            for (unsigned i = 0; i < s->cfg.content_count && i < 8; i++) {
+                snprintf(bm_paths[i], sizeof(bm_paths[i]), "%s.bitmap",
+                         s->cfg.content_paths[i]);
+                bm_ptrs[i] = bm_paths[i];
+            }
+            if (journal_set_bitmap_paths(j, bm_ptrs,
+                                         s->cfg.content_count) != 0) {
                 fprintf(stderr,
                         "rebuild: the positions with out-of-date parity are "
                         "unknown, so no parity can be trusted\n");
                 s->parity_valid = 0;
             }
+            /* Positions the content file load found suspect have parity
+             * that does not describe what the records say: never decode
+             * with them. */
+            for (unsigned i = 0; i < s->recover_dirty_count; i++)
+                journal_mark_dirty_range(j, s->recover_dirty[i].start,
+                                         s->recover_dirty[i].count);
             s->journal = j;
         } else {
             free(j);
@@ -482,7 +506,7 @@ int cmd_rebuild(int argc, char *argv[])
         fprintf(stderr, "rebuild: no parity level is usable; nothing can be "
                         "reconstructed\n");
 
-    int rc = do_rebuild(s, drive_idx, overwrite);
+    int rc = do_rebuild(s, drive_idx, overwrite, force_init);
 
     if (j) {
         s->journal = NULL;

@@ -1,5 +1,6 @@
 #define FUSE_USE_VERSION 35
 #include <fuse.h>
+#include <fuse_lowlevel.h>
 
 #include "config.h"
 #include "state.h"
@@ -11,6 +12,9 @@
 #include "ctrl.h"
 #include "lock.h"
 #include "intent.h"
+#include "drive.h"
+#include "import.h"
+#include "log.h"
 #include "version.h"
 
 #include <stdio.h>
@@ -21,6 +25,9 @@
 #include <signal.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <libgen.h>
+#include <limits.h>
 
 /* SIGUSR1 handler: request a scrub pass (verify parity, report mismatches) */
 static void sigusr1_handler(int sig)
@@ -44,19 +51,96 @@ static void term_handler(int sig)
     lr_request_exit(sig);
 }
 
+/* Is path a at or below path b?  Both absolute and resolved. */
+static int path_under(const char *a, const char *b)
+{
+    size_t lb = strlen(b);
+    if (lb == 1 && b[0] == '/')
+        return 1;
+    return strncmp(a, b, lb) == 0 && (a[lb] == '\0' || a[lb] == '/');
+}
+
+/* Resolve a path, or failing that its directory (a file that does not
+ * exist yet).  Returns 0 or -1. */
+static int resolve(const char *path, int want_dir, char *out)
+{
+    if (realpath(path, out))
+        return 0;
+    if (want_dir)
+        return -1;
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    return realpath(dirname(tmp), out) ? 0 : -1;
+}
+
+/*
+ * The mountpoint must not be, contain, or lie inside anything liveraid
+ * itself reads and writes: every access to a drive through such a path
+ * would come back into the filesystem being served, and the workers end up
+ * waiting on each other with no way out (not even SIGKILL).
+ */
+static int check_mountpoint(const lr_config *cfg, const char *mnt)
+{
+    char m[PATH_MAX], r[PATH_MAX];
+    struct stat st;
+    if (!realpath(mnt, m) || stat(m, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "liveraid: mountpoint '%s' is not a directory\n", mnt);
+        return -1;
+    }
+    for (unsigned d = 0; d < cfg->drive_count; d++) {
+        if (resolve(cfg->drives[d].dir, 1, r) != 0)
+            continue;           /* missing: reported later */
+        if (path_under(r, m) || path_under(m, r)) {
+            fprintf(stderr, "liveraid: the mountpoint %s and data directory "
+                            "%s (drive '%s') must not contain each other\n",
+                    m, r, cfg->drives[d].name);
+            return -1;
+        }
+    }
+    for (unsigned i = 0; i < cfg->content_count; i++) {
+        if (resolve(cfg->content_paths[i], 0, r) == 0 && path_under(r, m)) {
+            fprintf(stderr, "liveraid: content file %s lies inside the "
+                            "mountpoint %s\n", cfg->content_paths[i], m);
+            return -1;
+        }
+    }
+    for (unsigned i = 0; i < cfg->parity_levels; i++) {
+        if (resolve(cfg->parity_path[i], 0, r) == 0 && path_under(r, m)) {
+            fprintf(stderr, "liveraid: parity file %s lies inside the "
+                            "mountpoint %s\n", cfg->parity_path[i], m);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* One descriptor per open handle, plus one per drive for every parity
+ * update: the usual soft limit of 1024 is soon reached. */
+static void raise_fd_limit(void)
+{
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == rl.rlim_max)
+        return;
+    rl.rlim_cur = rl.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+        fprintf(stderr, "liveraid: warning: cannot raise the open-file limit: "
+                        "%s\n", strerror(errno));
+}
+
 static void usage(const char *prog)
 {
     fprintf(stderr,
         "liveraid %s\n"
         "\n"
-        "Usage: %s -c CONFIG [FUSE_OPTIONS] MOUNTPOINT\n"
-        "       %s rebuild -c CONFIG -d DRIVE_NAME [-o]\n"
+        "Usage: %s -c CONFIG [FUSE_OPTIONS] [MOUNTPOINT]\n"
+        "       %s rebuild -c CONFIG -d DRIVE_NAME [-o] [-i]\n"
         "\n"
         "Options:\n"
         "  -c CONFIG    Path to liveraid.conf\n"
         "  -d           Enable FUSE debug output\n"
         "  -f           Run in foreground\n"
         "  -V           Print version and exit\n"
+        "  MOUNTPOINT   Defaults to the config's `mountpoint`\n"
         "\n"
         "Signals (send to mounted process):\n"
         "  SIGUSR1      Verify parity — report mismatches, do not fix\n"
@@ -74,7 +158,6 @@ int main(int argc, char *argv[])
         return cmd_rebuild(argc - 1, argv + 1);
 
     char *config_path = NULL;
-    int   opt;
     int   show_help = 0;
 
     /* Extract -c CONFIG before passing remaining args to fuse_main */
@@ -106,12 +189,50 @@ int main(int argc, char *argv[])
         }
     }
     fuse_argv[fuse_argc] = NULL;
-    (void)opt; (void)show_help;
+
+    /* Help is answered before anything is loaded or written. */
+    if (show_help) {
+        usage(argv[0]);
+        int r = fuse_main(fuse_argc, fuse_argv, &lr_fuse_ops, NULL);
+        free(fuse_argv);
+        return r;
+    }
 
     if (!config_path) {
         usage(argv[0]);
         free(fuse_argv);
         return 1;
+    }
+
+    /* Which mountpoint, and is a user-given max_threads there?  Parsed from
+     * a copy: fuse_main parses the real arguments again. */
+    char  cmdline_mnt[PATH_MAX] = "";
+    int   have_max_threads = 0;
+    {
+        char **copy = malloc((size_t)(fuse_argc + 1) * sizeof(char *));
+        if (!copy) {
+            fprintf(stderr, "liveraid: out of memory\n");
+            free(fuse_argv);
+            return 1;
+        }
+        memcpy(copy, fuse_argv, (size_t)(fuse_argc + 1) * sizeof(char *));
+        struct fuse_args a = FUSE_ARGS_INIT(fuse_argc, copy);
+        struct fuse_cmdline_opts o;
+        memset(&o, 0, sizeof(o));
+        if (fuse_parse_cmdline(&a, &o) != 0) {
+            fuse_opt_free_args(&a);
+            free(copy);
+            free(fuse_argv);
+            return 1;
+        }
+        if (o.mountpoint)
+            snprintf(cmdline_mnt, sizeof(cmdline_mnt), "%s", o.mountpoint);
+        free(o.mountpoint);
+        fuse_opt_free_args(&a);
+        free(copy);
+        for (int i = 1; i < fuse_argc; i++)
+            if (strstr(fuse_argv[i], "max_threads"))
+                have_max_threads = 1;
     }
 
     /* ---- Load config ---- */
@@ -127,6 +248,73 @@ int main(int argc, char *argv[])
         free(cfg);
         free(fuse_argv);
         return 1;
+    }
+
+    /* ---- Mountpoint and FUSE options ----
+     * The command line wins; otherwise the config's.  Kernel permission
+     * checks are always on: liveraid does none of its own, and every
+     * operation runs with the daemon's credentials.  libfuse's default of
+     * 10 worker threads is soon used up by requests waiting on a slow
+     * drive. */
+    static char opt_mnt[PATH_MAX];
+    if (!cmdline_mnt[0]) {
+        if (!cfg->mountpoint[0]) {
+            fprintf(stderr, "liveraid: no mountpoint: give one on the command "
+                            "line or as `mountpoint` in the config\n");
+            free(cfg);
+            free(fuse_argv);
+            return 1;
+        }
+        snprintf(opt_mnt, sizeof(opt_mnt), "%s", cfg->mountpoint);
+        snprintf(cmdline_mnt, sizeof(cmdline_mnt), "%s", cfg->mountpoint);
+    }
+    if (check_mountpoint(cfg, cmdline_mnt) != 0) {
+        free(cfg);
+        free(fuse_argv);
+        return 1;
+    }
+    {
+        char **grown = realloc(fuse_argv, (size_t)(fuse_argc + 6) * sizeof(char *));
+        if (!grown) {
+            fprintf(stderr, "liveraid: out of memory\n");
+            free(cfg);
+            free(fuse_argv);
+            return 1;
+        }
+        fuse_argv = grown;
+        fuse_argv[fuse_argc++] = "-o";
+        fuse_argv[fuse_argc++] = "default_permissions";
+        if (!have_max_threads) {
+            fuse_argv[fuse_argc++] = "-o";
+            fuse_argv[fuse_argc++] = "max_threads=64";
+        }
+        if (opt_mnt[0])
+            fuse_argv[fuse_argc++] = opt_mnt;
+        fuse_argv[fuse_argc] = NULL;
+    }
+
+    /* Modes arrive from the kernel with the caller's umask already
+     * applied; ours must not narrow them again.  Every file liveraid
+     * creates for itself is given an explicit mode. */
+    umask(0);
+    raise_fd_limit();
+
+    /* The working files (lock, intent log, bitmap, control socket) live
+     * beside the first content file. */
+    {
+        char dir[PATH_MAX];
+        struct stat st;
+        snprintf(dir, sizeof(dir), "%s", cfg->content_paths[0]);
+        if (stat(dirname(dir), &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr,
+                    "liveraid: the directory of the first content file (%s) "
+                    "is not available.  It holds the array's lock, log and "
+                    "bitmap.  If its disk is gone, put another `content` "
+                    "line first.\n", cfg->content_paths[0]);
+            free(cfg);
+            free(fuse_argv);
+            return 1;
+        }
     }
 
     /* ---- Initialize state ---- */
@@ -199,16 +387,18 @@ int main(int argc, char *argv[])
         if (rec.found) {
             fprintf(stderr,
                     "liveraid: the last shutdown was not clean.  %u logged "
-                    "change(s) %s; %u file(s) had a different size on disk "
-                    "than recorded and were updated.\n",
+                    "change(s) %s; %u logged range(s) of positions being "
+                    "written get their parity recomputed; %u file(s) had a "
+                    "different size on disk than recorded and were "
+                    "updated.\n",
                     rec.records,
                     rec.replayed ? "were replayed" : "were already saved",
-                    rec.resized);
+                    rec.dirty, rec.resized);
             fprintf(stderr,
-                    "liveraid: parity for blocks that were being written "
-                    "when it stopped may be out of date; run a repair "
-                    "(SIGUSR2, or `scrub repair` on the control socket) to "
-                    "be sure.\n");
+                    "liveraid: if the machine itself went down (power, "
+                    "kernel), parity for blocks written in its last seconds "
+                    "may still be out of date; run a repair (SIGUSR2, or "
+                    "`scrub repair` on the control socket) to be sure.\n");
             /* A log on top of no content file: the array is not new. */
             if (rec.records > 0)
                 state->content_loaded = 1;
@@ -227,7 +417,8 @@ int main(int argc, char *argv[])
     if (!state->content_loaded) {
         for (unsigned p = 0; p < state->cfg.parity_levels; p++) {
             struct stat st;
-            if (stat(state->cfg.parity_path[p], &st) == 0 && st.st_size > 0) {
+            if (stat(state->cfg.parity_path[p], &st) == 0 &&
+                st.st_size > LR_PARITY_HDR) {
                 fprintf(stderr,
                         "liveraid: no content file was found, but parity "
                         "file '%s' is not empty.  Is the disk holding the "
@@ -239,14 +430,35 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* ---- Array and drive identity ---- */
+    if (!state->array_id[0]) {
+        if (drive_new_array_id(state->array_id) != 0) {
+            fprintf(stderr, "liveraid: cannot generate an array ID: %s\n",
+                    strerror(errno));
+            goto fail;
+        }
+    }
+    uint64_t new_drives[4];
+    if (drive_check_all(state, new_drives, 1) != 0)
+        goto fail;
+    if (drive_compute_reserved(state) != 0) {
+        fprintf(stderr, "liveraid: out of memory\n");
+        goto fail;
+    }
+
     /* ---- Open parity files (if configured) ---- */
     uint32_t loaded_valid = state->parity_valid;
     if (state->cfg.parity_levels > 0) {
         unsigned known = state->parity_known < state->cfg.parity_levels
                              ? state->parity_known : state->cfg.parity_levels;
         lr_parity_handle *ph = calloc(1, sizeof(lr_parity_handle));
-        if (!ph || parity_open(ph, &state->cfg, has_data ? known : 0) != 0) {
-            fprintf(stderr, "liveraid: out of memory opening parity\n");
+        int prc = ph ? parity_open(ph, &state->cfg, state->array_id,
+                                   has_data ? known : 0) : -1;
+        if (prc != 0) {
+            if (prc == LR_PARITY_REFUSE)
+                fprintf(stderr, "liveraid: not mounting\n");
+            else
+                fprintf(stderr, "liveraid: out of memory opening parity\n");
             free(ph);
             goto fail;
         }
@@ -260,8 +472,7 @@ int main(int argc, char *argv[])
      * No threads yet: without -f, fuse_main forks into the background and
      * only the forking thread survives.  lr_init starts the journal worker
      * and the control thread once the serving process exists. */
-    char bm_path[PATH_MAX + 8] = ""; /* +8 for ".bitmap\0" */
-    int  bitmap_bad = 0;
+    int bitmap_rc = 0;
     {
         lr_journal *j = calloc(1, sizeof(lr_journal));
         if (!j || journal_init(j, state, 5000, state->cfg.parity_threads) != 0) {
@@ -271,22 +482,29 @@ int main(int argc, char *argv[])
         }
         state->journal = j;
 
-        /* Set persistent bitmap path from first content path */
-        if (state->cfg.content_count > 0) {
-            snprintf(bm_path, sizeof(bm_path), "%s.bitmap",
-                     state->cfg.content_paths[0]);
-            if (journal_set_bitmap_path(j, bm_path) != 0)
-                bitmap_bad = 1;
+        /* A copy of the bitmap file beside every content file. */
+        char        bm_paths[8][PATH_MAX + 8];
+        const char *bm_ptrs[8];
+        for (unsigned i = 0; i < state->cfg.content_count && i < 8; i++) {
+            snprintf(bm_paths[i], sizeof(bm_paths[i]), "%s.bitmap",
+                     state->cfg.content_paths[i]);
+            bm_ptrs[i] = bm_paths[i];
         }
+        bitmap_rc = journal_set_bitmap_paths(j, bm_ptrs, state->cfg.content_count);
+        journal_clip(j, max_pos);
     }
 
-    /* The bitmap file says where parity was left out of date.  If it is
-     * there but cannot be read, that could be anywhere. */
-    if (bitmap_bad && has_data && state->cfg.parity_levels > 0) {
+    /* The bitmap file says where parity was left out of date.  If it cannot
+     * be read, or there is none although the array has data (it is written
+     * at every save), that could be anywhere. */
+    if ((bitmap_rc < 0 || (bitmap_rc > 0 && has_data)) &&
+        state->cfg.parity_levels > 0 && has_data) {
         fprintf(stderr,
-                "liveraid: WARNING: the positions with out-of-date parity "
-                "are unknown, so all parity will be recomputed.  Nothing can "
-                "be recovered from parity until that is done.\n");
+                "liveraid: WARNING: %s, so the positions with out-of-date "
+                "parity are unknown and all parity will be recomputed.  "
+                "Nothing can be recovered from parity until that is done.\n",
+                bitmap_rc < 0 ? "the bitmap file cannot be used"
+                              : "no bitmap file was found");
         state->parity_valid = 0;
     }
 
@@ -299,6 +517,34 @@ int main(int argc, char *argv[])
     state->recover_dirty       = NULL;
     state->recover_dirty_count = state->recover_dirty_cap = 0;
 
+    /* ---- Adopt what the content file does not know ----
+     * After an unclean shutdown, files made since the last save are on the
+     * drives but not in the content file: look everywhere.  A drive that
+     * joined just now may hold data from before: look there. */
+    {
+        uint64_t mask[4] = { 0 };
+        int any = 0;
+        for (unsigned d = 0; d < state->drive_count; d++)
+            if (rec.found || (new_drives[d / 64] & (1ull << (d % 64)))) {
+                mask[d / 64] |= 1ull << (d % 64);
+                any = 1;
+            }
+        if (any) {
+            lr_import_result ir;
+            if (import_untracked(state, mask, "/", 0, &ir) != 0) {
+                fprintf(stderr, "liveraid: out of memory adopting files\n");
+                goto fail;
+            }
+            if (ir.files || ir.symlinks || ir.skipped || ir.temps_removed)
+                fprintf(stderr, "liveraid: adopted %u file(s) and %u "
+                                "symlink(s) found on the drives but not in the "
+                                "content file (their parity is computed "
+                                "shortly); %u left alone; %u interrupted "
+                                "rebuild file(s) removed.\n",
+                        ir.files, ir.symlinks, ir.skipped, ir.temps_removed);
+        }
+    }
+
     /* ---- Checkpoint before serving ----
      * Everything decided above goes to disk now: which parity levels can be
      * trusted (a level that is unavailable now and comes back at a later
@@ -308,7 +554,7 @@ int main(int argc, char *argv[])
      * while there is still a terminal to say so on. */
     (void)loaded_valid;
     if (state->cfg.content_count > 0) {
-        if (journal_checkpoint(state->journal) < 0) {
+        if (journal_checkpoint(state) < 0) {
             fprintf(stderr, "liveraid: cannot save the content file; "
                             "not mounting\n");
             goto fail;
@@ -390,7 +636,8 @@ int main(int argc, char *argv[])
     free(state);
     free(fuse_argv);
 
-    return ret;
+    lr_log_finish();
+    return lr_start_failed ? 1 : (ret == 0 ? lr_exit_status : ret);
 
 fail:
     intent_close(state, 0);

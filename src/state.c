@@ -1,5 +1,6 @@
 #define _GNU_SOURCE   /* pthread_rwlockattr_setkind_np */
 #include "state.h"
+#include "drive.h"
 
 #include <signal.h>
 #include <stdlib.h>
@@ -48,18 +49,22 @@ int state_init(lr_state *s, const lr_config *cfg)
 
     s->lock_fd = -1;
 
-    if (pthread_rwlock_init(&s->state_lock, NULL) != 0) {
-        fprintf(stderr, "state_init: rwlock_init failed\n");
-        return -1;
-    }
-    /* parity_lock and write_lock have many shared holders (drain threads,
-     * writers) and a rare exclusive one (a scrub, a recovery).  The default
-     * lets new shared holders in ahead of a waiting exclusive one, which
-     * under steady writing would never get its turn. */
+    /* All three locks have many shared holders and exclusive ones that must
+     * not starve: parity_lock and write_lock (drain threads and writers;
+     * a scrub, a recovery), state_lock (drain threads, one per position
+     * without a gap; every create, write and rename).  The default lets new
+     * shared holders in ahead of a waiting exclusive one, which under a
+     * parallel drain or steady writing would never get its turn.  None is
+     * ever taken shared twice by one thread (that would deadlock now). */
     pthread_rwlockattr_t attr;
     pthread_rwlockattr_init(&attr);
     pthread_rwlockattr_setkind_np(&attr,
                                   PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+    if (pthread_rwlock_init(&s->state_lock, &attr) != 0) {
+        pthread_rwlockattr_destroy(&attr);
+        fprintf(stderr, "state_init: rwlock_init failed\n");
+        return -1;
+    }
     if (pthread_rwlock_init(&s->parity_lock, &attr) != 0) {
         pthread_rwlockattr_destroy(&attr);
         pthread_rwlock_destroy(&s->state_lock);
@@ -117,6 +122,9 @@ void state_done(lr_state *s)
         s->pos_index[i] = NULL;
     }
     free(s->recover_dirty);
+    for (i = 0; i < s->nreserved; i++)
+        free(s->reserved[i]);
+    free(s->reserved);
 
     pthread_rwlock_destroy(&s->write_lock);
     pthread_rwlock_destroy(&s->parity_lock);
@@ -225,67 +233,113 @@ lr_symlink *state_remove_symlink(lr_state *s, const char *vpath)
 
 unsigned state_pick_drive(lr_state *s)
 {
-    unsigned i, best = 0;
+    return state_pick_drive_except(s, NULL);
+}
+
+unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip)
+{
+    unsigned i, best = UINT32_MAX;
 
     if (s->drive_count == 0)
         return UINT32_MAX; /* caller must check */
 
-    if (s->cfg.placement_policy == LR_PLACE_ROUNDROBIN) {
-        unsigned idx = s->rr_next % s->drive_count;
-        s->rr_next++;
-        return idx;
-    }
-
-    /* Gather free-space stats used by mostfree, lfs, and pfrd */
+    /* Which drives may take a new file at all: not missing, not read-only,
+     * not already tried by the caller. */
+    int      usable[LR_DRIVE_MAX];
     uint64_t free_bytes[LR_DRIVE_MAX];
+    unsigned nusable = 0;
     for (i = 0; i < s->drive_count; i++) {
         struct statvfs sv;
-        free_bytes[i] = (statvfs(s->drives[i].dir, &sv) == 0)
-                        ? (uint64_t)sv.f_bavail * sv.f_frsize : 0;
-    }
-
-    if (s->cfg.placement_policy == LR_PLACE_LFS) {
-        /* Least free space: fill the fullest drive first.
-         * Skip drives with no free space at all; fall back to best=0. */
-        uint64_t least = UINT64_MAX;
-        for (i = 0; i < s->drive_count; i++) {
-            if (free_bytes[i] > 0 && free_bytes[i] < least) {
-                least = free_bytes[i];
-                best  = i;
-            }
+        usable[i]     = (!skip || !skip[i]) && drive_usable(s, i);
+        free_bytes[i] = 0;
+        if (usable[i]) {
+            if (statvfs(s->drives[i].dir, &sv) != 0 || (sv.f_flag & ST_RDONLY))
+                usable[i] = 0;
+            else
+                free_bytes[i] = (uint64_t)sv.f_bavail * sv.f_frsize;
         }
+        nusable += usable[i];
+    }
+    if (nusable == 0)
+        return UINT32_MAX;
+
+    /* Drives below the free-space floor take new files only when every
+     * drive is below it; then the one with the most space left does. */
+    int      ok[LR_DRIVE_MAX];
+    unsigned nok = 0;
+    uint64_t floor = s->cfg.min_free_bytes;
+    if (floor < s->cfg.block_size)
+        floor = s->cfg.block_size;
+    for (i = 0; i < s->drive_count; i++) {
+        ok[i] = usable[i] && free_bytes[i] >= floor;
+        nok  += ok[i];
+    }
+    if (nok == 0) {
+        uint64_t most = 0;
+        for (i = 0; i < s->drive_count; i++)
+            if (usable[i] && (best == UINT32_MAX || free_bytes[i] > most)) {
+                most = free_bytes[i];
+                best = i;
+            }
         return best;
     }
 
+    if (s->cfg.placement_policy == LR_PLACE_ROUNDROBIN) {
+        for (;;) {
+            unsigned idx = s->rr_next % s->drive_count;
+            s->rr_next++;
+            if (ok[idx])
+                return idx;
+        }
+    }
+
+    if (s->cfg.placement_policy == LR_PLACE_LFS) {
+        /* Least free space above the floor: fill the fullest drive first. */
+        uint64_t least = UINT64_MAX;
+        for (i = 0; i < s->drive_count; i++)
+            if (ok[i] && free_bytes[i] < least) {
+                least = free_bytes[i];
+                best  = i;
+            }
+        return best;
+    }
+
+    /* mostfree and pfrd weigh each drive's free space by the files being
+     * written on it: files created close together would otherwise all see
+     * the same figures and land on one drive, which then fills while the
+     * others stay empty. */
+    uint64_t weight[LR_DRIVE_MAX];
+    for (i = 0; i < s->drive_count; i++)
+        weight[i] = ok[i] ? free_bytes[i] / (1 + s->drives[i].writers) : 0;
+
     if (s->cfg.placement_policy == LR_PLACE_PFRD) {
         /* Probabilistic: each drive's selection probability is proportional
-         * to its free space.  A drive with 2× the free space is 2× as likely
-         * to be chosen.  Falls back to drive 0 if all drives are full. */
+         * to its weight. */
         pthread_once(&s_rng_once, s_seed_rng);
-        uint64_t total_free = 0;
+        uint64_t total = 0;
         for (i = 0; i < s->drive_count; i++)
-            total_free += free_bytes[i];
-        if (total_free == 0)
-            return 0;
+            total += weight[i];
         uint64_t threshold = (uint64_t)(
-            (double)random() / ((double)RAND_MAX + 1.0) * (double)total_free);
+            (double)random() / ((double)RAND_MAX + 1.0) * (double)total);
         uint64_t accum = 0;
         for (i = 0; i < s->drive_count; i++) {
-            accum += free_bytes[i];
+            if (!ok[i])
+                continue;
+            best = i;
+            accum += weight[i];
             if (threshold < accum)
                 return i;
         }
-        return s->drive_count - 1; /* rounding fallback */
+        return best; /* rounding fallback: the last eligible drive */
     }
 
-    /* MOSTFREE (default): pick drive with most free space */
-    uint64_t best_free = 0;
-    for (i = 0; i < s->drive_count; i++) {
-        if (free_bytes[i] > best_free) {
-            best_free = free_bytes[i];
-            best = i;
+    /* MOSTFREE (default) */
+    uint64_t best_w = 0;
+    for (i = 0; i < s->drive_count; i++)
+        if (ok[i] && (best == UINT32_MAX || weight[i] > best_w)) {
+            best_w = weight[i];
+            best   = i;
         }
-    }
     return best;
 }
 
@@ -317,16 +371,24 @@ void state_rebuild_pos_index(lr_state *s, unsigned drive_idx)
         node = node->next;
     }
 
+    /* The new array first: the old one may point at records that are gone,
+     * so it cannot be kept, but without a new one lookups must not see an
+     * empty index (they would take every block for a hole). */
+    uint32_t      cap = count < 16 ? 16 : count;
+    lr_pos_entry *arr = malloc(cap * sizeof(lr_pos_entry));
     free(s->pos_index[drive_idx]);
-    s->pos_index[drive_idx]       = NULL;
+    s->pos_index[drive_idx]       = arr;
     s->pos_index_count[drive_idx] = 0;
-
-    if (count == 0)
+    s->pos_index_cap[drive_idx]   = arr ? cap : 0;
+    if (!arr) {
+        if (!s->pos_index_bad[drive_idx])
+            fprintf(stderr, "liveraid: out of memory for the position index "
+                            "of drive '%s'; lookups scan the file list\n",
+                    s->drives[drive_idx].name);
+        s->pos_index_bad[drive_idx] = 1;
         return;
-
-    lr_pos_entry *arr = malloc(count * sizeof(lr_pos_entry));
-    if (!arr)
-        return;
+    }
+    s->pos_index_bad[drive_idx] = 0;
 
     uint32_t i = 0;
     node = lr_list_head(&s->file_list);
@@ -342,13 +404,124 @@ void state_rebuild_pos_index(lr_state *s, unsigned drive_idx)
     }
 
     qsort(arr, count, sizeof(lr_pos_entry), pos_entry_cmp);
-
-    s->pos_index[drive_idx]       = arr;
     s->pos_index_count[drive_idx] = count;
+}
+
+/* Index of the first entry whose pos_start is >= pos. */
+static uint32_t index_lower_bound(const lr_pos_entry *arr, uint32_t count,
+                                  uint32_t pos)
+{
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (arr[mid].pos_start < pos)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+/* Remove f's entry, which starts at start.  Returns 0, or -1 if there is
+ * none (the index disagrees with the records). */
+static int index_drop(lr_state *s, unsigned d, const lr_file *f, uint32_t start)
+{
+    lr_pos_entry *arr   = s->pos_index[d];
+    uint32_t      count = s->pos_index_count[d];
+    /* Entries never share a start unless the content file was corrupt, but
+     * look at all that do. */
+    for (uint32_t i = index_lower_bound(arr, count, start);
+         i < count && arr[i].pos_start == start; i++) {
+        if (arr[i].file == f) {
+            memmove(&arr[i], &arr[i + 1], (count - i - 1) * sizeof(lr_pos_entry));
+            s->pos_index_count[d]--;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int index_add(lr_state *s, unsigned d, lr_file *f)
+{
+    if (s->pos_index_count[d] == s->pos_index_cap[d]) {
+        uint32_t nc = s->pos_index_cap[d] ? s->pos_index_cap[d] * 2 : 16;
+        lr_pos_entry *p = realloc(s->pos_index[d], nc * sizeof(lr_pos_entry));
+        if (!p)
+            return -1;
+        s->pos_index[d]     = p;
+        s->pos_index_cap[d] = nc;
+    }
+    lr_pos_entry *arr   = s->pos_index[d];
+    uint32_t      count = s->pos_index_count[d];
+    uint32_t      i     = index_lower_bound(arr, count, f->parity_pos_start);
+    memmove(&arr[i + 1], &arr[i], (count - i) * sizeof(lr_pos_entry));
+    arr[i].pos_start   = f->parity_pos_start;
+    arr[i].block_count = f->block_count;
+    arr[i].file        = f;
+    s->pos_index_count[d]++;
+    return 0;
+}
+
+void state_index_update(lr_state *s, lr_file *f, uint32_t old_start,
+                        uint32_t old_count)
+{
+    unsigned d = f->drive_idx;
+    if (old_count == f->block_count &&
+        (old_count == 0 || old_start == f->parity_pos_start))
+        return;
+    if (s->pos_index_bad[d]) {
+        state_rebuild_pos_index(s, d);
+        return;
+    }
+    if (old_count > 0) {
+        /* Same start, still has blocks: only its length changed. */
+        if (f->block_count > 0 && f->parity_pos_start == old_start) {
+            lr_pos_entry *arr   = s->pos_index[d];
+            uint32_t      count = s->pos_index_count[d];
+            for (uint32_t i = index_lower_bound(arr, count, old_start);
+                 i < count && arr[i].pos_start == old_start; i++)
+                if (arr[i].file == f) {
+                    arr[i].block_count = f->block_count;
+                    return;
+                }
+            state_rebuild_pos_index(s, d);
+            return;
+        }
+        if (index_drop(s, d, f, old_start) != 0) {
+            state_rebuild_pos_index(s, d);
+            return;
+        }
+    }
+    if (f->block_count > 0 && index_add(s, d, f) != 0)
+        state_rebuild_pos_index(s, d);   /* marks the index bad if it fails */
+}
+
+void state_index_remove(lr_state *s, lr_file *f)
+{
+    unsigned d = f->drive_idx;
+    if (f->block_count == 0)
+        return;
+    if (s->pos_index_bad[d] || index_drop(s, d, f, f->parity_pos_start) != 0) {
+        /* Rebuilt from file_list, which must not hold f any more: callers
+         * remove it from the list first. */
+        state_rebuild_pos_index(s, d);
+    }
 }
 
 lr_file *state_find_file_at_pos(lr_state *s, unsigned drive_idx, uint32_t pos)
 {
+    if (s->pos_index_bad[drive_idx]) {
+        for (lr_list_node *node = lr_list_head(&s->file_list); node;
+             node = node->next) {
+            lr_file *f = (lr_file *)node->data;
+            if (f->drive_idx == drive_idx && f->block_count > 0 &&
+                pos >= f->parity_pos_start &&
+                pos - f->parity_pos_start < f->block_count)
+                return f;
+        }
+        return NULL;
+    }
+
     lr_pos_entry *arr   = s->pos_index[drive_idx];
     uint32_t      count = s->pos_index_count[drive_idx];
     int lo = 0, hi = (int)count - 1;
@@ -356,7 +529,7 @@ lr_file *state_find_file_at_pos(lr_state *s, unsigned drive_idx, uint32_t pos)
     while (lo <= hi) {
         int mid = lo + (hi - lo) / 2;
         lr_pos_entry *e = &arr[mid];
-        if (pos >= e->pos_start && pos < e->pos_start + e->block_count)
+        if (pos >= e->pos_start && pos - e->pos_start < e->block_count)
             return e->file;
         if (pos < e->pos_start)
             hi = mid - 1;
@@ -450,6 +623,13 @@ void state_rebuild_allocators(lr_state *s)
         uint32_t high = pa->next_free;
 
         state_rebuild_pos_index(s, d);     /* sorted by position */
+        if (s->pos_index_bad[d]) {
+            /* Out of memory: the gaps cannot be worked out.  The allocator
+             * keeps what the content file said. */
+            fprintf(stderr, "liveraid: drive '%s': free positions not "
+                            "recomputed (out of memory)\n", s->drives[d].name);
+            continue;
+        }
         const lr_pos_entry *idx = s->pos_index[d];
         uint32_t            n   = s->pos_index_count[d];
 
@@ -473,4 +653,22 @@ void state_rebuild_allocators(lr_state *s)
         if (high > cursor)
             free_positions(pa, cursor, high - cursor);
     }
+}
+
+int state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count)
+{
+    if (count == 0)
+        return 0;
+    if (s->recover_dirty_count == s->recover_dirty_cap) {
+        unsigned ncap = s->recover_dirty_cap ? s->recover_dirty_cap * 2 : 64;
+        lr_extent *n = realloc(s->recover_dirty, ncap * sizeof(*n));
+        if (!n)
+            return -1;
+        s->recover_dirty     = n;
+        s->recover_dirty_cap = ncap;
+    }
+    s->recover_dirty[s->recover_dirty_count].start = start;
+    s->recover_dirty[s->recover_dirty_count].count = count;
+    s->recover_dirty_count++;
+    return 0;
 }

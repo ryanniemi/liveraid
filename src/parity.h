@@ -24,6 +24,12 @@ typedef struct lr_parity_handle {
     /* errno of the first failed write to each level since it was last
      * reported (0 = none); for the message only. */
     int      write_errno[LR_LEV_MAX];
+
+    /* A parity write failed for want of space (ENOSPC, EDQUOT).  While it
+     * is set no file is given more positions (see file_grow_positions);
+     * the journal worker clears it once every parity volume has room
+     * again.  Accessed atomically. */
+    int      nospace;
 } lr_parity_handle;
 
 /*
@@ -34,22 +40,57 @@ typedef struct lr_parity_handle {
 void parity_gen_matrix(uint8_t *m, unsigned nd, unsigned np);
 
 /*
- * Open the parity files.  The lowest `must_exist` levels are opened without
- * O_CREAT (pass the number of levels the array already has; 0 for a new
- * array); the rest are created if missing.
+ * Every parity file starts with a header of LR_PARITY_HDR bytes naming the
+ * array, the level and the block size; block `pos` is at
+ * LR_PARITY_HDR + pos * block_size.  The header is plain text:
+ *
+ *   liveraid parity\n
+ *   version: 1\n
+ *   array: <array id>\n
+ *   level: <1-6>\n
+ *   blocksize: <bytes>\n
+ *
+ * padded with zero bytes.
+ */
+#define LR_PARITY_HDR 4096
+
+/*
+ * Open the parity files of the array `array_id`.  The lowest `must_exist`
+ * levels are opened without O_CREAT (pass the number of levels the array
+ * already has; 0 for a new array); the rest are created if missing.  Each
+ * file is locked (flock) for the life of the handle.
+ *
+ * An empty file gets a header.  A file whose header names another array,
+ * level or block size, one that is not a liveraid parity file, and one that
+ * another process has open, make it return LR_PARITY_REFUSE with the reason
+ * on stderr: using it could only produce wrong data, and rewriting it would
+ * destroy whatever it belongs to.
  *
  * A level that cannot be opened is reported on stderr and left closed
  * (fds[level] == -1): the array runs without it and parity_check_levels
- * takes it out of use.  Returns 0 unless memory ran out.
+ * takes it out of use.  Returns 0, LR_PARITY_REFUSE, or -1 when memory ran
+ * out.  On failure nothing is left open.
  */
+#define LR_PARITY_REFUSE (-2)
 int  parity_open(lr_parity_handle *ph, const lr_config *cfg,
-                 unsigned must_exist);
+                 const char *array_id, unsigned must_exist);
 void parity_close(lr_parity_handle *ph);
+
+/*
+ * Make every parity write so far durable: fdatasync of each open level.
+ * Returns the levels whose sync failed (their write_errno is set): writes
+ * to them since the last sync may not have reached the disk.
+ */
+uint32_t parity_sync(lr_parity_handle *ph);
+
+/* Has every open level's volume room for more parity again?  1 if so. */
+int parity_has_space(const lr_parity_handle *ph);
 
 /* Bit p set: level p+1 is open. */
 uint32_t parity_open_mask(const lr_parity_handle *ph);
 
-/* Size in bytes of a level's file, or -1 if it is not open. */
+/* Bytes of block data in a level's file (its size less the header), or -1
+ * if it is not open. */
 int64_t parity_level_size(const lr_parity_handle *ph, unsigned lev);
 
 /*
@@ -111,7 +152,6 @@ int  parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
 
 /* Suffix of the temporary file a rebuild writes before renaming it into
  * place on the data drive. */
-#define LR_REBUILD_SUFFIX ".lr-rebuild"
 
 /* ------------------------------------------------------------------ */
 /* Scrub                                                                */

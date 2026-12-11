@@ -133,14 +133,16 @@ static void test_no_content_error(void)
     ASSERT_INT_EQ(config_load(CONF, &cfg), -1);
 }
 
-static void test_no_mountpoint_error(void)
+/* The mountpoint can come from the command line instead. */
+static void test_no_mountpoint_ok(void)
 {
     write_conf(
         "data d0 /tmp/d0\n"
         "content /tmp/lr.content\n"
     );
     lr_config cfg;
-    ASSERT_INT_EQ(config_load(CONF, &cfg), -1);
+    ASSERT_INT_EQ(config_load(CONF, &cfg), 0);
+    ASSERT_STR_EQ(cfg.mountpoint, "");
 }
 
 static void test_bad_blocksize_zero(void)
@@ -290,6 +292,81 @@ static void test_bad_bitmap_interval_too_large(void)
     ASSERT_INT_EQ(config_load(CONF, &cfg), -1);
 }
 
+static int load_body(const char *body)
+{
+    char buf[2048];
+    snprintf(buf, sizeof(buf), "%s", body);
+    write_conf(buf);
+    lr_config cfg;
+    return config_load(CONF, &cfg);
+}
+
+static void test_relative_paths_refused(void)
+{
+    ASSERT_INT_EQ(load_body("data d0 tmp/d0\ncontent /tmp/lr.content\n"), -1);
+    ASSERT_INT_EQ(load_body("data d0 /tmp/d0\ncontent lr.content\n"), -1);
+    ASSERT_INT_EQ(load_body("data d0 /tmp/d0\ncontent /tmp/lr.content\n"
+                            "parity 1 p1\n"), -1);
+    ASSERT_INT_EQ(load_body("data d0 /tmp/d0\ncontent /tmp/lr.content\n"
+                            "mountpoint mnt\n"), -1);
+}
+
+static void test_drive_names_checked(void)
+{
+    ASSERT_INT_EQ(load_body("data a|b /tmp/d0\ncontent /tmp/lr.content\n"), -1);
+    ASSERT_INT_EQ(load_body("data a\\b /tmp/d0\ncontent /tmp/lr.content\n"), -1);
+    ASSERT_INT_EQ(load_body("data d0 /tmp/d0\ndata d0 /tmp/d1\n"
+                            "content /tmp/lr.content\n"), -1);
+    ASSERT_INT_EQ(load_body("data d0 /tmp/d0\ndata d1 /tmp/d0/\n"
+                            "content /tmp/lr.content\n"), -1);
+    ASSERT_INT_EQ(load_body("data 0123456789012345678901234567890123456789"
+                            "012345678901234567890123 /tmp/d0\n"
+                            "content /tmp/lr.content\n"), -1);
+    ASSERT_INT_EQ(load_body("data 012345678901234567890123456789012345678901"
+                            "23456789012345678901 /tmp/d0\n"
+                            "content /tmp/lr.content\n"), 0);   /* 63 bytes */
+}
+
+static void test_repeats_and_collisions_refused(void)
+{
+    const char *base = "data d0 /tmp/d0\ncontent /tmp/lr.content\n";
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%sparity 1 /tmp/p1\nparity 1 /tmp/p2\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sparity 1 /tmp/p1\nparity 2 /tmp/p1\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sparity 1 /tmp/lr.content\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sblocksize 64\nblocksize 128\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%smountpoint /a\nmountpoint /b\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    ASSERT_INT_EQ(load_body("data d0 /tmp/d0\ncontent\n"), -1);
+}
+
+static void test_numbers_must_be_whole(void)
+{
+    const char *base = "data d0 /tmp/d0\ncontent /tmp/lr.content\n";
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%sblocksize 64k\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sparity_threads 4x\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sblocksize 16385\n", base);     /* > 16 MiB */
+    ASSERT_INT_EQ(load_body(buf), -1);
+    snprintf(buf, sizeof(buf), "%sparity 1x /tmp/p1\n", base);
+    ASSERT_INT_EQ(load_body(buf), -1);
+}
+
+/* '#' starts a comment only at the start of a line or after a blank. */
+static void test_hash_inside_path_kept(void)
+{
+    write_conf("data d0 /tmp/disk#1   # comment\ncontent /tmp/lr.content\n");
+    lr_config cfg;
+    ASSERT_INT_EQ(config_load(CONF, &cfg), 0);
+    ASSERT_STR_EQ(cfg.drives[0].dir, "/tmp/disk#1");
+}
+
 static void test_file_not_found(void)
 {
     unlink(CONF);
@@ -308,7 +385,7 @@ int main(void)
     RUN(test_parity_gap_error);
     RUN(test_no_drives_error);
     RUN(test_no_content_error);
-    RUN(test_no_mountpoint_error);
+    RUN(test_no_mountpoint_ok);
     RUN(test_bad_blocksize_zero);
     RUN(test_bad_blocksize_too_large);
     RUN(test_blocksize_valid);
@@ -321,5 +398,10 @@ int main(void)
     RUN(test_comments_and_blank_lines);
     RUN(test_multiple_drives);
     RUN(test_file_not_found);
+    RUN(test_relative_paths_refused);
+    RUN(test_drive_names_checked);
+    RUN(test_repeats_and_collisions_refused);
+    RUN(test_numbers_must_be_whole);
+    RUN(test_hash_inside_path_kept);
     REPORT();
 }

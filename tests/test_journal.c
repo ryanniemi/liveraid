@@ -2,12 +2,16 @@
 #include "journal.h"
 #include "state.h"
 #include "config.h"
+#include "metadata.h"
+#include "intent.h"
+#include <fcntl.h>
 
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <stdint.h>
 
 /* Worker sleep interval used by these tests.  Long enough that a request the
@@ -169,15 +173,17 @@ static void test_chunks_tile_the_range(void)
 /* A journal whose worker was never started (the mount did not come up):
  * flush returns instead of waiting for a drain that cannot happen, and
  * teardown leaves the crash bitmap on disk for the next mount. */
+static void write_bitmap_file(const char *path, const char *magic,
+                              uint32_t words_in_header, uint32_t words_written,
+                              uint32_t set_word, uint64_t set_bits);
+
 static void test_unstarted_journal(void)
 {
     char path[] = "/tmp/lr_test_bitmap_XXXXXX";
     int fd = mkstemp(path);
     ASSERT(fd >= 0);
-    /* magic, 1 word, bit 3 set */
-    unsigned char img[16] = { 'L','R','B','M', 1,0,0,0, 8,0,0,0,0,0,0,0 };
-    ASSERT_INT_EQ((int)write(fd, img, sizeof(img)), (int)sizeof(img));
     close(fd);
+    write_bitmap_file(path, "LRBM", 1, 1, 0, 8);       /* bit 3 set */
 
     make_state();
     lr_journal j;
@@ -193,15 +199,66 @@ static void test_unstarted_journal(void)
     journal_done(&j);
     ASSERT_INT_EQ(access(path, F_OK), 0);              /* kept */
 
-    /* Started, flushed and shut down: the bitmap file is removed. */
+    /* Started, flushed and shut down: the bitmap file says nothing is out
+     * of date (it is kept, empty: header only). */
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
     journal_set_bitmap_path(&j, path);
     ASSERT_INT_EQ(journal_start(&j), 0);
     journal_flush(&j);
     journal_done(&j);
-    ASSERT(access(path, F_OK) != 0);
+    struct stat st;
+    ASSERT_INT_EQ(stat(path, &st), 0);
+    ASSERT_INT_EQ((int)st.st_size, 12);
 
     unlink(path);
+    state_done(&g_test_state);
+}
+
+
+/* Every copy is written; the copies that exist are merged; one that cannot
+ * be used makes the whole record unknown; none at all is reported as such. */
+static void test_bitmap_copies(void)
+{
+    const char *paths[2] = { "/tmp/lr_test_bm_a", "/tmp/lr_test_bm_b" };
+    unlink(paths[0]);
+    unlink(paths[1]);
+    make_state();
+    lr_journal j;
+
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_paths(&j, paths, 2), 1);     /* none */
+    journal_mark_dirty_range(&j, 10, 1);
+    ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
+    ASSERT_INT_EQ(access(paths[0], F_OK), 0);
+    ASSERT_INT_EQ(access(paths[1], F_OK), 0);
+    journal_done(&j);
+
+    /* Copy b says 10, an older copy a says 20: both are dirty. */
+    write_bitmap_file(paths[0], "LRBM", 1, 1, 0, 1ull << 20);
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_paths(&j, paths, 2), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, 10), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j, 20), 1);
+    journal_clip(&j, 15);
+    ASSERT_INT_EQ(journal_position_stale(&j, 10), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j, 20), 0);
+    journal_done(&j);
+
+    /* One copy missing: the other is enough. */
+    unlink(paths[0]);
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_paths(&j, paths, 2), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, 10), 1);
+    journal_done(&j);
+
+    /* One copy damaged: unknown. */
+    write_bitmap_file(paths[0], "XXXX", 1, 1, 0, 0);
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_paths(&j, paths, 2), -1);
+    journal_done(&j);
+
+    unlink(paths[0]);
+    unlink(paths[1]);
     state_done(&g_test_state);
 }
 
@@ -211,12 +268,17 @@ static void write_bitmap_file(const char *path, const char *magic,
 {
     FILE *f = fopen(path, "w");
     if (!f) { perror(path); exit(1); }
-    fwrite(magic, 1, 4, f);
-    fwrite(&words_in_header, sizeof(words_in_header), 1, f);
+    uint8_t hdr[8];
+    memcpy(hdr, magic, 4);
+    memcpy(hdr + 4, &words_in_header, 4);
+    fwrite(hdr, 1, 8, f);
     uint64_t *bm = calloc(words_written ? words_written : 1, sizeof(uint64_t));
     if (set_word < words_written)
         bm[set_word] = set_bits;
     fwrite(bm, sizeof(uint64_t), words_written, f);
+    uint32_t crc = metadata_crc32_update(0, hdr, 8);
+    crc = metadata_crc32_update(crc, bm, (size_t)words_written * 8);
+    fwrite(&crc, 4, 1, f);
     free(bm);
     fclose(f);
 }
@@ -255,7 +317,7 @@ static void test_bitmap_load(void)
         { "XXXX", 1, 1 },
         { "LRBM", 2, 1 },
         { "LRBM", 1, 3 },
-        { "LRBM", 0, 0 },
+        { "LRBM", 0, 1 },
     };
     for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         write_bitmap_file(path, bad[i].magic, bad[i].hdr, bad[i].written, 0, 8);
@@ -269,6 +331,27 @@ static void test_bitmap_load(void)
     fclose(f);
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
     ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), -1);
+    journal_done(&j);
+
+    /* A flipped bit: the checksum no longer matches. */
+    write_bitmap_file(path, "LRBM", 1, 1, 0, 8);
+    {
+        int bfd = open(path, O_RDWR);
+        uint8_t b;
+        ASSERT_INT_EQ((int)pread(bfd, &b, 1, 8), 1);
+        b ^= 0x10;
+        ASSERT_INT_EQ((int)pwrite(bfd, &b, 1, 8), 1);
+        close(bfd);
+    }
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), -1);
+    journal_done(&j);
+
+    /* An empty bitmap (header only) is "nothing out of date". */
+    write_bitmap_file(path, "LRBM", 0, 0, 0, 0);
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, 0), 0);
     journal_done(&j);
 
     unlink(path);
@@ -301,13 +384,16 @@ static void test_bitmap_save(void)
     ASSERT_INT_EQ(journal_position_stale(&j, 72), 1);
     ASSERT_INT_EQ(journal_position_stale(&j, 73), 0);
 
-    /* Drained (no parity here, so the drain is a no-op): the save removes
-     * the file. */
+    /* Drained (no parity here, so the drain is a no-op): the save leaves an
+     * empty file. */
     ASSERT_INT_EQ(journal_start(&j), 0);
     journal_flush(&j);
     ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
-    ASSERT(access(path, F_OK) != 0);
+    struct stat st;
+    ASSERT_INT_EQ(stat(path, &st), 0);
+    ASSERT_INT_EQ((int)st.st_size, 12);
     journal_done(&j);
+    unlink(path);
 
     /* A path that cannot be written is an error, not silence. */
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
@@ -334,6 +420,75 @@ static void test_scrub_slot(void)
     state_done(&g_test_state);
 }
 
+/* A checkpoint saves the dirty positions in the bitmap file and leaves in
+ * the intent log only what was dirtied after it; a mount after a crash then
+ * knows both. */
+static void test_checkpoint_and_log(void)
+{
+    char dir[] = "/tmp/lr_test_ckpt_XXXXXX";
+    ASSERT(mkdtemp(dir) != NULL);
+
+    static lr_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.block_size       = 65536;
+    cfg.placement_policy = LR_PLACE_ROUNDROBIN;
+    cfg.parity_threads   = 1;
+    snprintf(cfg.drives[0].name, 64, "d0");
+    snprintf(cfg.drives[0].dir, PATH_MAX, "%s/", dir);
+    cfg.drive_count = 1;
+    snprintf(cfg.content_paths[0], PATH_MAX, "%s/content", dir);
+    cfg.content_count = 1;
+    char log[PATH_MAX + 16], bm[PATH_MAX + 16];
+    snprintf(log, sizeof(log), "%s/content.log", dir);
+    snprintf(bm, sizeof(bm), "%s/content.bitmap", dir);
+
+    state_init(&g_test_state, &cfg);
+    g_test_state.drives[0].pos_alloc.next_free = 100;
+    lr_journal *j = calloc(1, sizeof(*j));
+    ASSERT_INT_EQ(journal_init(j, &g_test_state, INTERVAL_MS, 1), 0);
+    g_test_state.journal = j;
+    ASSERT(journal_set_bitmap_path(j, bm) >= 0);
+    ASSERT_INT_EQ(journal_checkpoint(&g_test_state), 0);
+    ASSERT_INT_EQ(intent_open(&g_test_state, log), 0);
+
+    journal_mark_dirty_range(j, 10, 3);        /* logged, then saved */
+    ASSERT_INT_EQ(journal_checkpoint(&g_test_state), 0);
+    journal_mark_dirty_range(j, 11, 1);        /* dirty already: not logged */
+    journal_mark_dirty_range(j, 50, 2);        /* logged after the checkpoint */
+    ASSERT_INT_EQ(intent_sync(&g_test_state), 0);
+
+    /* "Crash": nothing more is saved. */
+    intent_close(&g_test_state, 0);
+    g_test_state.journal = NULL;
+    journal_done(j);                           /* never started: file kept */
+    free(j);
+    state_done(&g_test_state);
+
+    state_init(&g_test_state, &cfg);
+    ASSERT_INT_EQ(metadata_load(&g_test_state), 0);
+    lr_intent_recovery r;
+    ASSERT_INT_EQ(intent_recover(&g_test_state, log, &r), 0);
+    ASSERT_INT_EQ(r.found, 1);
+    ASSERT_INT_EQ(r.dirty, 1);
+    ASSERT_INT_EQ(g_test_state.recover_dirty_count, 1);
+    ASSERT_INT_EQ(g_test_state.recover_dirty[0].start, 50);
+    ASSERT_INT_EQ(g_test_state.recover_dirty[0].count, 2);
+
+    lr_journal j2;
+    ASSERT_INT_EQ(journal_init(&j2, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j2, bm), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j2, 9), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j2, 10), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j2, 12), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j2, 50), 0);  /* the log's, not the file's */
+    journal_done(&j2);
+    state_done(&g_test_state);
+
+    char cmd[PATH_MAX + 16];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+    ASSERT_INT_EQ(system(cmd), 0);
+}
+
 int main(void)
 {
     printf("test_journal\n");
@@ -345,6 +500,8 @@ int main(void)
     RUN(test_unstarted_journal);
     RUN(test_bitmap_load);
     RUN(test_bitmap_save);
+    RUN(test_bitmap_copies);
     RUN(test_scrub_slot);
+    RUN(test_checkpoint_and_log);
     REPORT();
 }

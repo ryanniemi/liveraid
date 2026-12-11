@@ -189,6 +189,55 @@ static void test_free_multiple_extents_sorted(void)
     alloc_done(&a);
 }
 
+/* alloc_take: growing a file in place. */
+static void test_take_at_high_water_mark(void)
+{
+    lr_pos_allocator a; alloc_init(&a);
+    ASSERT_INT_EQ(alloc_positions(&a, 10), 0);
+    ASSERT_INT_EQ(alloc_take(&a, 10, 5), 0);
+    ASSERT_INT_EQ(a.next_free, 15);
+    a.next_free = UINT32_MAX - 3;
+    ASSERT_INT_EQ(alloc_take(&a, UINT32_MAX - 3, 4), -1);   /* would overflow */
+    ASSERT_INT_EQ(a.next_free, UINT32_MAX - 3);
+    alloc_done(&a);
+}
+
+static void test_take_from_extent(void)
+{
+    lr_pos_allocator a; alloc_init(&a);
+    alloc_positions(&a, 100);
+    free_positions(&a, 10, 30);                 /* free [10,40) */
+    ASSERT_INT_EQ(alloc_take(&a, 10, 5), 0);    /* front: [15,40) left */
+    ASSERT_INT_EQ(a.ext_count, 1);
+    ASSERT_INT_EQ(a.extents[0].start, 15);
+    ASSERT_INT_EQ(alloc_take(&a, 35, 5), 0);    /* back: [15,35) left */
+    ASSERT_INT_EQ(a.extents[0].count, 20);
+    ASSERT_INT_EQ(alloc_take(&a, 20, 5), 0);    /* middle: [15,20) [25,35) */
+    ASSERT_INT_EQ(a.ext_count, 2);
+    ASSERT_INT_EQ(a.extents[0].start, 15);
+    ASSERT_INT_EQ(a.extents[0].count, 5);
+    ASSERT_INT_EQ(a.extents[1].start, 25);
+    ASSERT_INT_EQ(a.extents[1].count, 10);
+    ASSERT_INT_EQ(alloc_take(&a, 25, 10), 0);   /* a whole extent */
+    ASSERT_INT_EQ(a.ext_count, 1);
+    alloc_done(&a);
+}
+
+static void test_take_refused(void)
+{
+    lr_pos_allocator a; alloc_init(&a);
+    alloc_positions(&a, 100);
+    free_positions(&a, 10, 10);                 /* free [10,20) */
+    ASSERT_INT_EQ(alloc_take(&a, 5, 3), -1);    /* in use */
+    ASSERT_INT_EQ(alloc_take(&a, 15, 10), -1);  /* runs past the extent */
+    ASSERT_INT_EQ(alloc_take(&a, 50, 1), -1);   /* in use, after it */
+    ASSERT_INT_EQ(a.ext_count, 1);
+    ASSERT_INT_EQ(a.extents[0].start, 10);
+    ASSERT_INT_EQ(a.extents[0].count, 10);
+    ASSERT_INT_EQ(a.next_free, 100);
+    alloc_done(&a);
+}
+
 int main(void)
 {
     printf("test_alloc\n");
@@ -205,5 +254,8 @@ int main(void)
     RUN(test_alloc_first_fit_skips_small);
     RUN(test_alloc_falls_back_to_bump);
     RUN(test_free_multiple_extents_sorted);
+    RUN(test_take_at_high_water_mark);
+    RUN(test_take_from_extent);
+    RUN(test_take_refused);
     REPORT();
 }

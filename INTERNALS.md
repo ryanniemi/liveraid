@@ -22,8 +22,30 @@ When a file is created, a drive is chosen according to `placement_policy`:
 - **pfrd**: probabilistic weighted by free space; a drive with 2× the free space is 2× as likely to be chosen
 - **roundrobin**: cycle through drives in config order
 
+`state_pick_drive_except(s, skip)` considers only drives that are present,
+not mounted read-only, whose `statvfs` succeeds and that the caller has not
+already tried. Drives with less free space than `minfree` (at least one
+block) are left out unless all are, in which case the one with the most free
+space wins. `mostfree` and `pfrd` weigh free space as `free / (1 + writers)`,
+where `lr_drive.writers` counts the handles open for writing on the drive
+(kept by open, create and release under `state_lock`). `lr_create` and
+`lr_mkdir` try the next choice when the real `open`/`mkdir` fails with
+`EROFS`, `ENOSPC`, `EDQUOT`, `EACCES`, `EPERM`, `ENOENT` or `EIO`, and report
+the first such error once every drive has been tried.
+
 The file is stored entirely on that drive. Its real path is
-`<drive_dir>/<virtual_path>`.
+`<drive_dir>/<virtual_path>`. The real file is created with `O_EXCL`; an
+existing real file there is adopted (see [Adoption](#adoption)) rather than
+taken over as a new, empty file.
+
+Real files get the requested mode with the owner read and write bits added,
+backing directories the owner `rwx` bits (`real_file_mode`,
+`real_dir_mode`), so parity can always read them. The record keeps the mode
+that was asked for, and `getattr`/`readdirplus` report it (the kernel checks
+access against it: `default_permissions`). When the daemon runs as root, new
+files and directories are given to the caller (`fchown`/`lchown` from
+`fuse_get_context`). A backing directory made on another drive takes the
+owner and mode of the directory's record, or of its copy on another drive.
 
 ### Parity positions
 
@@ -52,15 +74,42 @@ the config and sets `drive_order_changed`, on which `parity_check_levels`
 takes every level out of use until it has been rewritten (see
 [Parity levels in use](#parity-levels-in-use)).
 
-A position index per drive (`state_rebuild_pos_index`, binary search in
-`state_find_file_at_pos`) maps a position to the file occupying it. Files
-with no blocks are left out: a truncated file keeps the start position it last
-had, which may now lie inside another file's range.
+A position index per drive (binary search in `state_find_file_at_pos`) maps
+a position to the file occupying it: a sorted array of the files that have
+blocks. It is built from the file list at load (`state_rebuild_pos_index`)
+and then kept up to date entry by entry: `state_index_update` after a file's
+range changes (a length change in place edits the entry; a move or a new
+range is a remove and a sorted insert), `state_index_remove` when a file
+gives its positions up. A create (no blocks yet) and a rename (same range)
+do not touch it. If memory runs out the drive's index is marked bad
+(`pos_index_bad`) and lookups scan the file list until a rebuild succeeds; a
+rebuild allocates the new array before freeing the old one. A file with no
+blocks has start 0, which means nothing.
 
 Each drive has its own sorted free-extent allocator. Positions are allocated
 first-fit from free extents, falling back to the per-drive `next_free`
 high-water mark. Freed ranges are merged with neighbors and persisted in the
 content file as `# drive_next_free:` and `# drive_free_extent:` header lines.
+
+A file grows (`file_grow_positions`, from write and truncate) in place when
+the positions right after its range are free: `alloc_take` takes them from
+the high-water mark or from a free extent, and only they need parity.
+Otherwise it moves: its range is freed, a new one allocated (it may reuse the
+old one), and both are marked dirty; if no range is left the old one is taken
+back and the call fails with nothing changed. A file can have at most
+2³² − 2 blocks (positions are 32-bit and `UINT32_MAX` is the failure value):
+`truncate` beyond that fails with `EFBIG` before the real file is touched;
+a growing truncate that finds no positions puts the real file back to its
+old size and fails with `ENOSPC`; a write past what the file's positions can
+cover is cut back to them (the real file too), returning a short count, or
+the error when nothing of it fits.
+
+`metadata_load` does not trust a record whose block count disagrees with its
+size, or whose range runs past position 2³² − 1: its stored range is marked
+suspect, the free extents are recomputed from the records
+(`state_rebuild_allocators`), and the file gets a new range, all of it
+dirty (`state_add_recover_dirty`; an offline rebuild treats these positions
+as stale). A file with no blocks never moves the high-water mark.
 
 Because files on different drives share a position namespace, multiple drives
 may have data at the same position K simultaneously. The parity file therefore
@@ -80,6 +129,7 @@ The following operations mark parity positions dirty:
 |-----------|------------------------|
 | `write` | Blocks touched by the write, plus any newly allocated blocks |
 | `truncate` (grow) | Newly allocated blocks |
+| `write` / `truncate` growth in place | Only the new blocks |
 | `write` / `truncate` growth that relocates the file | All blocks at the old positions (so parity there no longer includes the file) and all blocks at the new positions |
 | `truncate` (shrink) | Freed blocks (so they are zeroed in parity), and the new last block when the cut falls inside it (the bytes after the cut are now zeros) |
 | `open` or `create` with `O_TRUNC` on an existing file | All blocks the file occupied (the open empties the real file, so they are freed) |
@@ -91,27 +141,56 @@ recovery, a scrub's check of a mismatch) can see data that has changed without
 also seeing the dirty mark (see [Locks](#locks)).
 
 Dirty positions are recorded in a per-bit bitmap (one bit per position).
-A background worker thread wakes on a timer (default every 5 seconds, or
-sooner if `bitmap_interval` is shorter). On each wake-up it:
+`journal_mark_dirty_range` also appends a `dirty|START|COUNT` record to the
+intent log, under `bitmap_lock`, when the range sets a bit that was clear (a
+position already dirty is in the log since the last checkpoint, or in the
+bitmap file that checkpoint saved). A background worker thread wakes on a
+timer (default every 5 seconds, or sooner if `bitmap_interval` is shorter).
+On each wake-up it:
 
 1. runs the checkpoint if the save interval has elapsed (see
    [Checkpoint and crash recovery](#checkpoint-and-crash-recovery));
 2. syncs the intent log (`intent_sync`);
-3. atomically swaps out the current bitmap, replaces it with an empty one,
-   and drains the old one;
-4. writes a few positions of any parity level that is being rewritten in
+3. atomically swaps out the current bitmap (`swap_seq` counts the swaps),
+   keeps a copy of it (`unsynced`), and drains it;
+4. syncs the parity files (`parity_sync`: `fdatasync` of every open level);
+   only then are the batch's positions dropped from what a bitmap save
+   writes (`unsynced` is freed), the cycle recorded as done (`done_seq`),
+   and flush waiters woken;
+5. writes a few positions of any parity level that is being rewritten in
    full (`resync_step`, see [Parity levels in use](#parity-levels-in-use)),
    and goes round again without sleeping while that has more to do.
+
+While a batch is drained the worker keeps up its duties between positions
+(`worker_duties`): the checkpoint when it falls due, and the intent-log sync
+every `interval_ms`. With several drain threads the worker drains chunk 0
+itself and then waits for the others in one-second steps, doing the same. So
+a drain longer than `bitmap_interval` does not delay the save.
+
+A failed `fdatasync` means writes to that level since the last sync may be
+lost: every position of the batch is made stale on that level (the per-level
+record below; a position stale on every level already stays so).
 
 `journal_mark_dirty_range` does not signal the
 worker; drain is timer-driven so that dirty positions are still in the bitmap
 when the periodic save fires. Explicit flushes — `fsync` (`lr_fsync` →
-`journal_flush`) and unmount — wake the worker directly and block until the
-bitmap is empty. Closing a file does not flush: `lr_flush` is a no-op, so
-parity for a just-closed file becomes current at the next timer drain.
-A flush, scrub, repair or stop request made while the worker is busy sets
-`wake_pending`, which the worker checks before sleeping, so the request is
-handled at once instead of after the next timeout.
+`journal_flush`) and unmount — wake the worker directly. A flush waits for
+the end of the batch the next swap takes (`done_seq` ≥ the `swap_seq` at
+the call + 1): every position dirty at the call is in that batch or in the
+one being drained. It does not wait for positions dirtied after the call, so
+a steady writer elsewhere cannot hold it up. Closing a file does not flush:
+`lr_flush` is a no-op, so parity for a just-closed file becomes current at
+the next timer drain. A flush, scrub, repair or stop request made while the
+worker is busy sets `wake_pending`, which the worker checks before sleeping,
+so the request is handled at once instead of after the next timeout.
+
+If memory runs out recording a dirty position (`bm_set` cannot grow a
+bitmap), nothing says where it is: `journal_lost` clears `parity_valid` at
+once, so recovery uses no level, and the worker restarts the resync of every
+level from position 0 and saves the content file. If there is no memory for
+the scratch blocks at start the worker says so, and every batch becomes
+stale; if there is none for the batch copy the batch is put back and a
+waiting flush keeps waiting.
 
 If `parity_threads` is 1 (default), dirty positions are processed serially.
 If `parity_threads` is greater than 1, the dirty positions are collected into
@@ -136,15 +215,27 @@ bitmap on disk for the next mount.
 position (zero-filling when no file covers that position), calls
 `ec_encode_data(block_size, nd, np, gftbls, data, parity)` using the
 precomputed Cauchy GF tables, and writes the resulting parity blocks to every
-parity file that is open, whether or not the level is currently in use. The
+parity file that is open, whether or not the level is currently in use.
+
+`read_data_block` reads only the bytes the record says the block holds (the
+last block of a file stops at its recorded size, the rest is zeros), so
+parity describes what a rebuild writes back even when the real file has
+more. A block that `lseek(SEEK_DATA)` shows to be all hole is zeros without
+being read. `parity_write_block` keeps a block of zeros as a hole: it punches
+the first `block_size - 1` bytes (`FALLOC_FL_PUNCH_HOLE | KEEP_SIZE`) and
+writes the last byte, which keeps the block inside the file (a block past the
+end reads as never written); where punching is not supported the zeros are
+written. The
 caller must hold `state_lock` for reading. It returns -1 only when the data
 could not be read (nothing is written then); parity files whose write failed
 are reported per level through `failed_levels`.
 
-On unmount `journal_flush` kicks the worker and blocks until both the bitmap
-is empty **and** the worker has finished writing the batch it is currently
-processing. Parity is therefore consistent with the data at rest after a
-clean unmount, except at positions the drain could not update (below).
+On unmount `journal_flush` kicks the worker and blocks until the batch that
+holds the last dirty positions has been written and synced. Parity is
+therefore consistent with the data at rest after a clean unmount, except at
+positions the drain could not update (below); those make the process exit
+with status 2 (`LR_EXIT_DEGRADED`), as do a parked level and a content file
+that could not be saved.
 
 #### Stale positions
 
@@ -159,8 +250,12 @@ update succeeds. Bits left over move to a second bitmap, `stale`:
 
 - `journal_flush` waits for the attempt, not for success, so `fsync` and
   unmount do not block on a missing drive.
-- Stale positions are retried every 60 s (`LR_STALE_RETRY_S`), and at once
-  when a live rebuild finishes (`journal_retry_stale`).
+- Stale positions are retried after 60 s (`LR_STALE_RETRY_S`); a retry that
+  leaves at least as many stale doubles the wait, up to an hour
+  (`LR_STALE_RETRY_MAX_S`), and one that gets some done resets it. They are
+  retried at once when a live rebuild finishes (`journal_retry_stale`), when
+  a missing drive comes back, and when a full parity volume has room again.
+  A timed retry is not started while an `fsync` is waiting.
 - They are saved with the dirty bitmap, including at unmount, and loaded as
   dirty positions by the next mount.
 - `journal_stale_levels(pos)` returns `JOURNAL_ALL_LEVELS` for a position
@@ -168,7 +263,7 @@ update succeeds. Bits left over move to a second bitmap, `stale`:
   is the yes/no form. `parity_recover_block` returns `LR_RECOVER_STALE` for
   such a position instead of decoding with parity that no longer matches the
   surviving data.
-- The count is logged when it changes (`journal: parity is stale at N
+- The count is logged when it changes (`journal: WARNING: parity is stale at N
   position(s)…`, `journal: parity is current again at all positions`).
 
 A parity *write* that fails is a different case: the data was read, and the
@@ -181,6 +276,13 @@ is *parked* (`park_failing_levels`): its bit is cleared from `parity_valid`,
 its per-position record is dropped, the reason (`errno`) is logged, and it is
 rewritten in full at the next mount. This is what a full parity volume or a
 parity file past the filesystem's size limit looks like.
+
+A write that fails with `ENOSPC` or `EDQUOT` also sets `ph->nospace`. While
+it is set `file_grow_positions` refuses (`ENOSPC`), so no file takes on data
+that parity cannot cover; overwrites within a file's positions go on. The
+worker checks every 60 s (`parity_has_space`: `fstatvfs` of each open level,
+at least 64 MiB plus 16 blocks free) and, once every volume has room, clears
+the flag and retries the stale positions.
 
 `fsync` does not mark the file's own positions dirty (writes already have):
 recomputing parity that is current gains nothing, and while a drive is
@@ -243,11 +345,22 @@ write zeros over parity that still describes the files on the drives.
 | `write_lock` | `lr_write2`, from before `pwrite` until the dirty mark | read recovery (`recover_range`), live rebuild of one file, scrub's re-check of a mismatch |
 | `state_lock` | lookups, drain, recovery, saves | anything that changes the file table |
 
-Order: `parity_lock` → `write_lock` → `state_lock`. `parity_lock` and
-`write_lock` are created with writer preference
-(`PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP`), since their exclusive
-holders are rare and their shared holders constant; neither is ever taken
-recursively.
+Order: `parity_lock` → `write_lock` → `state_lock`, then the journal's
+`bitmap_lock`, then the intent log's lock. A checkpoint takes the content
+save lock (`metadata_save_lock`) and the journal's `save_lock` before
+`state_lock`; nothing takes them while holding `state_lock`.
+
+All three rwlocks are created with writer preference
+(`PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP`). Their shared holders are
+constant (drain threads take `state_lock` per position with no gap between
+holds; writers take `write_lock`), and with the default, which lets new
+shared holders in ahead of a waiting exclusive one, an exclusive holder (a
+scrub, a recovery, every create, write and rename for `state_lock`) would
+wait out a whole parallel drain. With writer preference a thread that takes
+one of them shared a second time deadlocks behind a waiting writer, so none
+is ever taken recursively: functions that take `state_lock` themselves
+(`metadata_save`, `journal_checkpoint`, `drive_mkdirs`, `drive_restore_dirs`,
+`import_untracked`, `parity_scrub`) are called with it not held.
 
 What each excludes:
 
@@ -281,24 +394,35 @@ Three files describe the array between clean shutdowns: the content file
 (the namespace as of the last save), the bitmap file (positions whose parity
 was out of date at that save), and the intent log (namespace changes since).
 
-**Checkpoint.** `journal_checkpoint`, holding `state_lock` for reading so
-that no namespace change falls between the steps:
+**Checkpoint.** `journal_checkpoint(s)` takes a snapshot under locks and
+writes it with none held:
 
-1. `journal_bitmap_save` writes dirty ∪ in-flight ∪ stale positions to
-   `<first_content_path>.bitmap` (temp file, `fsync`, rename), or removes the
-   file when there are none;
-2. `metadata_save` writes the content file to every path, with
-   `generation` incremented;
-3. `intent_reset` cuts the log back to a header carrying the new generation.
+1. Under the content save lock and the journal's `save_lock` (one checkpoint
+   and one bitmap write at a time), then `state_lock` for reading (no
+   namespace change) and `bitmap_lock` (no change to the dirty set):
+   `metadata_build` renders the content file with `generation` incremented;
+   `bitmap_snapshot` copies dirty ∪ unsynced batch ∪ stale positions; and
+   `intent_mark` appends `gen|N` to the intent log, remembering the offset
+   after it.
+2. With `state_lock` and `bitmap_lock` released, the bitmap copies are
+   written to `<content_path>.bitmap` beside every content path (temp file,
+   `fsync`, rename, directory `fsync`), an empty bitmap when there are none;
+   at least one copy must be written.
+3. `metadata_write` writes the content file to every path.
+4. `intent_compact` rewrites the log to hold a header for generation N and
+   what follows the marker (temp file, `fsync`, rename). The records after
+   the marker are copied without the lock, then whatever was appended
+   meanwhile with appends held off for the switch; the directory is synced
+   by the next `intent_sync`, before it reports anything durable (until
+   then a crash may bring back the old file, which holds everything the new
+   one does).
 
 A failure stops the sequence: if the bitmap cannot be written the content
 file is not replaced, and if the content file cannot be written the log is
-not cut. It runs before the filesystem is first served, every
-`bitmap_interval` seconds (default 300, down to 1; the worker wakes at
-`min(5 s, bitmap_interval)`), and first thing at unmount. The periodic one
-runs at the start of a worker cycle, before the swap, so the saved bitmap
-holds the positions about to be drained; a drain longer than the interval
-delays the next one.
+not cut (it then holds the marker, which recovery reads past). Writes on the
+mount wait for none of the disk writes. It runs before the filesystem is
+first served, every `bitmap_interval` seconds (default 300, down to 1), also
+in the middle of a long drain (above), and first thing at unmount.
 
 **Intent log** (`src/intent.c`). Every operation that changes the namespace
 appends a record to `<first_content_path>.log` while it still holds
@@ -311,20 +435,32 @@ relocates, on truncate, chmod, chown, utimens, on `fsync`, and on release of
 a handle that was open for writing. Each line ends in the CRC-32 of the
 record. The header names the content-file generation the records follow.
 
+Two more kinds of record are not changes to the namespace:
+`dirty|START|COUNT` (parity at those positions may not match the data; see
+the journal above) and `gen|N` (the marker a checkpoint appends; records
+after it follow content generation N).
+
 Appends are not synced one at a time. `lr_fsync` syncs the log after
 `fdatasync` on the file, `lr_fsyncdir` syncs the backing directories and the
-log, and the worker syncs it every cycle. A failed append or sync is
-remembered (`failed`) and makes `fsync` return `EIO` until the next
-checkpoint.
+log, and the worker syncs it every cycle and every `interval_ms` during a
+drain. `intent_sync` counts records (`appended`, `synced`): it returns once
+every record appended before the call is on disk, syncing (on a duplicate
+descriptor, outside the lock) unless a sync that covered them has finished.
+A failed append or sync is remembered (`failed`) and makes `fsync` return
+`EIO` until a checkpoint whose marker was written after the last failure.
 
 **At mount** (`intent_recover`, after `metadata_load`). No log: the last
 shutdown was clean. A log:
 
-1. If its generation equals the loaded content file's, its records are
-   applied in order, stopping at the first line that is incomplete or fails
-   its CRC. If it is older (the content file was saved but the log not yet
-   cut) it is ignored. If it is newer than every usable content copy, a
-   warning is printed and it is not applied.
+1. The records that follow the loaded content file are applied in order:
+   those after the header when its generation is the content file's, or
+   after the `gen|N` marker whose N is (the content file was saved but the
+   log not cut), and everything after that point, across later markers (a
+   checkpoint whose content file did not reach the disk). Replay stops at
+   the first line that is incomplete or fails its CRC. A log with no such
+   point is older than the content file and is not applied. A log whose
+   header is newer than every usable content copy is not applied either,
+   with a warning.
 2. `reconcile_sizes`: each file's recorded size is compared with `lstat` of
    its real file; the real size wins (a file whose real file cannot be seen
    keeps its record). This covers appends that were never logged because the
@@ -333,22 +469,30 @@ shutdown was clean. A log:
    records, so positions are neither leaked nor handed out twice whatever the
    log held; files that grew are given positions.
 4. Every position touched by steps 1–3 (old and new ranges of anything
-   created, removed, resized or moved) is collected in `recover_dirty`, and
-   `main` marks them dirty along with the saved bitmap.
+   created, removed, resized or moved), and every position a `dirty` record
+   names, is collected in `recover_dirty`, and `main` marks them dirty along
+   with the saved bitmap.
 
 Then a checkpoint is taken and a fresh log opened before serving.
 
-**What is not covered.** A block overwritten in place dirties its position
-only in memory. If the process dies before the next bitmap save, that
-position's parity is out of date with nothing on disk to say so. The mount
-after an unclean shutdown says this and asks for a repair; it does not run
-one itself.
+**What is not covered.** Log appends reach the kernel at once but the disk
+only at the next sync (every few seconds). A daemon that dies leaves them in
+the page cache, so they survive; a machine that goes down can lose the last
+few seconds of them. A block written in those seconds whose data the
+backing filesystem had already written out then has parity out of date with
+nothing on disk to say so. The mount after an unclean shutdown suggests a
+repair for that case; it does not run one itself.
 
-The bitmap file is binary: `LRBM` magic, word count, `uint64` array in host
-byte order. It is not portable across machines of different endianness. A
-file with a bad magic, a word count that does not match its size, or a short
-read is unusable: `journal_bitmap_load` returns -1 and every level is taken
-out of use and rewritten.
+The bitmap file is binary: `LRBM` magic, `uint32` word count, `uint64`
+array, and a CRC-32 of everything before it, all in host byte order. It is
+not portable across machines of different endianness. The file is never
+removed, so its absence says something: `journal_set_bitmap_paths` loads the
+union of the copies that are there and returns 0; 1 when there is no copy at
+all; -1 when a copy has a bad magic, a word count that does not match its
+size, a failed checksum, or a short read. For -1, and for 1 on an array that
+holds data, every level is taken out of use and rewritten. Loaded bits at or
+above the highest `next_free` of any drive are dropped (`journal_clip`):
+nothing is allocated there.
 
 ### Instance lock and shutdown
 
@@ -409,10 +553,10 @@ printed to stderr:
 scrub: 4096 positions checked, 0 parity mismatches, 0 read errors
 ```
 
-A filesystem mounted in the background has its stderr redirected to
-`/dev/null`, so the signal still runs the scrub but the result line is lost;
-use the control socket (`scrub`, `scrub repair`), which returns the result to
-the caller.
+A filesystem mounted in the background has its stderr sent to syslog (see
+[Messages](#messages)), so the result line is found there; the control
+socket (`scrub`, `scrub repair`) returns it to the caller. The worker sees a
+signal's request at its next wake-up, up to 5 s later.
 
 **Repair** (`SIGUSR2`) does the same walk but overwrites any mismatched parity
 blocks with the correct values:
@@ -425,9 +569,12 @@ kill -USR2 $(pidof liveraid)
 repair: 4096 positions checked, 12 mismatches, 12 fixed, 0 read errors
 ```
 
-Use repair after an unclean shutdown, to fix positions overwritten in place
-after the last bitmap save. A new or replaced parity level does not need one:
-it is written by the resync (see [Parity levels in use](#parity-levels-in-use)).
+Use repair after the machine went down uncleanly (power, kernel crash), to
+fix positions whose log records did not reach the disk. A daemon crash does
+not need one: the log names every position that was behind. A new or
+replaced parity level does not need one either: it is written by the resync
+(see [Parity levels in use](#parity-levels-in-use)). The parity a repair
+rewrote is synced before it reports.
 
 **Implementation note:** `parity_scrub` holds `parity_lock` exclusively for
 one position at a time, and `state_lock` for reading while it reads the data
@@ -452,9 +599,27 @@ Socket response: `done CHECKED MISMATCHES errors=N` (scrub) or
 `done CHECKED MISMATCHES fixed=N errors=N` (repair).
 
 Other socket commands: `rebuild DRIVE` and `rebuild-overwrite DRIVE` (what
-`liveraid rebuild -d DRIVE` and `… -o` send). One command per connection. A
-connection that sends nothing is dropped after 10 s, and one whose reader
-stops reading after 30 s; a client that goes away ends the command it started.
+`liveraid rebuild -d DRIVE` and `… -o` send), `import [DIR]` (see
+[Adoption](#adoption)), which answers `done FILES SYMLINKS skipped=N`, and
+`status`, which answers one line of `KEY=VALUE` pairs from `journal_status`,
+`parity_valid` and the drive table (`levels valid parked resync dirty stale
+retry_in absent parity_full`; see the README). One command per connection,
+one connection at a time. A connection that sends nothing is dropped after
+10 s, and one whose reader stops reading after 30 s; a client that goes away
+ends the command it started.
+
+### Messages
+
+Messages are written to stderr with `fprintf`. In `lr_init`, once libfuse has
+forked into the background, `lr_log_to_syslog` (`src/log.c`) checks whether
+stderr is `/dev/null`; if so it opens syslog (`LOG_DAEMON`, ident
+`liveraid`), makes a pipe, starts a thread that reads lines from it and
+passes each to `syslog` (`LOG_ERR` for lines with `ERROR`, `LOG_WARNING` for
+`WARNING`/`warning`, `LOG_NOTICE` otherwise), and puts the pipe's write end
+on fd 2. The write end is non-blocking: when syslog does not keep up a
+message is dropped rather than a filesystem thread blocked. `lr_log_finish`,
+at the end of `main`, closes fd 2 and joins the thread, so the last messages
+of a shutdown get out.
 
 ### Read recovery
 
@@ -497,6 +662,103 @@ bitmap file) are refused. Positions overwritten in place after the last
 bitmap save before a crash are not known: run a repair (`kill -USR2`) after
 an unclean shutdown before relying on recovery.
 
+### Drive identity
+
+`src/drive.c`. The array ID (32 hex digits from `/dev/urandom`) is generated
+at the first mount and stored as `# array_id:` in the content file. Each data
+drive's root holds `.liveraid-drive`:
+
+```
+liveraid drive
+array: 0123456789abcdef0123456789abcdef
+name: d1
+```
+
+written through a temp file, `fsync`, rename and directory `fsync`.
+`drive_check_all` runs at mount after the content file and intent log are
+loaded, and in an offline rebuild. For each drive it sets `lr_drive.absent`
+(read and written with `__atomic`; `state_drive_absent`) when the directory
+is missing, the marker cannot be read, or there is no marker but the drive
+has file records; writes the marker for a drive with no marker and no files;
+and fails (refusing the mount) on another drive's marker, another array's, or
+a file that is not a marker.
+
+An absent drive is never touched: `state_pick_drive` skips it (and
+`drive_usable` marks a drive absent the moment its marker is gone, checked
+with one `lstat` per drive per placement); `lr_open` does not open its real
+files (a read-only open goes to parity, any other fails with `EROFS`);
+unlink, rename, truncate, chmod, chown and utimens of its files, and the
+rename of a directory holding any, fail with `EROFS`;
+`lr_getattr` reports the stored attributes; `read_data_block` fails for it,
+so parity treats its blocks as missing; `readdir` and the directory branches
+of `lr_getattr` skip it; and `mkdirs_p` never creates a drive root. Every
+`LR_STALE_RETRY_S` (60 s) the worker calls `drive_recheck_absent`, which
+takes back each absent drive whose marker is right again, and retries the
+stale positions at once if any came back. A live rebuild does the same when
+it ends.
+
+`drive_prepare_rebuild` runs before a rebuild writes: marker OK goes ahead;
+another marker, or an unreadable one, is refused; no marker requires the
+directory to exist and to be a mount root (`st_dev` differs from its parent's)
+unless `-i` / `init` was given, and the marker is then written. Rebuilt files
+go through `drive_open_temp` (`mkostemp` of `.lr-rebuild.XXXXXX` in the
+target directory) and directories through `drive_mkdirs`, which never creates
+the drive root and gives each directory it makes the mode and owner of its
+record. `drive_restore_dirs` then makes every directory record that has no
+backing directory on any present drive (its only copy was on the drive being
+rebuilt), with its recorded mtime.
+
+**Reserved names.** `drive_compute_reserved` (at mount, after the markers)
+turns each content path with its `.tmp`, `.bitmap`, `.bitmap.tmp`, `.ctrl`,
+`.lock` and `.log` siblings, and each parity path, into a virtual path when
+it lies inside a data directory (comparing `realpath` of the parent
+directories), and adds `/.liveraid-drive` and `/.liveraid-drive.tmp`.
+`drive_is_reserved` is checked by create, mkdir, symlink and the rename
+target (`EPERM`), and by adoption.
+
+### Adoption
+
+`src/import.c`. `import_untracked(s, mask, subtree, live, &result)` walks
+the subtree on each drive in `mask` that is present, staying on the drive's
+filesystem (`st_dev`). For every regular file whose path is free
+(`import_path_free`: no file, symlink or directory record at it and no file
+or symlink record above it) `import_adopt_file` builds a record from
+`lstat`, allocates `blocks_for_size` positions on that drive, marks them
+dirty, adds the owner read and write bits to the real file if it lacks
+them, and logs it. A real symlink becomes a symlink record and is unlinked.
+Reserved names, `.fuse_hidden*`, other file types and names taken by a file
+on another drive are skipped (counted, and logged for a conflict).
+`.lr-rebuild.*` files are removed when `live` is 0 (at mount nothing can be
+writing them) and left alone otherwise. With `live` set each adoption takes
+`state_lock` for writing and re-checks the entry under it.
+
+Callers: `main` before the first checkpoint, on every drive after an
+unclean shutdown and on drives `drive_check_all` has just initialised;
+`lr_create`, whose exclusive `open` of the real file failing with `EEXIST`
+means a stray, adopted on the spot and then opened as an existing file
+(`EEXIST` for an `O_EXCL` caller); `lr_rmdir`, when a backing directory of a
+directory with no records under it is not empty (the subtree is adopted and
+`ENOTEMPTY` returned); and the `import` control command.
+
+**Parity file header.** Block `pos` of a level is at `LR_PARITY_HDR` (4096)
+`+ pos × block_size`. The header is text padded with zero bytes:
+
+```
+liveraid parity
+version: 1
+array: 0123456789abcdef0123456789abcdef
+level: 1
+blocksize: 262144
+```
+
+`parity_open` writes it into an empty file (or one holding nothing past a
+header), and otherwise refuses with `LR_PARITY_REFUSE` on another version,
+array, level or block size, or a file without the magic line. It also
+refuses two levels that are one file (`st_dev`/`st_ino`), and takes
+`flock(LOCK_EX | LOCK_NB)` on each file for the life of the handle, so a
+second array naming the same file is refused. Group and other access is
+removed (`fchmod`). `parity_level_size` reports the size less the header.
+
 ### Drive failure handling
 
 When a drive is physically missing or returns errors, LiveRAID degrades
@@ -523,12 +785,20 @@ lost, since the old parity describes data that has been overwritten, and the
 new data is unprotected until the drive is back and the position is retried.
 Positions nobody changes stay recoverable.
 
-**Write access:** Opening a file on a dead drive for writing fails with the
-underlying error (`ENOENT` when its real file is gone), as do `truncate`,
-`chmod`, `chown`, `utimens`, `rename` and `setxattr`; the file must be rebuilt
-before it can be changed. `unlink` works (the record is dropped and its
-positions marked dirty) unless the file is open: libfuse then renames it to a
-hidden name first, and that rename fails.
+**Write access:** On a drive that is absent (see [Drive identity](#drive-identity))
+opening a file for writing, `truncate`, `chmod`, `chown`, `utimens`, `unlink`
+and `rename` fail with `EROFS`, as does renaming a directory that holds a
+file on it: the real file is out of reach, and a record dropped or renamed
+now would disagree with it when the drive returns. On a drive that is present
+but has lost a real file, writes fail with the underlying error (`ENOENT`)
+and `unlink` drops the record. `unlink` removes the real file first, under
+`state_lock`; if that fails (other than `ENOENT`) the error is returned and
+the record stays.
+
+A read-only handle opened while its real file could not be opened (`fd` -1)
+tries to open it again at each read and keeps the descriptor once it can
+(`__atomic` compare-and-swap on `fh->fd`), so a file that has been rebuilt
+or whose drive has returned is read directly rather than decoded.
 
 **Directory rename:** `lr_rename` on a directory renames the backing
 directory on every drive that has one, creating the destination's parents
@@ -580,6 +850,7 @@ checkpoint (see [Checkpoint and crash recovery](#checkpoint-and-crash-recovery))
 # liveraid content
 # version: 1
 # generation: 42
+# array_id: 0123456789abcdef0123456789abcdef
 # blocksize: 262144
 # parity_levels: 2
 # parity_valid: 1 2
@@ -600,6 +871,7 @@ Header lines (before `file|`, `dir|`, and `symlink|` records):
 - `# generation: N` — incremented by every save. Among several copies the
   highest generation that passes its checksum is the one loaded, and the
   intent log names the generation its records follow.
+- `# array_id: HEX` — the array's ID (see [Drive identity](#drive-identity)).
 - `# blocksize: BYTES` — must equal the configured block size; a mismatch
   refuses the mount (every position would mean a different byte range).
 - `# parity_levels: N`, `# parity_valid: L …` — see
@@ -626,9 +898,15 @@ Symlink fields: `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID`
 - Directory records are written for directories that have been explicitly created
   (`mkdir`) or had a metadata operation applied (`chmod`, `chown`, `utimens`).
   `getattr` answers from the record: mode, owner and the stored mtime, which
-  changes only with `utimens`; atime and ctime are zero. A directory without a
-  record reports the `lstat` of the first backing directory found, or mode
-  `0755` and zero times when no drive has one.
+  `utimens` sets and which moves to the current time when an entry is
+  created, removed or renamed in the directory (`touch_parent`; not logged);
+  atime and ctime equal it. A record makes the directory exist on its own
+  (`is_any_dir`, `readdir`), even with no backing directory on any present
+  drive, and so does a symlink or directory record below it. A directory
+  without a record reports the `lstat` of the first backing directory found
+  on a drive that is not missing, or mode `0755`, the daemon's uid/gid and
+  zero times when there is none (the kernel checks access against this:
+  `default_permissions`).
 - Symlink records carry no drive or parity fields; `getattr` always reports
   `S_IFLNK | 0777` with `st_size` equal to `strlen(target)`.
 - A record with missing fields is skipped on load. A file record that names a
@@ -670,23 +948,33 @@ liveraid/
 │   ├── test_metadata.c # metadata_load/save: roundtrip, short records, allocator state,
 │   │                   # name escaping, long records; damaged and stale copies,
 │   │                   # failed saves, blocksize/drive checks, parity-level headers
-│   ├── test_config.c   # config_load: valid configs, error paths, defaults
+│   ├── test_config.c   # config_load: valid configs, error paths, defaults;
+│   │                   # absolute paths, drive names, repeats and collisions
 │   ├── test_journal.c  # journal worker: flush drains; requests are not lost while busy;
 │   │                   # drain chunk split; journal whose worker never started;
-│   │                   # bitmap file load/save; one scrub at a time
+│   │                   # bitmap file load/save, checksum, copies, clipping;
+│   │                   # one scrub at a time
 │   ├── test_parity.c   # encoding matrix; update/recover on real files; unreadable
 │   │                   # blocks; added drive; stale positions; per-level failure,
-│   │                   # parking and resync; level checks at open; scrub scope
+│   │                   # parking and resync; level checks at open; parity file
+│   │                   # header, lock and mode; scrub scope
 │   ├── test_lock.c     # instance lock: exclusive; waits for a stopping holder;
 │   │                   # grace period for a holder that is exiting
 │   ├── test_intent.c   # intent log: replay, torn tail, generation mismatch,
 │   │                   # size reconciliation, allocator rebuild
 │   └── integration.sh  # live FUSE tests (see AGENTS.md)
 └── src/
-    ├── main.c          # Entry point: arg parse, rebuild dispatch, instance lock,
-    │                   # load + intent recovery + parity level check + first
-    │                   # checkpoint, signal handlers, fuse_main
-    │                   # (threads are started later, by lr_init in fuse_ops.c)
+    ├── main.c          # Entry point: arg parse (help, mountpoint, FUSE defaults),
+    │                   # mountpoint checks, umask/rlimit, rebuild dispatch,
+    │                   # instance lock, load + intent recovery + drive markers +
+    │                   # parity level check + first checkpoint, signal
+    │                   # handlers, fuse_main (threads are started later, by
+    │                   # lr_init in fuse_ops.c)
+    ├── drive.h/c       # Array ID, drive markers, missing (absent) drives,
+    │                   # rebuild target checks and temp files, directory
+    │                   # restore, reserved names
+    ├── import.h/c      # Adoption of files and symlinks on the drives that the
+    │                   # content file does not know
     ├── lock.h/c        # Instance lock on <content>.lock (flock; running/stopping)
     ├── intent.h/c      # Intent log <content>.log: append, sync, reset, recovery
     ├── config.h/c      # INI-style config parser
@@ -723,14 +1011,18 @@ liveraid/
     │                   # parity_update_position, parity_recover_block
     │                   # (multi-drive, any usable levels), parity_scrub
     ├── journal.h/c     # Dirty-position bitmap + background worker thread
-    │                   # (parity drain, checkpoint, stale and per-level stale
-    │                   # positions, resync of levels not in use, scrub thread)
+    │                   # (parity drain and sync, checkpoint, flush by batch
+    │                   # sequence, stale and per-level stale positions with
+    │                   # retry backoff, resync of levels not in use, scrub
+    │                   # thread, status)
+    ├── log.h/c         # stderr to syslog for a background mount
     ├── rebuild.h/c     # Drive rebuild from parity
     │                   # (try_live_rebuild via ctrl socket; offline fallback
-    │                   # under the instance lock; -o to replace present files)
+    │                   # under the instance lock; -o to replace present files;
+    │                   # -i to write into an unmarked plain directory)
     └── ctrl.h/c        # Unix domain socket control server
                         # (live rebuild with re-check before rename, scrub,
-                        # repair; timeouts; stops at unmount)
+                        # repair, import, status; timeouts; stops at unmount)
 ```
 
 Runtime dependencies: `libfuse3`, `libisal`. No external source trees required.

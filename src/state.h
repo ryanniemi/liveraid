@@ -28,6 +28,13 @@ typedef struct lr_drive {
     unsigned         idx;              /* index in state.drives[] */
     uint32_t         rr_seq;           /* round-robin counter */
     lr_pos_allocator pos_alloc;        /* per-drive parity position allocator */
+    int              absent;           /* treated as missing: no marker, or its
+                                        * directory is gone (see drive.h); read
+                                        * and written with __atomic */
+    unsigned         writers;          /* handles open for writing on files of
+                                        * this drive (placement spreads new
+                                        * files away from busy drives);
+                                        * guarded by state_lock (write) */
 } lr_drive;
 
 /*--------------------------------------------------------------------
@@ -131,6 +138,17 @@ typedef struct lr_state {
      * parity it has just checked.  Taken before state_lock. */
     pthread_rwlock_t  write_lock;
 
+    /* Random ID of the array, in the content file, the drive markers and
+     * the parity file headers (see drive.h).  Empty until known. */
+    char              array_id[33];
+    int               markers_checked;  /* drive_check_all has run */
+
+    /* Virtual paths at which a data directory holds one of liveraid's own
+     * files (content, bitmap, socket, lock, log, parity, marker): never
+     * created, renamed onto or imported (drive_compute_reserved). */
+    char            **reserved;
+    unsigned          nreserved;
+
     /* Content-file generation: one more with every save.  The loader takes
      * the valid copy with the highest generation. */
     uint64_t          generation;
@@ -149,9 +167,15 @@ typedef struct lr_state {
      * recomputed. */
     int               drive_order_changed;
 
-    /* Per-drive sorted position index for parity worker lookup */
+    /* Per-drive sorted position index for parity worker lookup: the files
+     * that have blocks, by pos_start.  Kept up to date by
+     * state_index_update / state_index_remove; pos_index_bad[d] says it
+     * could not be (memory ran out) and lookups scan file_list instead
+     * until a rebuild succeeds. */
     lr_pos_entry     *pos_index[LR_DRIVE_MAX];
     uint32_t          pos_index_count[LR_DRIVE_MAX];
+    uint32_t          pos_index_cap[LR_DRIVE_MAX];
+    unsigned char     pos_index_bad[LR_DRIVE_MAX];
 
     /* Round-robin drive selection counter */
     unsigned          rr_next;
@@ -182,6 +206,12 @@ typedef struct lr_state {
 } lr_state;
 
 extern lr_state *g_state;
+
+/* Is drive d treated as missing?  See drive.h. */
+static inline int state_drive_absent(const lr_state *s, unsigned d)
+{
+    return __atomic_load_n(&s->drives[d].absent, __ATOMIC_RELAXED);
+}
 
 /*--------------------------------------------------------------------
  * Lifecycle
@@ -220,8 +250,16 @@ lr_symlink *state_remove_symlink(lr_state *s, const char *vpath);
 
 /*--------------------------------------------------------------------
  * Drive selection for new files
+ *
+ * Only drives that are present (drive_usable) and writable are chosen;
+ * drives with less free space than cfg.min_free_bytes only when every
+ * drive has less, and then the one with the most.  Returns UINT32_MAX when
+ * no drive can take a file.  Caller holds state_lock for writing.
  *------------------------------------------------------------------*/
 unsigned state_pick_drive(lr_state *s);
+
+/* The same, leaving out the drives with skip[d] set (already tried). */
+unsigned state_pick_drive_except(lr_state *s, const unsigned char *skip);
 
 /*--------------------------------------------------------------------
  * Block-count helper
@@ -232,10 +270,38 @@ static inline uint32_t blocks_for_size(uint64_t size, uint32_t block_size)
     return (uint32_t)(size / block_size + (size % block_size != 0));
 }
 
+/* The same, without the cast: a file may need more blocks than a drive has
+ * positions (2^32 - 1), and that has to be noticed, not wrapped. */
+static inline uint64_t blocks_for_size64(uint64_t size, uint32_t block_size)
+{
+    return size / block_size + (size % block_size != 0);
+}
+
+/* The most blocks a file can have: positions are 32-bit, and UINT32_MAX is
+ * the allocator's failure value. */
+#define LR_MAX_FILE_BLOCKS (UINT32_MAX - 1u)
+
 /*--------------------------------------------------------------------
- * Position index (rebuild after mutations)
+ * Position index
  *------------------------------------------------------------------*/
+/* Build drive_idx's index from file_list (at load, and to recover from a
+ * failed update). */
 void state_rebuild_pos_index(lr_state *s, unsigned drive_idx);
+
+/* f's positions changed from (old_start, old_count) to its current ones (its
+ * drive is unchanged): move its entry.  Nothing to do when the range is the
+ * same, or both are empty.  Caller holds state_lock for writing. */
+void state_index_update(lr_state *s, lr_file *f, uint32_t old_start,
+                        uint32_t old_count);
+
+/* f is leaving the file table (or giving up its positions): remove its
+ * entry, for its current range.  Caller holds state_lock for writing. */
+void state_index_remove(lr_state *s, lr_file *f);
+
+/* Positions found suspect while loading (before the journal exists): kept
+ * in recover_dirty, and marked dirty once the journal is set up.  Returns
+ * 0, or -1 when out of memory. */
+int  state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count);
 
 /* Binary search: find file on drive_idx that has data at position pos. */
 lr_file *state_find_file_at_pos(lr_state *s, unsigned drive_idx, uint32_t pos);

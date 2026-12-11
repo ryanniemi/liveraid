@@ -104,3 +104,65 @@ void free_positions(lr_pos_allocator *a, uint32_t start, uint32_t count)
         }
     }
 }
+
+int alloc_take(lr_pos_allocator *a, uint32_t start, uint32_t count)
+{
+    if (count == 0)
+        return 0;
+    if (count > UINT32_MAX - start)
+        return -1;
+
+    if (start == a->next_free) {
+        if (count > UINT32_MAX - a->next_free)   /* as alloc_positions */
+            return -1;
+        a->next_free += count;
+        return 0;
+    }
+
+    /* The extent holding start, if any: the last one starting at or
+     * before it. */
+    uint32_t lo = 0, hi = a->ext_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (a->extents[mid].start <= start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0)
+        return -1;
+    lr_extent *e  = &a->extents[lo - 1];
+    uint64_t  end = (uint64_t)e->start + e->count;
+    if ((uint64_t)start + count > end)
+        return -1;
+
+    if (start == e->start) {                    /* from the front */
+        e->start += count;
+        e->count -= count;
+        if (e->count == 0) {
+            uint32_t i = lo - 1;
+            memmove(&a->extents[i], &a->extents[i + 1],
+                    (a->ext_count - i - 1) * sizeof(lr_extent));
+            a->ext_count--;
+        }
+    } else if ((uint64_t)start + count == end) { /* from the back */
+        e->count -= count;
+    } else {                                    /* from the middle: split */
+        if (a->ext_count >= a->ext_cap) {
+            uint32_t new_cap = a->ext_cap ? a->ext_cap * 2 : 16;
+            lr_extent *p = realloc(a->extents, new_cap * sizeof(lr_extent));
+            if (!p)
+                return -1;
+            a->extents = p;
+            a->ext_cap = new_cap;
+            e = &a->extents[lo - 1];
+        }
+        memmove(&a->extents[lo + 1], &a->extents[lo],
+                (a->ext_count - lo) * sizeof(lr_extent));
+        a->ext_count++;
+        a->extents[lo].start = start + count;
+        a->extents[lo].count = (uint32_t)(end - (start + count));
+        e->count = start - e->start;
+    }
+    return 0;
+}

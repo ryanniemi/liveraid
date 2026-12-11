@@ -56,7 +56,6 @@ static void unescape(char *str)
 /* ------------------------------------------------------------------ */
 
 static uint32_t crc32_table[256];
-static int      crc32_initialized;
 
 static void crc32_init(void)
 {
@@ -66,13 +65,14 @@ static void crc32_init(void)
             c = (c & 1) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
         crc32_table[i] = c;
     }
-    crc32_initialized = 1;
 }
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len)
 {
-    if (!crc32_initialized)
-        crc32_init();
+    /* Called from several threads (the journal worker, FUSE callbacks
+     * logging intents). */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, crc32_init);
     for (size_t i = 0; i < len; i++)
         crc = crc32_table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
     return crc;
@@ -289,6 +289,13 @@ uint32_t metadata_crc32(const void *buf, size_t len)
     return crc32_update(0xFFFFFFFFU, buf, len) ^ 0xFFFFFFFFU;
 }
 
+uint32_t metadata_crc32_update(uint32_t crc, const void *buf, size_t len)
+{
+    /* Pre- and post-conditioned, so pieces chain: crc32(a+b) ==
+     * update(update(0, a), b). */
+    return crc32_update(crc ^ 0xFFFFFFFFU, buf, len) ^ 0xFFFFFFFFU;
+}
+
 /*
  * One copy of the content file, read into memory and checked before any of
  * it is believed.
@@ -471,6 +478,9 @@ int metadata_load(lr_state *s)
     unsigned saved_drive_idx = 0;       /* ordinal of the next drive_next_free line */
     unsigned unknown_files = 0;
     char     unknown_name[64] = "";
+    /* Files whose stored positions cannot be trusted (see below). */
+    struct load_fix { lr_file *f; uint32_t start, count, want; } *fix = NULL;
+    size_t   nfix = 0, capfix = 0;
 
     while ((nread = getline(&line, &line_cap, f)) != -1) {
         lineno++;
@@ -500,6 +510,12 @@ int metadata_load(lr_state *s)
         }
         if (strncmp(p, "# generation:", 13) == 0) {
             s->generation = strtoull(p + 13, NULL, 10);
+            continue;
+        }
+        if (strncmp(p, "# array_id:", 11) == 0) {
+            char id[64] = "";
+            if (sscanf(p + 11, "%63s", id) == 1 && strlen(id) == 32)
+                memcpy(s->array_id, id, 33);
             continue;
         }
         if (strncmp(p, "# blocksize:", 12) == 0) {
@@ -631,17 +647,48 @@ int metadata_load(lr_state *s)
             continue;
         }
 
-        /* Validate block_count against size */
-        uint32_t expected = blocks_for_size((uint64_t)file->size, file_block_size);
-        if (file->block_count != expected) {
-            fprintf(stderr, "metadata: block_count mismatch for %s: stored %u, computed %u\n",
-                    file->vpath, file->block_count, expected);
-            file->block_count = expected;
+        /* A block count that does not match the size, or a range that runs
+         * past the last position, cannot be trusted: extending the stored
+         * range would claim positions other files and the free list hold.
+         * The file gets a range of its own once everything is loaded. */
+        uint64_t expected = blocks_for_size64((uint64_t)file->size, file_block_size);
+        if (file->size < 0 || expected > LR_MAX_FILE_BLOCKS) {
+            fprintf(stderr, "metadata: %s: size %lld is more than a drive's "
+                            "positions can cover; it has no parity\n",
+                    file->vpath, (long long)file->size);
+            file->block_count = 0;
+        } else if (file->block_count != expected ||
+                   (uint64_t)file->parity_pos_start + file->block_count > UINT32_MAX) {
+            fprintf(stderr, "metadata: %s: stored positions (%u at %u) do not "
+                            "match its size; it is given new ones\n",
+                    file->vpath, file->block_count, file->parity_pos_start);
+            if (nfix == capfix) {
+                size_t nc = capfix ? capfix * 2 : 16;
+                struct load_fix *g = realloc(fix, nc * sizeof(*g));
+                if (!g) {
+                    free(file);
+                    rc = -1;
+                    break;
+                }
+                fix    = g;
+                capfix = nc;
+            }
+            fix[nfix].f     = file;
+            fix[nfix].start = file->parity_pos_start;
+            fix[nfix].count = (uint64_t)file->parity_pos_start + file->block_count
+                                  <= UINT32_MAX ? file->block_count : 0;
+            fix[nfix].want  = (uint32_t)expected;
+            nfix++;
+            file->block_count = 0;
         }
+        if (file->block_count == 0)
+            file->parity_pos_start = 0;   /* meaningless with no blocks */
 
-        /* Ensure this drive's allocator covers this file's position range */
+        /* Ensure this drive's allocator covers this file's position range.
+         * A file with no blocks holds none (its start is meaningless). */
         uint32_t end = file->parity_pos_start + file->block_count;
-        if (end > s->drives[file->drive_idx].pos_alloc.next_free)
+        if (file->block_count > 0 &&
+            end > s->drives[file->drive_idx].pos_alloc.next_free)
             s->drives[file->drive_idx].pos_alloc.next_free = end;
 
         state_insert_file(s, file);
@@ -665,10 +712,41 @@ int metadata_load(lr_state *s)
         rc = -1;
     }
     if (rc != 0) {
+        free(fix);
         if (lineno > 0 && unknown_files == 0)
             fprintf(stderr, "metadata: failed to load '%s'\n",
                     s->cfg.content_paths[content_idx]);
         return -1;
+    }
+
+    /* Files whose positions did not match their size: their stored range is
+     * dropped (its parity is recomputed), the free positions are worked out
+     * again from the records, and each gets a range of its own, all of it
+     * dirty. */
+    if (nfix > 0) {
+        for (size_t k = 0; k < nfix; k++)
+            if (state_add_recover_dirty(s, fix[k].start, fix[k].count) != 0)
+                rc = -1;
+        state_rebuild_allocators(s);
+        for (size_t k = 0; k < nfix && rc == 0; k++) {
+            lr_file *ff = fix[k].f;
+            uint32_t pos = alloc_positions(&s->drives[ff->drive_idx].pos_alloc,
+                                           fix[k].want);
+            if (pos == UINT32_MAX) {
+                fprintf(stderr, "metadata: %s: no positions left; it has no "
+                                "parity\n", ff->vpath);
+                continue;
+            }
+            ff->parity_pos_start = pos;
+            ff->block_count      = fix[k].want;
+            if (state_add_recover_dirty(s, pos, fix[k].want) != 0)
+                rc = -1;
+        }
+        free(fix);
+        if (rc != 0) {
+            fprintf(stderr, "metadata: out of memory\n");
+            return -1;
+        }
     }
 
     /* A content file from before these headers existed says nothing about
@@ -718,16 +796,18 @@ int metadata_load(lr_state *s)
 /* Save                                                                */
 /* ------------------------------------------------------------------ */
 
-/* fsync the directory holding path, so a rename into it survives a crash. */
-static void fsync_parent_dir(const char *path)
+int metadata_fsync_parent_dir(const char *path)
 {
     char tmp[PATH_MAX];
     snprintf(tmp, sizeof(tmp), "%s", path);
-    int fd = open(dirname(tmp), O_RDONLY | O_DIRECTORY);
-    if (fd >= 0) {
-        fsync(fd);
-        close(fd);
-    }
+    int fd = open(dirname(tmp), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    int rc = fsync(fd);
+    int err = errno;
+    close(fd);
+    errno = err;
+    return rc;
 }
 
 /* Build the content file image for the current state.  Returns 0 and a
@@ -746,6 +826,8 @@ static int build_content(lr_state *s, char **out_buf, size_t *out_len)
     fprintf(mf, "# liveraid content\n");
     fprintf(mf, "# version: %d\n", META_VERSION);
     fprintf(mf, "# generation: %llu\n", (unsigned long long)s->generation);
+    if (s->array_id[0])
+        fprintf(mf, "# array_id: %s\n", s->array_id);
     fprintf(mf, "# blocksize: %u\n", s->cfg.block_size);
     fprintf(mf, "# parity_levels: %u\n", s->cfg.parity_levels);
     fputs("# parity_valid:", mf);
@@ -812,7 +894,7 @@ static int write_to_path(const char *path, const char *buf, size_t len)
     char tmp[PATH_MAX + 8];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         fprintf(stderr, "metadata_save: cannot open '%s': %s\n",
                 tmp, strerror(errno));
@@ -854,44 +936,57 @@ static int write_to_path(const char *path, const char *buf, size_t len)
         unlink(tmp);
         return -1;
     }
-    fsync_parent_dir(path);
+    metadata_fsync_parent_dir(path);
 
     return 0;
 }
 
-/* One save at a time: the periodic save, fsync and unmount all write the
- * same temp files. */
+/* One save at a time: every save writes the same temp files, and the
+ * generations must reach the disk in order. */
 static pthread_mutex_t save_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-int metadata_save(lr_state *s)
-{
-    pthread_mutex_lock(&save_mutex);
+void metadata_save_lock(void)   { pthread_mutex_lock(&save_mutex); }
+void metadata_save_unlock(void) { pthread_mutex_unlock(&save_mutex); }
 
+int metadata_build(lr_state *s, char **buf, size_t *len)
+{
     /* Each save is a new generation, so the loader can tell which copy is
      * the newest when some paths missed one. */
     s->generation++;
-
-    char  *buf = NULL;
-    size_t len = 0;
-    if (build_content(s, &buf, &len) != 0) {
+    if (build_content(s, buf, len) != 0) {
         s->generation--;
-        pthread_mutex_unlock(&save_mutex);
         return -1;
     }
+    return 0;
+}
 
+int metadata_write(lr_state *s, const char *buf, size_t len)
+{
     unsigned ok = 0;
     for (unsigned i = 0; i < s->cfg.content_count; i++) {
         if (write_to_path(s->cfg.content_paths[i], buf, len) == 0)
             ok++;
     }
-    free(buf);
 
     unsigned total = s->cfg.content_count;
     if (ok < total)
         fprintf(stderr, "metadata_save: %s: the content file was saved to %u "
                         "of %u path(s)\n",
                 ok == 0 ? "ERROR" : "warning", ok, total);
-
-    pthread_mutex_unlock(&save_mutex);
     return ok == total ? 0 : (ok > 0 ? 1 : -1);
+}
+
+int metadata_save(lr_state *s)
+{
+    metadata_save_lock();
+    char  *buf = NULL;
+    size_t len = 0;
+    pthread_rwlock_rdlock(&s->state_lock);
+    int rc = metadata_build(s, &buf, &len);
+    pthread_rwlock_unlock(&s->state_lock);
+    if (rc == 0)
+        rc = metadata_write(s, buf, len);
+    free(buf);
+    metadata_save_unlock();
+    return rc;
 }

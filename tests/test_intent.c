@@ -388,6 +388,137 @@ static void test_reset_and_close(void)
     fixture_remove();
 }
 
+/* A checkpoint as journal_checkpoint takes it, without a journal: build
+ * the image and put the marker in, then write it unless told not to.
+ * Returns the marker's offset. */
+static off_t checkpoint(int write_it, uint64_t *gen)
+{
+    char  *img = NULL;
+    size_t len = 0;
+    metadata_save_lock();
+    if (metadata_build(&g_s, &img, &len) != 0) { fprintf(stderr, "build\n"); exit(1); }
+    *gen = g_s.generation;
+    off_t mark = intent_mark(&g_s);
+    if (write_it && metadata_write(&g_s, img, len) != 0) { fprintf(stderr, "write\n"); exit(1); }
+    metadata_save_unlock();
+    free(img);
+    return mark;
+}
+
+/* Move /keep's real file and record to /moved, logging it. */
+static void move_keep(void)
+{
+    char from[PATH_MAX + 16], to[PATH_MAX + 16];
+    snprintf(from, sizeof(from), "%skeep", g_cfg.drives[0].dir);
+    snprintf(to, sizeof(to), "%smoved", g_cfg.drives[0].dir);
+    ASSERT_INT_EQ(rename(from, to), 0);
+    state_rename_tree(&g_s, "/keep", "/moved");
+    intent_log_rename(&g_s, "/keep", "/moved");
+}
+
+/* The content file of a checkpoint was written but the crash came before
+ * the log was cut back: only what follows the marker is applied.  Applying
+ * the rename before it again would move the new /keep over /moved. */
+static void test_replay_after_marker(void)
+{
+    fixture();
+    base_state();
+    move_keep();                                        /* before the marker */
+    uint64_t gen;
+    ASSERT(checkpoint(1, &gen) > 0);
+
+    lr_file *f = mkfile(&g_s, 0, "/keep", 5, 1, BS, BS);   /* after it */
+    state_insert_file(&g_s, f);
+    intent_log_file(&g_s, f);
+    intent_log_dirty(&g_s, 40, 3);
+    crash();
+
+    state_init(&g_s, &g_cfg);
+    ASSERT_INT_EQ(metadata_load(&g_s), 0);
+    ASSERT_INT_EQ(g_s.generation, gen);
+    lr_intent_recovery r;
+    ASSERT_INT_EQ(intent_recover(&g_s, g_log, &r), 0);
+    ASSERT_INT_EQ(r.replayed, 1);
+    ASSERT_INT_EQ(r.records, 1);
+    ASSERT_INT_EQ(r.dirty, 1);
+    ASSERT(state_find_file(&g_s, "/moved") != NULL);
+    lr_file *k = state_find_file(&g_s, "/keep");
+    ASSERT(k != NULL && k->parity_pos_start == 5);
+    ASSERT(dirty_has(&g_s, 40) && dirty_has(&g_s, 42) && !dirty_has(&g_s, 43));
+    state_done(&g_s);
+    fixture_remove();
+}
+
+/* A checkpoint whose content file never reached the disk: the log goes on
+ * past its marker, and everything since the content file that is there is
+ * applied, on both sides of the marker. */
+static void test_replay_across_unwritten_marker(void)
+{
+    fixture();
+    base_state();
+    move_keep();
+    uint64_t gen;
+    ASSERT(checkpoint(0, &gen) > 0);                    /* not written */
+    free(state_remove_file(&g_s, "/moved"));
+    intent_log_unlink(&g_s, "/moved");
+    crash();
+
+    state_init(&g_s, &g_cfg);
+    ASSERT_INT_EQ(metadata_load(&g_s), 0);
+    ASSERT(g_s.generation < gen);
+    lr_intent_recovery r;
+    ASSERT_INT_EQ(intent_recover(&g_s, g_log, &r), 0);
+    ASSERT_INT_EQ(r.records, 2);
+    ASSERT(state_find_file(&g_s, "/keep") == NULL);
+    ASSERT(state_find_file(&g_s, "/moved") == NULL);
+    state_done(&g_s);
+    fixture_remove();
+}
+
+/* Cutting the log back keeps what was appended after the marker, both
+ * before the cut and while it ran, and appends go on to the new file. */
+static void test_compact_keeps_later_records(void)
+{
+    fixture();
+    base_state();
+    move_keep();
+    uint64_t gen;
+    off_t mark = checkpoint(1, &gen);
+    ASSERT(mark > 0);
+    intent_log_dirty(&g_s, 7, 1);                       /* after the marker */
+    ASSERT_INT_EQ(intent_compact(&g_s, mark, gen), 0);
+    intent_log_unlink(&g_s, "/oldlink");                /* after the cut */
+    ASSERT_INT_EQ(intent_sync(&g_s), 0);
+
+    /* The file: a header for the new generation, then the two records. */
+    char buf[4096];
+    int fd = open(g_log, O_RDONLY);
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    ASSERT(n > 0);
+    buf[n] = '\0';
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "# generation: %llu\n", (unsigned long long)gen);
+    ASSERT(strstr(buf, hdr) != NULL);
+    ASSERT(strstr(buf, "rename|") == NULL);
+    ASSERT(strstr(buf, "gen|") == NULL);
+    ASSERT(strstr(buf, "dirty|7|1|") != NULL);
+    ASSERT(strstr(buf, "unlink|/oldlink|") != NULL);
+    crash();
+
+    state_init(&g_s, &g_cfg);
+    ASSERT_INT_EQ(metadata_load(&g_s), 0);
+    lr_intent_recovery r;
+    ASSERT_INT_EQ(intent_recover(&g_s, g_log, &r), 0);
+    ASSERT_INT_EQ(r.records, 1);
+    ASSERT_INT_EQ(r.dirty, 1);
+    ASSERT(state_find_file(&g_s, "/moved") != NULL);
+    ASSERT(state_find_symlink(&g_s, "/oldlink") == NULL);
+    ASSERT(dirty_has(&g_s, 7));
+    state_done(&g_s);
+    fixture_remove();
+}
+
 int main(void)
 {
     printf("test_intent\n");
@@ -398,5 +529,8 @@ int main(void)
     RUN(test_stale_log_not_replayed);
     RUN(test_sizes_reconciled);
     RUN(test_reset_and_close);
+    RUN(test_replay_after_marker);
+    RUN(test_replay_across_unwritten_marker);
+    RUN(test_compact_keeps_later_records);
     REPORT();
 }

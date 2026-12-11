@@ -31,12 +31,16 @@ typedef struct {
     char           content_paths[8][PATH_MAX];
     unsigned       content_count;
 
-    char           mountpoint[PATH_MAX];
+    char           mountpoint[PATH_MAX];   /* used when none is given on the
+                                            * command line; may be empty */
 
     uint32_t       block_size;      /* bytes, multiple of 64 */
     int            placement_policy;
     unsigned       parity_threads;      /* parallel threads for parity drain (default 1) */
     unsigned       bitmap_interval_s;   /* seconds between metadata+bitmap saves (0 = default 300) */
+    uint64_t       min_free_bytes;      /* placement floor: a drive with less
+                                         * free space takes new files only when
+                                         * every drive has less (default 4 GiB) */
 } lr_config;
 
 /* Parse config file at path into cfg.  Returns 0 on success, -1 on error. */

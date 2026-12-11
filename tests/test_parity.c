@@ -14,6 +14,10 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include <pthread.h>
+#include <errno.h>
+#include <time.h>
+
 #define BS 4096u
 
 /* ------------------------------------------------------------------ */
@@ -41,6 +45,8 @@ static void fixture_remove(void)
     nftw(g_root, rm_cb, 16, FTW_DEPTH | FTW_PHYS);
 }
 
+#define TEST_ARRAY "0123456789abcdef0123456789abcdef"
+
 /* Bring up state + parity for nd drives and np levels over g_root.  The
  * parity files persist across calls, as they do across mounts. */
 static void array_open(unsigned nd, unsigned np)
@@ -61,7 +67,7 @@ static void array_open(unsigned nd, unsigned np)
     cfg.parity_levels = np;
 
     state_init(&g_s, &cfg);
-    if (parity_open(&g_ph, &g_s.cfg, 0) != 0) { fprintf(stderr, "parity_open\n"); exit(1); }
+    if (parity_open(&g_ph, &g_s.cfg, TEST_ARRAY, 0) != 0) { fprintf(stderr, "parity_open\n"); exit(1); }
     g_s.parity = &g_ph;
     g_s.parity_valid = (1u << np) - 1;                  /* all levels in use */
 }
@@ -293,6 +299,59 @@ static void test_partial_last_block(void)
     fixture_remove();
 }
 
+/* A real file longer than its record: parity covers only the bytes the
+ * record says the file has (what a rebuild writes back). */
+static void test_parity_follows_recorded_size(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    lr_file *f0 = add_file(0, "a", 0, 2, 1, 6);          /* 2 full blocks */
+    add_file(1, "b", 0, 2, 1, 7);
+    f0->size = BS + 100;                                 /* record: less */
+    ASSERT_INT_EQ(update_all(2), 0);
+
+    unsigned char want[BS], got[BS];
+    read_real(f0->real_path, 1, want);
+    memset(want + 100, 0, BS - 100);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    array_close();
+    fixture_remove();
+}
+
+/* Positions that hold only zeros (holes) get zero parity, kept inside the
+ * file: it reads back, recovers and scrubs as written. */
+static void test_zero_parity_block(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    lr_file *f0 = add_file(0, "z0", 0, 2, 0, 0);
+    lr_file *f1 = add_file(1, "z1", 0, 2, 0, 0);
+    for (int k = 0; k < 2; k++) {                        /* all holes */
+        const char *rp = k ? f1->real_path : f0->real_path;
+        close(open(rp, O_CREAT | O_WRONLY, 0644));
+        ASSERT_INT_EQ(truncate(rp, 2 * BS), 0);
+    }
+    ASSERT_INT_EQ(update_all(2), 0);
+
+    struct stat st;
+    ASSERT_INT_EQ(stat(g_s.cfg.parity_path[0], &st), 0);
+    ASSERT_INT_EQ(st.st_size, LR_PARITY_HDR + 2 * BS);
+    unsigned char got[BS], zero[BS];
+    memset(zero, 0, BS);
+    ASSERT_INT_EQ(parity_read_block(&g_ph, 0, 1, got), 0);   /* inside */
+    ASSERT(memcmp(got, zero, BS) == 0);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 1, 0, got), 0);
+    ASSERT(memcmp(got, zero, BS) == 0);
+    lr_scrub_result r;
+    parity_scrub(&g_s, &r, 0, NULL);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+
+    array_close();
+    fixture_remove();
+}
+
 /* Parity written for two drives is still right after a third (empty) drive
  * and a second parity level are added. */
 static void test_added_drive_keeps_parity(void)
@@ -387,13 +446,13 @@ static void test_recover_uses_any_usable_level(void)
     /* Level 1 in use, but its file has lost the block: not read as zeros,
      * and level 2 takes over. */
     g_s.parity_valid = 0x3;
-    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[0], BS), 0);
+    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[0], LR_PARITY_HDR + BS), 0);
     memset(got, 0, BS);
     ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), 0);
     ASSERT(memcmp(want, got, BS) == 0);
 
     /* Both files short: refused rather than decoded from zeros. */
-    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[1], BS + 17), 0);
+    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[1], LR_PARITY_HDR + BS + 17), 0);
     ASSERT(parity_recover_block(&g_s, 0, 1, got) != 0);
 
     /* A scrub sees the missing blocks as mismatches, and repair puts them
@@ -495,17 +554,91 @@ static void test_open_does_not_recreate(void)
     array_close();
     ASSERT_INT_EQ(unlink(cfg.parity_path[0]), 0);
     lr_parity_handle ph;
-    ASSERT_INT_EQ(parity_open(&ph, &cfg, 2), 0);        /* both must exist */
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, TEST_ARRAY, 2), 0); /* both must exist */
     ASSERT(ph.fds[0] < 0);
     ASSERT(ph.fds[1] >= 0);
     ASSERT_INT_EQ((int)parity_open_mask(&ph), 0x2);
     ASSERT(access(cfg.parity_path[0], F_OK) != 0);      /* still missing */
     parity_close(&ph);
 
-    ASSERT_INT_EQ(parity_open(&ph, &cfg, 0), 0);        /* a new array */
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, TEST_ARRAY, 0), 0); /* a new array */
     ASSERT(ph.fds[0] >= 0);
     ASSERT_INT_EQ(access(cfg.parity_path[0], F_OK), 0);
     parity_close(&ph);
+
+    fixture_remove();
+}
+
+/* Every parity file names its array, level and block size; one that names
+ * something else, is not a parity file, or is in use, is refused, and left
+ * as it is. */
+static void test_open_checks_header(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    static lr_config cfg;
+    cfg = g_s.cfg;
+    array_close();
+
+    lr_parity_handle ph;
+    struct stat st;
+    ASSERT_INT_EQ(stat(cfg.parity_path[0], &st), 0);
+    ASSERT_INT_EQ((int)st.st_size, LR_PARITY_HDR);
+    ASSERT_INT_EQ((int)(st.st_mode & 0777), 0600);
+
+    /* A header and nothing else holds nothing to lose: it is rewritten for
+     * whichever array opens it. */
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", 2), 0);
+    parity_close(&ph);
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, TEST_ARRAY, 2), 0);
+    parity_close(&ph);
+
+    /* With data after the header, it is checked. */
+    ASSERT_INT_EQ(truncate(cfg.parity_path[0], LR_PARITY_HDR + BS), 0);
+    ASSERT_INT_EQ(truncate(cfg.parity_path[1], LR_PARITY_HDR + BS), 0);
+
+    /* Another array's. */
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, "ffffffffffffffffffffffffffffffff", 2),
+                  LR_PARITY_REFUSE);
+    ASSERT(ph.fds[0] < 0 && ph.fds[1] < 0);
+
+    /* The two files exchanged. */
+    static lr_config sw;
+    sw = cfg;
+    snprintf(sw.parity_path[0], PATH_MAX, "%s", cfg.parity_path[1]);
+    snprintf(sw.parity_path[1], PATH_MAX, "%s", cfg.parity_path[0]);
+    ASSERT_INT_EQ(parity_open(&ph, &sw, TEST_ARRAY, 2), LR_PARITY_REFUSE);
+
+    /* Another block size. */
+    sw = cfg;
+    sw.block_size = cfg.block_size * 2;
+    ASSERT_INT_EQ(parity_open(&ph, &sw, TEST_ARRAY, 2), LR_PARITY_REFUSE);
+
+    /* In use by another handle (another process, in real life: flock locks
+     * belong to the open file, so a second open conflicts too). */
+    lr_parity_handle ph2;
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, TEST_ARRAY, 2), 0);
+    ASSERT_INT_EQ(parity_open(&ph2, &cfg, TEST_ARRAY, 2), LR_PARITY_REFUSE);
+    parity_close(&ph);
+
+    /* Not a parity file at all: refused and not touched. */
+    FILE *f = fopen(cfg.parity_path[1], "w");
+    fputs("precious\n", f);
+    fclose(f);
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, TEST_ARRAY, 2), LR_PARITY_REFUSE);
+    ASSERT_INT_EQ(stat(cfg.parity_path[1], &st), 0);
+    ASSERT_INT_EQ((int)st.st_size, 9);
+
+    /* Empty (a new disk): given a header; group/other access removed. */
+    ASSERT_INT_EQ(truncate(cfg.parity_path[1], 0), 0);
+    ASSERT_INT_EQ(chmod(cfg.parity_path[1], 0644), 0);
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, TEST_ARRAY, 2), 0);
+    ASSERT(ph.fds[0] >= 0 && ph.fds[1] >= 0);
+    ASSERT_INT_EQ((int)parity_level_size(&ph, 1), 0);
+    parity_close(&ph);
+    ASSERT_INT_EQ(stat(cfg.parity_path[1], &st), 0);
+    ASSERT_INT_EQ((int)st.st_size, LR_PARITY_HDR);
+    ASSERT_INT_EQ((int)(st.st_mode & 0777), 0600);
 
     fixture_remove();
 }
@@ -624,6 +757,88 @@ static void test_drain_failure_is_per_level(void)
     fixture_remove();
 }
 
+/* Marks the positions of the test array over and over until told to stop
+ * (or for 4 s at most). */
+static volatile int g_writer_stop;
+static void *steady_writer(void *arg)
+{
+    lr_journal *j = arg;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (uint32_t pos = 0; !g_writer_stop; pos = (pos + 1) % 256) {
+        journal_mark_dirty_range(j, pos, 1);
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if (t.tv_sec - t0.tv_sec >= 4)
+            break;
+    }
+    return NULL;
+}
+
+/* An fsync waits for the positions dirty when it was called, not for a
+ * moment when nothing at all is dirty: a writer that never stops elsewhere
+ * does not hold it up. */
+static void test_flush_not_held_up_by_other_writers(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    add_file(0, "a", 0, 256, 1, 30);
+    add_file(1, "b", 0, 256, 1, 31);
+    add_file(1, "c", 300, 1, 1, 32);
+
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 1), 0);
+    g_s.journal = &j;
+    ASSERT_INT_EQ(journal_start(&j), 0);
+
+    g_writer_stop = 0;
+    pthread_t t;
+    ASSERT_INT_EQ(pthread_create(&t, NULL, steady_writer, &j), 0);
+    nap_ms(100);
+
+    struct timespec a, b;
+    double worst = 0;
+    for (int i = 0; i < 3; i++) {
+        journal_mark_dirty_range(&j, 300, 1);
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        journal_flush(&j);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        double dt = (double)(b.tv_sec - a.tv_sec) + (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+        if (dt > worst)
+            worst = dt;
+        ASSERT_INT_EQ(journal_position_stale(&j, 300), 0);
+    }
+    g_writer_stop = 1;
+    pthread_join(t, NULL);
+    ASSERT(worst < 1.5);
+
+    g_s.journal = NULL;
+    journal_done(&j);
+    array_close();
+    fixture_remove();
+}
+
+/* A parity write that finds no space says so: files are then not given
+ * more positions until there is room again. */
+static void test_full_parity_volume_noticed(void)
+{
+    fixture_root();
+    array_open(1, 1);
+    unsigned char buf[BS];
+    memset(buf, 0x5a, sizeof(buf));
+    ASSERT_INT_EQ(parity_write_block(&g_ph, 0, 0, buf), 0);
+    ASSERT_INT_EQ(g_ph.nospace, 0);
+
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = open("/dev/full", O_WRONLY);
+    ASSERT(g_ph.fds[0] >= 0);
+    ASSERT_INT_EQ(parity_write_block(&g_ph, 0, 1, buf), -1);
+    ASSERT_INT_EQ(errno, ENOSPC);
+    ASSERT_INT_EQ(g_ph.nospace, 1);
+
+    array_close();
+    fixture_remove();
+}
+
 /* A level that keeps failing is taken out of use as a whole. */
 static void test_failing_level_is_parked(void)
 {
@@ -738,16 +953,21 @@ int main(void)
     RUN(test_update_then_recover);
     RUN(test_unreadable_block_keeps_parity);
     RUN(test_partial_last_block);
+    RUN(test_parity_follows_recorded_size);
+    RUN(test_zero_parity_block);
     RUN(test_added_drive_keeps_parity);
     RUN(test_stale_position_refused);
     RUN(test_recover_uses_any_usable_level);
     RUN(test_update_reports_failed_levels);
     RUN(test_check_levels);
     RUN(test_open_does_not_recreate);
+    RUN(test_open_checks_header);
     RUN(test_scrub_scope);
     RUN(test_drain_failure_is_per_level);
     RUN(test_failing_level_is_parked);
     RUN(test_resync_writes_new_level);
     RUN(test_resync_needs_all_data);
+    RUN(test_flush_not_held_up_by_other_writers);
+    RUN(test_full_parity_volume_noticed);
     REPORT();
 }

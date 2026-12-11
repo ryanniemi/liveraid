@@ -27,6 +27,7 @@ static void log_failed(lr_intent *il, const char *what, int err)
                 "file would be lost in a crash.\n",
                 what, il->path, strerror(err));
     il->failed = 1;
+    il->fails++;
 }
 
 static int write_all(int fd, const char *buf, size_t len)
@@ -80,7 +81,7 @@ static void rec_end(lr_state *s, FILE *m, char **buf, size_t *len)
     pthread_mutex_lock(&il->lock);
     if (write_all(il->fd, *buf, *len) != 0)
         log_failed(il, "writing to", errno);
-    il->unsynced = 1;
+    il->appended++;
     pthread_mutex_unlock(&il->lock);
     free(*buf);
 }
@@ -147,6 +148,143 @@ void intent_log_rename(lr_state *s, const char *from, const char *to)
     log_path_record(s, "rename", from, to);
 }
 
+/* A short record of numbers, built on the stack: dirty records come with
+ * writes, so they must be cheap.  Caller holds il->lock.  Returns 0 or -1. */
+static int append_numbers(lr_intent *il, const char *kind, unsigned long long a,
+                          unsigned long long b, int two)
+{
+    char rec[96];
+    int  n = two ? snprintf(rec, sizeof(rec), "%s|%llu|%llu", kind, a, b)
+                 : snprintf(rec, sizeof(rec), "%s|%llu", kind, a);
+    uint32_t crc = metadata_crc32(rec, (size_t)n);
+    n += snprintf(rec + n, sizeof(rec) - (size_t)n, "|%08X\n", crc);
+    il->appended++;
+    if (write_all(il->fd, rec, (size_t)n) != 0) {
+        log_failed(il, "writing to", errno);
+        return -1;
+    }
+    return 0;
+}
+
+void intent_log_dirty(lr_state *s, uint32_t start, uint32_t count)
+{
+    lr_intent *il = s->ilog;
+    if (!il || count == 0)
+        return;
+    pthread_mutex_lock(&il->lock);
+    append_numbers(il, "dirty", start, count, 1);
+    pthread_mutex_unlock(&il->lock);
+}
+
+off_t intent_mark(lr_state *s)
+{
+    lr_intent *il = s->ilog;
+    if (!il)
+        return -1;
+    off_t mark = -1;
+    pthread_mutex_lock(&il->lock);
+    if (append_numbers(il, "gen", (unsigned long long)s->generation, 0, 0) == 0) {
+        mark = lseek(il->fd, 0, SEEK_END);
+        il->mark_fails = il->fails;
+    }
+    pthread_mutex_unlock(&il->lock);
+    return mark;
+}
+
+/* Copy [from, to) of src to the end of dst. */
+static int copy_range(int src, int dst, off_t from, off_t to)
+{
+    char buf[65536];
+    while (from < to) {
+        size_t  want = (size_t)(to - from) < sizeof(buf) ? (size_t)(to - from)
+                                                         : sizeof(buf);
+        ssize_t n = pread(src, buf, want, from);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        if (write_all(dst, buf, (size_t)n) != 0)
+            return -1;
+        from += n;
+    }
+    return 0;
+}
+
+int intent_compact(lr_state *s, off_t mark, uint64_t gen)
+{
+    lr_intent *il = s->ilog;
+    if (!il)
+        return 0;
+    /* The marker could not be written (the log is failing; it says so).
+     * Nothing can tell the records before the snapshot from those after
+     * it, so all are kept, and the log stays marked failed until a later
+     * checkpoint gets a marker in. */
+    if (mark < 0)
+        return -1;
+
+    char hdr[96];
+    int  hn = snprintf(hdr, sizeof(hdr), LOG_MAGIC "# generation: %llu\n",
+                       (unsigned long long)gen);
+    char tmp[PATH_MAX + 16];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", il->path);
+
+    /* What follows the marker, as far as it goes now.  Records are only
+     * ever appended, and this is the only thing that replaces the file
+     * (one checkpoint at a time), so it can be read without the lock. */
+    pthread_mutex_lock(&il->lock);
+    int   src  = il->fd;
+    off_t end1 = lseek(src, 0, SEEK_END);
+    pthread_mutex_unlock(&il->lock);
+
+    int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0)
+        goto fail;
+    if (end1 < mark || write_all(fd, hdr, (size_t)hn) != 0 ||
+        copy_range(src, fd, mark, end1) != 0 || fsync(fd) != 0)
+        goto fail;
+
+    /* Then, holding off appends, whatever came in meanwhile, and the
+     * switch.  Normally nothing came in, and no sync is needed here. */
+    pthread_mutex_lock(&il->lock);
+    off_t end2 = lseek(il->fd, 0, SEEK_END);
+    if (end2 > end1 &&
+        (copy_range(il->fd, fd, end1, end2) != 0 || fsync(fd) != 0)) {
+        pthread_mutex_unlock(&il->lock);
+        goto fail;
+    }
+    if (rename(tmp, il->path) != 0) {
+        pthread_mutex_unlock(&il->lock);
+        goto fail;
+    }
+    close(il->fd);
+    il->fd = fd;
+    /* Until the directory is synced a crash may bring back the old file:
+     * it holds all this file does, so nothing is lost.  The next
+     * intent_sync makes the rename durable before anything newer. */
+    il->dir_unsynced = 1;
+    il->synced       = il->appended;   /* all of it is in the synced new file */
+    /* A failed append before the marker is in the saved content file. */
+    if (il->fails == il->mark_fails)
+        il->failed = 0;
+    pthread_mutex_unlock(&il->lock);
+    return 0;
+
+fail:
+    fprintf(stderr, "liveraid: warning: cannot cut back the intent log "
+                    "'%s': %s (it keeps growing until it can)\n",
+            il->path, strerror(errno));
+    if (fd >= 0) {
+        close(fd);
+        unlink(tmp);
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Sync, reset, open, close                                            */
 /* ------------------------------------------------------------------ */
@@ -157,22 +295,49 @@ int intent_sync(lr_state *s)
     if (!il)
         return 0;
 
+    /* Every record appended before this call must be on the disk when it
+     * returns: wait for nobody else's sync, do one unless a sync that
+     * started after them has finished.  The fsync runs on a duplicate,
+     * without the lock: a compaction may replace il->fd meanwhile, and the
+     * file this caller's records went to is the one that must reach the
+     * disk.  After a compaction the directory comes first, once, under the
+     * lock (every 300 s or so), so no caller can return before the rename
+     * is durable. */
+    int err = 0;
     pthread_mutex_lock(&il->lock);
-    int failed  = il->failed;
-    int pending = il->unsynced;
-    il->unsynced = 0;       /* records appended during the fsync set it again */
+    if (il->dir_unsynced) {
+        if (metadata_fsync_parent_dir(il->path) == 0)
+            il->dir_unsynced = 0;
+        else
+            err = errno;
+    }
+    uint64_t target = il->appended;
+    int      need   = !err && il->synced < target;
+    int      fd     = need ? dup(il->fd) : -1;
+    if (need && fd < 0) {
+        /* No descriptor to spare: sync under the lock instead. */
+        if (fsync(il->fd) == 0)
+            il->synced = target;
+        else
+            err = errno;
+        need = 0;
+    }
     pthread_mutex_unlock(&il->lock);
 
-    if (failed)
-        return -1;
-    if (pending && fsync(il->fd) != 0) {
-        int err = errno;
-        pthread_mutex_lock(&il->lock);
-        log_failed(il, "syncing", err);
-        pthread_mutex_unlock(&il->lock);
-        return -1;
+    if (need) {
+        if (fsync(fd) != 0)
+            err = errno;
+        close(fd);
     }
-    return 0;
+
+    pthread_mutex_lock(&il->lock);
+    if (need && !err && il->synced < target)
+        il->synced = target;
+    if (err)
+        log_failed(il, "syncing", err);
+    int failed = il->failed;
+    pthread_mutex_unlock(&il->lock);
+    return failed ? -1 : 0;
 }
 
 int intent_reset(lr_state *s)
@@ -194,8 +359,9 @@ int intent_reset(lr_state *s)
         log_failed(il, "resetting", errno);
         rc = -1;
     } else {
-        il->failed   = 0;
-        il->unsynced = 0;
+        il->failed     = 0;
+        il->synced     = il->appended;
+        il->mark_fails = il->fails;
     }
     pthread_mutex_unlock(&il->lock);
     return rc;
@@ -207,7 +373,7 @@ int intent_open(lr_state *s, const char *path)
     if (!il)
         return -1;
     snprintf(il->path, sizeof(il->path), "%s", path);
-    il->fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    il->fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (il->fd < 0) {
         fprintf(stderr, "liveraid: cannot open the intent log '%s': %s\n",
                 path, strerror(errno));
@@ -244,20 +410,7 @@ void intent_close(lr_state *s, int remove_file)
 /* Remember that parity at [start, start+count) may not match the data. */
 static int add_dirty(lr_state *s, uint32_t start, uint32_t count)
 {
-    if (count == 0)
-        return 0;
-    if (s->recover_dirty_count == s->recover_dirty_cap) {
-        unsigned ncap = s->recover_dirty_cap ? s->recover_dirty_cap * 2 : 64;
-        lr_extent *n = realloc(s->recover_dirty, ncap * sizeof(*n));
-        if (!n)
-            return -1;
-        s->recover_dirty     = n;
-        s->recover_dirty_cap = ncap;
-    }
-    s->recover_dirty[s->recover_dirty_count].start = start;
-    s->recover_dirty[s->recover_dirty_count].count = count;
-    s->recover_dirty_count++;
-    return 0;
+    return state_add_recover_dirty(s, start, count);
 }
 
 static int drop_file(lr_state *s, const char *vpath)
@@ -342,6 +495,16 @@ static int apply_record(lr_state *s, char *p)
         state_rename_tree(s, from, to);
         return 0;
     }
+    if (strncmp(p, "dirty|", 6) == 0) {
+        char *end;
+        unsigned long long start = strtoull(p + 6, &end, 10);
+        if (*end != '|')
+            return 0;
+        unsigned long long count = strtoull(end + 1, NULL, 10);
+        if (count == 0 || start + count > (1ull << 32))
+            return 0;
+        return add_dirty(s, (uint32_t)start, (uint32_t)count);
+    }
     return 0;   /* a record kind this build does not know: skip it */
 }
 
@@ -382,12 +545,21 @@ static int read_log(const char *path, int fd, char **out, size_t *out_len)
 }
 
 /*
- * Apply the records in buf.  Returns 0, or -1 if memory ran out.
+ * Apply the records in buf that follow the content file that was loaded:
+ * those after the marker of its generation (the header counts as the first
+ * marker), and everything after them.  Records before it are in that
+ * content file already.  Sets out->replayed if that point was found.
+ * Returns 0, or -1 if memory ran out.
  */
-static int replay(lr_state *s, char *buf, size_t len, lr_intent_recovery *out)
+static int replay(lr_state *s, char *buf, size_t len, uint64_t first_gen,
+                  lr_intent_recovery *out)
 {
     size_t pos = 0;
     int    lineno = 0;
+    int    applying = first_gen == s->generation;
+
+    if (applying)
+        out->replayed = 1;
 
     while (pos < len) {
         char *line = buf + pos;
@@ -421,9 +593,21 @@ static int replay(lr_state *s, char *buf, size_t len, lr_intent_recovery *out)
         }
         *bar = '\0';
 
+        if (strncmp(line, "gen|", 4) == 0) {
+            if (strtoull(line + 4, NULL, 10) == s->generation) {
+                applying      = 1;
+                out->replayed = 1;
+            }
+            continue;
+        }
+        if (!applying)
+            continue;
         if (apply_record(s, line) != 0)
             return -1;
-        out->records++;
+        if (strncmp(line, "dirty|", 6) == 0)
+            out->dirty++;
+        else
+            out->records++;
     }
     return 0;
 }
@@ -525,13 +709,14 @@ int intent_recover(lr_state *s, const char *path, lr_intent_recovery *out)
         have_gen = 1;
     }
 
-    if (have_gen && gen == s->generation) {
-        if (replay(s, buf, len, out) != 0) {
+    if (have_gen && gen <= s->generation) {
+        /* The header's generation or a later marker matches the content
+         * file, or (all of the log is older) nothing does. */
+        if (replay(s, buf, len, gen, out) != 0) {
             free(buf);
             fprintf(stderr, "liveraid: out of memory replaying the intent log\n");
             return -1;
         }
-        out->replayed = 1;
     } else if (have_gen && gen > s->generation) {
         /* The log follows a content file newer than the one that could be
          * loaded (that copy is missing or damaged).  Its records describe
@@ -543,8 +728,6 @@ int intent_recover(lr_state *s, const char *path, lr_intent_recovery *out)
                 "file was written are not in the file table.\n",
                 (unsigned long long)gen, (unsigned long long)s->generation);
     }
-    /* gen < generation: the crash came after the content file was saved and
-     * before the log was reset; everything in it is already in the file. */
     free(buf);
 
     lr_file **grow = NULL;

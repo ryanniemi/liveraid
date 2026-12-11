@@ -1,9 +1,13 @@
 # liveraid.conf.example
 #
-# Copy to /etc/liveraid.conf and edit to match your setup.
+# Copy to /etc/liveraid.conf and edit to match your setup.  Every path must
+# be absolute.  "#" starts a comment at the start of a line or after a space.
 
 # Data drives: "data NAME DIR"
-# Name must be unique; dir is the root path for that drive.
+# NAME must be unique, under 64 bytes, printable ASCII without spaces, "|" or
+# "\".  DIR is the root path for that drive; liveraid keeps a marker file,
+# .liveraid-drive, there, and treats a drive whose marker is missing as
+# missing (its disk is probably not mounted).
 # The content file refers to drives by NAME, and parity depends on the ORDER
 # of these lines.  Once the array holds data:
 #   - add new drives after the existing lines;
@@ -12,6 +16,7 @@
 #     rewritten in full, and nothing can be recovered from it until that is
 #     done).
 # DIR may change: point it at a replacement disk and run "liveraid rebuild".
+# The same directory may not be given twice.
 data 1 /mnt/disk1/
 data 2 /mnt/disk2/
 data 3 /mnt/disk3/
@@ -24,17 +29,20 @@ data 3 /mnt/disk3/
 # under the maximum file size of the filesystem it is on.  A level added later
 # is filled in the background and used once complete.  A parity file that is
 # missing at mount is not recreated: to replace a parity disk, create an empty
-# file at the path.
+# file at the path.  Each file starts with a header naming the array and the
+# level; a file of another array or level refuses the mount.
 parity 1 /mnt/parity1/liveraid.parity
 parity 2 /mnt/parity2/liveraid.parity
 
 # Content file (metadata).  List several, on different disks, for redundancy:
 # all are written on each save and the newest intact copy is loaded.  Next to
-# the first one liveraid keeps PATH.lock, PATH.log, PATH.bitmap and PATH.ctrl.
+# each one liveraid keeps PATH.bitmap; next to the first, PATH.lock, PATH.log
+# and PATH.ctrl (its directory must be there for the array to mount).
 content /var/lib/liveraid/liveraid.content
 content /mnt/disk1/liveraid.content
 
-# Mount point
+# Mount point, used when none is given on the command line.  It must not be,
+# contain or lie inside a data directory, content file or parity file.
 mountpoint /srv/array
 
 # Block size in KiB (default 256); the resulting byte count must be a multiple of 64.
@@ -46,7 +54,16 @@ mountpoint /srv/array
 #   lfs        - pick the drive with the least free space (fill fullest drive first)
 #   pfrd       - weighted random: probability proportional to free space
 #   roundrobin - cycle through drives in config order
+# mostfree and pfrd count each file being written on a drive against its free
+# space, so files created together spread out.  Missing and read-only drives
+# are passed over, and a drive that refuses a new file (full, quota,
+# permission) is followed by the next choice.
 #placement mostfree
+
+# Free space in MiB below which a drive is passed over for new files
+# (default 4096).  When every drive is below it, the one with the most space
+# left takes the file.  Files already on a drive keep growing there.
+#minfree 4096
 
 # Number of threads used to drain the dirty-parity bitmap in parallel (default 1)
 # Each thread handles an independent subset of dirty positions.
@@ -54,9 +71,8 @@ mountpoint /srv/array
 #parity_threads 4
 
 # Seconds between periodic metadata and bitmap saves (default 300, range 1–86400).
-# Creates, deletes, renames and size changes are logged as they happen and
-# survive a crash regardless of this setting.  What it bounds is how long a
-# block overwritten in place can go without its position being recorded on
-# disk as needing a parity update.  Lower values shrink that window at the
-# cost of more frequent disk writes.
+# Creates, deletes, renames, size changes and the positions writes leave
+# behind on parity are logged as they happen and survive a crash regardless
+# of this setting.  What it bounds is how long that log grows (it is cut
+# back at every save) and how much of it a mount after a crash replays.
 #bitmap_interval 300

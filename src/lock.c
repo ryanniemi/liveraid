@@ -47,7 +47,7 @@ int lr_lock_acquire(const char *content_path, long *holder_pid)
     char path[PATH_MAX + 8];
     snprintf(path, sizeof(path), "%s.lock", content_path);
 
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) {
         fprintf(stderr, "liveraid: cannot open lock file '%s': %s\n",
                 path, strerror(errno));

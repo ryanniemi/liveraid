@@ -198,16 +198,98 @@ static void test_pos_index_ignores_empty_files(void)
 }
 
 /* Round-robin policy cycles through drives deterministically. */
+static void make_drive_dirs(const lr_config *cfg)
+{
+    for (unsigned i = 0; i < cfg->drive_count; i++)
+        mkdir(cfg->drives[i].dir, 0700);
+}
+
 static void test_pick_drive_roundrobin(void)
 {
     lr_config cfg;
     make_config(&cfg, 3);
+    make_drive_dirs(&cfg);
     cfg.placement_policy = LR_PLACE_ROUNDROBIN;
+    cfg.min_free_bytes   = 0;
     lr_state s; state_init(&s, &cfg);
     ASSERT_INT_EQ(state_pick_drive(&s), 0);
     ASSERT_INT_EQ(state_pick_drive(&s), 1);
     ASSERT_INT_EQ(state_pick_drive(&s), 2);
     ASSERT_INT_EQ(state_pick_drive(&s), 0);
+    state_done(&s);
+}
+
+/* Drives the caller has tried, and drives whose directory cannot be seen,
+ * are passed over; with every drive below the free-space floor the one with
+ * the most space still takes the file. */
+static void test_pick_drive_except(void)
+{
+    lr_config cfg;
+    make_config(&cfg, 3);
+    make_drive_dirs(&cfg);
+    snprintf(cfg.drives[2].dir, PATH_MAX, "/tmp/lr_test_no_such_drive");
+    cfg.placement_policy = LR_PLACE_ROUNDROBIN;
+    cfg.min_free_bytes   = 0;
+    lr_state s; state_init(&s, &cfg);
+    unsigned char skip[LR_DRIVE_MAX] = { 0 };
+    skip[0] = 1;
+    ASSERT_INT_EQ(state_pick_drive_except(&s, skip), 1);
+    ASSERT_INT_EQ(state_pick_drive_except(&s, skip), 1);
+    skip[1] = 1;
+    ASSERT_INT_EQ(state_pick_drive_except(&s, skip), UINT32_MAX);
+    state_done(&s);
+
+    cfg.min_free_bytes = UINT64_MAX / 2;    /* every drive below it */
+    state_init(&s, &cfg);
+    unsigned d = state_pick_drive(&s);
+    ASSERT(d == 0 || d == 1);
+    state_done(&s);
+}
+
+/* The position index follows files as their ranges change, without a
+ * rebuild; with the index marked bad, lookups scan the file list. */
+static void test_index_incremental(void)
+{
+    lr_config cfg; make_config(&cfg, 1);
+    lr_state s; state_init(&s, &cfg);
+    lr_file *a = make_file("/a", 0, 0, 2);
+    lr_file *b = make_file("/b", 0, 10, 3);
+    lr_file *c = make_file("/c", 0, 0, 0);
+    state_insert_file(&s, a); state_index_update(&s, a, 0, 0);
+    state_insert_file(&s, b); state_index_update(&s, b, 0, 0);
+    state_insert_file(&s, c); state_index_update(&s, c, 0, 0);
+    ASSERT_INT_EQ(s.pos_index_count[0], 2);            /* c has no blocks */
+    ASSERT(state_find_file_at_pos(&s, 0, 1) == a);
+    ASSERT(state_find_file_at_pos(&s, 0, 12) == b);
+    ASSERT(state_find_file_at_pos(&s, 0, 5) == NULL);
+
+    a->block_count = 4;                                 /* grows in place */
+    state_index_update(&s, a, 0, 2);
+    ASSERT(state_find_file_at_pos(&s, 0, 3) == a);
+
+    b->parity_pos_start = 20;                           /* moves */
+    state_index_update(&s, b, 10, 3);
+    ASSERT(state_find_file_at_pos(&s, 0, 12) == NULL);
+    ASSERT(state_find_file_at_pos(&s, 0, 21) == b);
+
+    c->parity_pos_start = 5; c->block_count = 2;        /* gets blocks */
+    state_index_update(&s, c, 0, 0);
+    ASSERT_INT_EQ(s.pos_index_count[0], 3);
+    ASSERT(s.pos_index[0][1].file == c);                /* kept sorted */
+
+    state_remove_file(&s, "/a");
+    state_index_remove(&s, a);
+    ASSERT(state_find_file_at_pos(&s, 0, 1) == NULL);
+    ASSERT_INT_EQ(s.pos_index_count[0], 2);
+    free(a);
+
+    s.pos_index_bad[0] = 1;                             /* as after OOM */
+    ASSERT(state_find_file_at_pos(&s, 0, 6) == c);
+    ASSERT(state_find_file_at_pos(&s, 0, 22) == b);
+    b->block_count = 4;
+    state_index_update(&s, b, 20, 3);                   /* rebuilds */
+    ASSERT_INT_EQ(s.pos_index_bad[0], 0);
+    ASSERT(state_find_file_at_pos(&s, 0, 23) == b);
     state_done(&s);
 }
 
@@ -224,5 +306,7 @@ int main(void)
     RUN(test_pos_index_rebuild_and_search);
     RUN(test_pos_index_ignores_empty_files);
     RUN(test_pick_drive_roundrobin);
+    RUN(test_pick_drive_except);
+    RUN(test_index_incremental);
     REPORT();
 }

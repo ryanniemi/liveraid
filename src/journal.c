@@ -3,6 +3,7 @@
 #include "parity.h"
 #include "metadata.h"
 #include "intent.h"
+#include "drive.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,8 +14,12 @@
 #include <unistd.h>
 #include <sys/stat.h>
 
-/* Seconds between attempts to update positions whose parity is stale. */
-#define LR_STALE_RETRY_S 60
+/* Seconds between attempts to update positions whose parity is stale, at
+ * first.  Each attempt that gets none of them done doubles the wait, up to
+ * LR_STALE_RETRY_MAX_S: when a parity write is what fails, an attempt reads
+ * a block from every drive for every one of them. */
+#define LR_STALE_RETRY_S     60
+#define LR_STALE_RETRY_MAX_S 3600
 
 /* Positions of a resync pass handled per worker cycle.  Small, so that a
  * flush or a drain never waits long behind it. */
@@ -43,12 +48,28 @@ static int bm_reserve(uint64_t **bm, uint32_t *bm_words, uint32_t words)
     return 0;
 }
 
-static void bm_set(uint64_t **bm, uint32_t *bm_words, uint32_t pos)
+/* Set a bit.  Returns 1 if it was clear, 0 if it was set already, -1 if
+ * the bitmap could not be grown to hold it. */
+static int bm_set(uint64_t **bm, uint32_t *bm_words, uint32_t pos)
 {
     uint32_t word = pos / 64;
-    if (word >= *bm_words && bm_reserve(bm, bm_words, (word + 1) * 2) != 0)
-        return;
-    (*bm)[word] |= (uint64_t)1 << (pos % 64);
+    if (word >= *bm_words && bm_reserve(bm, bm_words, (word + 1) * 2) != 0 &&
+        bm_reserve(bm, bm_words, word + 1) != 0)
+        return -1;
+    uint64_t bit = (uint64_t)1 << (pos % 64);
+    if ((*bm)[word] & bit)
+        return 0;
+    (*bm)[word] |= bit;
+    return 1;
+}
+
+/* A copy of the set bits, trimmed. */
+static uint64_t *bm_dup(const uint64_t *bm, uint32_t words)
+{
+    uint64_t *c = malloc((size_t)(words ? words : 1) * sizeof(uint64_t));
+    if (c && words)
+        memcpy(c, bm, (size_t)words * sizeof(uint64_t));
+    return c;
 }
 
 static int bm_test(const uint64_t *bm, uint32_t bm_words, uint32_t pos)
@@ -88,6 +109,20 @@ static int bm_merge(uint64_t **dst, uint32_t *dst_words,
     return 0;
 }
 
+/*
+ * A position whose parity may be wrong could not be recorded: out of memory
+ * growing a bitmap.  Nothing says where it is, so no parity can be trusted:
+ * every level is taken out of use at once, and the worker writes them all
+ * in full (see resync_step).  Caller holds bitmap_lock.
+ */
+static void journal_lost(lr_journal *j)
+{
+    __atomic_store_n(&j->state->parity_valid, 0, __ATOMIC_RELAXED);
+    j->lost           = 1;
+    j->levels_changed = 1;
+    j->wake_pending   = 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Persistent bitmap (crash journal)                                   */
 /* ------------------------------------------------------------------ */
@@ -97,62 +132,34 @@ static int bm_merge(uint64_t **dst, uint32_t *dst_words,
  *   magic[4]         "LRBM"
  *   bitmap_words[4]  uint32_t
  *   bitmap data      uint64_t[bitmap_words]
+ *   crc32[4]         uint32_t, of everything before it
  */
+#define BM_HDR   8
+#define BM_TRAIL 4
 
-static int journal_bitmap_save(lr_journal *j)
+/* Write one copy.  Returns 0 or an errno. */
+static int write_bitmap_copy(const char *path, const uint64_t *bm,
+                             uint32_t words)
 {
-    if (j->bitmap_path[0] == '\0')
-        return 0;
+    char tmp[PATH_MAX + 16];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
-    pthread_mutex_lock(&j->save_lock);
-
-    /* Copy, under the lock, every position whose parity is not current:
-     * those waiting to be drained, the batch being drained right now, and
-     * those the drain could not update. */
-    pthread_mutex_lock(&j->bitmap_lock);
-    uint64_t *copy  = NULL;
-    uint32_t  words = 0;
-    int ok = bm_merge(&copy, &words, j->bitmap,   j->bitmap_words)   == 0 &&
-             bm_merge(&copy, &words, j->inflight, j->inflight_words) == 0 &&
-             bm_merge(&copy, &words, j->stale,    j->stale_words)    == 0;
-    pthread_mutex_unlock(&j->bitmap_lock);
-
-    int rc = -1;
-    char tmp[PATH_MAX + 8]; /* +8 for ".tmp\0" with room to spare */
-    snprintf(tmp, sizeof(tmp), "%s.tmp", j->bitmap_path);
-
-    if (!ok) {
-        /* Out of memory: keep whatever file is there rather than lose it. */
-        fprintf(stderr, "journal: out of memory saving the bitmap file\n");
-        goto out;
-    }
-    while (words > 0 && copy[words - 1] == 0)
-        words--;
-    if (words == 0) {
-        /* Nothing dirty: no file means a clean state */
-        if (unlink(j->bitmap_path) != 0 && errno != ENOENT)
-            fprintf(stderr, "journal: cannot remove '%s': %s\n",
-                    j->bitmap_path, strerror(errno));
-        else
-            rc = 0;
-        goto out;
-    }
-
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
-        fprintf(stderr, "journal: cannot write bitmap file '%s': %s\n",
-                tmp, strerror(errno));
-        goto out;
-    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return errno;
 
     const uint8_t magic[4] = { 'L', 'R', 'B', 'M' };
     size_t  bytes = (size_t)words * sizeof(uint64_t);
     int     werr  = 0;
-    if (write(fd, magic, 4) != 4 ||
-        write(fd, &words, sizeof(words)) != sizeof(words))
+    uint8_t hdr[BM_HDR];
+    memcpy(hdr, magic, 4);
+    memcpy(hdr + 4, &words, 4);
+    uint32_t crc = metadata_crc32_update(0, hdr, BM_HDR);
+    crc = metadata_crc32_update(crc, bm, bytes);
+    if (write(fd, hdr, BM_HDR) != BM_HDR)
         werr = errno ? errno : EIO;
     for (size_t done = 0; !werr && done < bytes; ) {
-        ssize_t n = write(fd, (const char *)copy + done, bytes - done);
+        ssize_t n = write(fd, (const char *)bm + done, bytes - done);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -161,21 +168,94 @@ static int journal_bitmap_save(lr_journal *j)
             done += (size_t)n;
         }
     }
+    if (!werr && write(fd, &crc, BM_TRAIL) != BM_TRAIL)
+        werr = errno ? errno : EIO;
     if (!werr && fsync(fd) != 0)
         werr = errno;
     if (close(fd) != 0 && !werr)
         werr = errno;
-    if (!werr && rename(tmp, j->bitmap_path) != 0)
+    if (!werr && rename(tmp, path) != 0)
         werr = errno;
     if (werr) {
-        fprintf(stderr, "journal: failed to save bitmap '%s': %s\n",
-                j->bitmap_path, strerror(werr));
         unlink(tmp);
-        goto out;
+        return werr;
     }
-    rc = 0;
 
-out:
+    /* Make the rename itself durable. */
+    char dir[PATH_MAX + 16];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        if (slash == dir)
+            slash[1] = '\0';
+        else
+            *slash = '\0';
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            fsync(dfd);
+            close(dfd);
+        }
+    }
+    return 0;
+}
+
+/*
+ * Copy every position whose parity is not known to be current on disk:
+ * those waiting to be drained, the batch being drained (all of it, until
+ * its parity has been synced), and those the drain could not update.
+ * Caller holds bitmap_lock.  Returns 0, or -1 if out of memory.
+ */
+static int bitmap_snapshot(lr_journal *j, uint64_t **out, uint32_t *out_words)
+{
+    uint64_t *copy  = NULL;
+    uint32_t  words = 0;
+    int ok = bm_merge(&copy, &words, j->bitmap,   j->bitmap_words)   == 0 &&
+             bm_merge(&copy, &words, j->unsynced, j->unsynced_words) == 0 &&
+             bm_merge(&copy, &words, j->stale,    j->stale_words)    == 0;
+    if (!ok) {
+        free(copy);
+        fprintf(stderr, "journal: out of memory saving the bitmap file\n");
+        return -1;
+    }
+    while (words > 0 && copy[words - 1] == 0)
+        words--;
+    *out       = copy;
+    *out_words = words;
+    return 0;
+}
+
+/* Write the copies.  Caller holds save_lock.  Returns 0 when at least one
+ * copy was written (each failure is reported), -1 when none was. */
+static int bitmap_write_files(lr_journal *j, const uint64_t *copy, uint32_t words)
+{
+    /* Written even when empty: an empty file says "nothing is out of date",
+     * where no file at all would leave that unknown. */
+    unsigned written = 0;
+    for (unsigned i = 0; i < j->bitmap_npaths; i++) {
+        int err = write_bitmap_copy(j->bitmap_paths[i], copy, words);
+        if (err)
+            fprintf(stderr, "journal: cannot save the bitmap file '%s': %s\n",
+                    j->bitmap_paths[i], strerror(err));
+        else
+            written++;
+    }
+    return written > 0 || j->bitmap_npaths == 0 ? 0 : -1;
+}
+
+static int journal_bitmap_save(lr_journal *j)
+{
+    if (j->bitmap_npaths == 0)
+        return 0;
+
+    pthread_mutex_lock(&j->save_lock);
+    uint64_t *copy  = NULL;
+    uint32_t  words = 0;
+    pthread_mutex_lock(&j->bitmap_lock);
+    int rc = bitmap_snapshot(j, &copy, &words);
+    pthread_mutex_unlock(&j->bitmap_lock);
+    /* Out of memory: keep whatever files are there rather than lose them. */
+    if (rc == 0)
+        rc = bitmap_write_files(j, copy, words);
     free(copy);
     pthread_mutex_unlock(&j->save_lock);
     return rc;
@@ -186,55 +266,89 @@ int journal_save_bitmap(lr_journal *j)
     return journal_bitmap_save(j);
 }
 
-int journal_checkpoint(lr_journal *j)
+int journal_checkpoint(lr_state *s)
 {
-    lr_state *s = j->state;
-    int rc = -1;
+    lr_journal *j = s->journal;
+
+    metadata_save_lock();
+    if (j)
+        pthread_mutex_lock(&j->save_lock);
+
+    /* The snapshot: the content file image, the dirty positions, and the
+     * marker in the intent log, with no change to the namespace (state_lock)
+     * or to the dirty set (bitmap_lock) in between. */
+    char     *img   = NULL;
+    size_t    len   = 0;
+    uint64_t *copy  = NULL;
+    uint32_t  words = 0;
+    off_t     mark  = -1;
 
     pthread_rwlock_rdlock(&s->state_lock);
-    if (journal_bitmap_save(j) == 0) {
-        rc = metadata_save(s);
-        if (rc >= 0)
-            intent_reset(s);
+    int rc = metadata_build(s, &img, &len);
+    uint64_t gen = s->generation;
+    if (rc == 0) {
+        if (j) {
+            pthread_mutex_lock(&j->bitmap_lock);
+            rc = bitmap_snapshot(j, &copy, &words);
+            if (rc == 0)
+                mark = intent_mark(s);
+            pthread_mutex_unlock(&j->bitmap_lock);
+        } else {
+            mark = intent_mark(s);
+        }
     }
     pthread_rwlock_unlock(&s->state_lock);
+
+    /* Then the disk writes, with nothing held that a write to the mount
+     * needs.  The bitmap first: a log record may only be dropped once the
+     * positions it named are in a saved bitmap and its change is in a saved
+     * content file. */
+    if (rc == 0 && j && bitmap_write_files(j, copy, words) != 0)
+        rc = -1;
+    if (rc == 0) {
+        rc = metadata_write(s, img, len);
+        if (rc >= 0)
+            intent_compact(s, mark, gen);
+    }
+
+    free(img);
+    free(copy);
+    if (j)
+        pthread_mutex_unlock(&j->save_lock);
+    metadata_save_unlock();
     return rc;
 }
 
-/* Returns 0 if there is no file or it was loaded, -1 if a file is there but
- * cannot be used. */
-static int journal_bitmap_load(lr_journal *j)
+/* Load one copy and merge it.  Returns 0 if loaded, 1 if there is no
+ * file, -1 if it is there but cannot be used. */
+static int load_bitmap_copy(lr_journal *j, const char *path)
 {
-    if (j->bitmap_path[0] == '\0')
-        return 0;
-
-    int fd = open(j->bitmap_path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT)
-            return 0; /* no file = clean shutdown */
+            return 1;
         fprintf(stderr, "journal: cannot read bitmap file '%s': %s\n",
-                j->bitmap_path, strerror(errno));
+                path, strerror(errno));
         return -1;
     }
 
     /* Positions are 32 bits wide, so the largest bitmap is 2^26 words.  The
      * word count must also agree with the size of the file. */
-    uint8_t     magic[4];
-    uint32_t    words = 0;
+    uint8_t     hdr[BM_HDR];
+    uint32_t    words = 0, crc = 0;
     struct stat st;
     const char *why = NULL;
     uint64_t   *bm  = NULL;
 
-    if (fstat(fd, &st) != 0 ||
-        read(fd, magic, 4) != 4 ||
-        read(fd, &words, sizeof(words)) != sizeof(words))
+    if (fstat(fd, &st) != 0 || read(fd, hdr, BM_HDR) != BM_HDR)
         why = "too short";
-    else if (memcmp(magic, "LRBM", 4) != 0)
+    else if (memcmp(hdr, "LRBM", 4) != 0)
         why = "bad magic";
-    else if (words == 0 || words > 0x4000000u ||
-             (uint64_t)st.st_size != 8 + (uint64_t)words * sizeof(uint64_t))
+    else if (memcpy(&words, hdr + 4, 4), words > 0x4000000u ||
+             (uint64_t)st.st_size !=
+                 BM_HDR + (uint64_t)words * sizeof(uint64_t) + BM_TRAIL)
         why = "size does not match its header";
-    else if (!(bm = calloc(words, sizeof(uint64_t))))
+    else if (words > 0 && !(bm = calloc(words, sizeof(uint64_t))))
         why = "out of memory";
     else {
         size_t bytes = (size_t)words * sizeof(uint64_t);
@@ -249,11 +363,18 @@ static int journal_bitmap_load(lr_journal *j)
                 break;
             }
         }
+        if (!why && read(fd, &crc, BM_TRAIL) != BM_TRAIL)
+            why = "read error";
+        if (!why) {
+            uint32_t want = metadata_crc32_update(0, hdr, BM_HDR);
+            want = metadata_crc32_update(want, bm, bytes);
+            if (want != crc)
+                why = "checksum mismatch";
+        }
     }
     close(fd);
 
-    if (!why) {
-        /* Merge loaded bits into the current in-memory bitmap */
+    if (!why && words > 0) {
         pthread_mutex_lock(&j->bitmap_lock);
         if (bm_merge(&j->bitmap, &j->bitmap_words, bm, words) != 0)
             why = "out of memory";
@@ -263,13 +384,49 @@ static int journal_bitmap_load(lr_journal *j)
 
     if (why) {
         fprintf(stderr, "journal: bitmap file '%s' cannot be used (%s)\n",
-                j->bitmap_path, why);
+                path, why);
         return -1;
     }
-    fprintf(stderr,
-            "journal: restored dirty bitmap from '%s' (crash recovery)\n",
-            j->bitmap_path);
     return 0;
+}
+
+static int journal_bitmap_load(lr_journal *j)
+{
+    int loaded = 0, bad = 0;
+    for (unsigned i = 0; i < j->bitmap_npaths; i++) {
+        int r = load_bitmap_copy(j, j->bitmap_paths[i]);
+        if (r == 0)
+            loaded++;
+        else if (r < 0)
+            bad++;
+    }
+    if (bad)
+        return -1;
+    if (!loaded)
+        return 1;
+    pthread_mutex_lock(&j->bitmap_lock);
+    int any = !bm_is_empty(j->bitmap, j->bitmap_words);
+    pthread_mutex_unlock(&j->bitmap_lock);
+    if (any)
+        fprintf(stderr, "journal: restored the positions with out-of-date "
+                        "parity from the bitmap file\n");
+    return 0;
+}
+
+void journal_clip(lr_journal *j, uint32_t limit)
+{
+    pthread_mutex_lock(&j->bitmap_lock);
+    for (uint64_t pos = limit; pos < (uint64_t)j->bitmap_words * 64; ) {
+        uint32_t w = (uint32_t)(pos / 64);
+        if (pos % 64 == 0) {
+            j->bitmap[w] = 0;
+            pos += 64;
+        } else {
+            j->bitmap[w] &= ~(1ull << (pos % 64));
+            pos++;
+        }
+    }
+    pthread_mutex_unlock(&j->bitmap_lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -329,24 +486,70 @@ static void drain_position(lr_journal *j, uint64_t *batch, uint32_t pos, void **
     /* Leave the batch bit set and say which levels it is about. */
     pthread_mutex_lock(&j->bitmap_lock);
     for (unsigned p = 0; p < LR_LEV_MAX; p++)
-        if (failed & (1u << p))
-            bm_set(&j->lvl_stale[p], &j->lvl_words[p], pos);
+        if ((failed & (1u << p)) &&
+            bm_set(&j->lvl_stale[p], &j->lvl_words[p], pos) < 0)
+            journal_lost(j);
     pthread_mutex_unlock(&j->bitmap_lock);
 }
 
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/*
+ * What the worker must keep doing however long a drain takes: the
+ * checkpoint every save_interval_s, and the sync of the intent log every
+ * interval_ms.  Called by the worker thread, at the top of each cycle and
+ * between the positions it drains; never by other drain threads.
+ */
+static void worker_duties(lr_journal *j)
+{
+    uint64_t now = now_ms();
+    if (j->save_interval_s > 0 &&
+        now - j->last_save_ms >= (uint64_t)j->save_interval_s * 1000) {
+        j->last_save_ms = now;
+        journal_checkpoint(j->state);
+    }
+    if (now - j->last_sync_ms >= j->interval_ms) {
+        j->last_sync_ms = now;
+        intent_sync(j->state);
+    }
+}
+
+/* Counts the drain threads still running, for the worker to wait on. */
 typedef struct {
-    lr_journal *journal;
-    uint64_t *batch;
-    uint32_t *positions;
-    uint32_t  count;
-    void    **v;
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+    unsigned        left;
+} drain_wait_t;
+
+typedef struct {
+    lr_journal   *journal;
+    uint64_t     *batch;
+    uint32_t     *positions;
+    uint32_t      count;
+    void        **v;
+    int           duties;   /* run on the worker thread: keep up its duties */
+    drain_wait_t *wait;     /* run on a thread of its own: say when done */
 } parity_work_t;
 
 static void *parity_worker_thread(void *arg)
 {
     parity_work_t *w = (parity_work_t *)arg;
-    for (uint32_t i = 0; i < w->count; i++)
+    for (uint32_t i = 0; i < w->count; i++) {
         drain_position(w->journal, w->batch, w->positions[i], w->v);
+        if (w->duties)
+            worker_duties(w->journal);
+    }
+    if (w->wait) {
+        pthread_mutex_lock(&w->wait->lock);
+        w->wait->left--;
+        pthread_cond_signal(&w->wait->cond);
+        pthread_mutex_unlock(&w->wait->lock);
+    }
     return NULL;
 }
 
@@ -502,7 +705,21 @@ static void resync_step(lr_journal *j, void **v, int *more)
         return;
     }
 
+    /* A level is only in use once what was written to it is on the disk. */
     uint32_t done = j->resync_levels;
+    uint32_t sf   = parity_sync(s->parity) & done;
+    if (sf) {
+        fprintf(stderr, "journal: syncing parity level(s) %s failed (%s); "
+                        "not initialised, will be tried again at the next "
+                        "mount\n",
+                level_list(sf, buf, sizeof(buf)),
+                strerror(s->parity->write_errno[__builtin_ctz(sf)]));
+        j->parked |= sf;
+        done      &= ~sf;
+        j->resync_levels = 0;
+        if (!done)
+            return;
+    }
     __atomic_fetch_or(&s->parity_valid, done, __ATOMIC_RELAXED);
     j->resync_levels        = 0;
     j->resync_data_reported = 0;
@@ -594,6 +811,174 @@ void journal_chunk(uint32_t total, unsigned parts, unsigned t,
     *count = base + (t < extra ? 1 : 0);
 }
 
+/*
+ * The levels whose fdatasync failed after a drain: what was written to them
+ * may not be on the disk, so every position of the batch is stale on them
+ * (a position stale on every level already stays so).  Caller holds
+ * bitmap_lock; `batch` is what is still set of the batch, `all` the whole
+ * batch.
+ */
+static void sync_failed_stale(lr_journal *j, uint64_t *batch, const uint64_t *all,
+                              uint32_t words, uint32_t levels)
+{
+    for (uint32_t w = 0; w < words; w++) {
+        if (!all[w])
+            continue;
+        uint64_t anylvl = 0;
+        for (unsigned q = 0; q < LR_LEV_MAX; q++)
+            if (w < j->lvl_words[q])
+                anylvl |= j->lvl_stale[q][w];
+        uint64_t every = batch[w] & ~anylvl;   /* stale on every level */
+        uint64_t add   = all[w] & ~every;
+        for (unsigned p = 0; p < LR_LEV_MAX && add; p++) {
+            if (!(levels & (1u << p)))
+                continue;
+            if (bm_reserve(&j->lvl_stale[p], &j->lvl_words[p], w + 1) != 0) {
+                journal_lost(j);
+                continue;
+            }
+            j->lvl_stale[p][w] |= add;
+        }
+        batch[w] |= all[w];
+    }
+}
+
+/* Drain one batch: positions[] (or, without memory for it, the bitmap
+ * itself), split across the drain threads. */
+static void drain_batch(lr_journal *j, uint64_t *old_bm, uint32_t old_words,
+                        void **v)
+{
+    lr_state *s  = j->state;
+    unsigned  nd = s->drive_count;
+    unsigned  np = s->parity->levels;
+    unsigned  nt = j->nthreads > 0 ? j->nthreads : 1;
+
+    /* Collect the positions */
+    uint32_t  pos_count = bm_count(old_bm, old_words);
+    uint32_t *positions = malloc((size_t)(pos_count ? pos_count : 1) * sizeof(uint32_t));
+    if (!positions) {
+        /* No memory for the position list: walk the bitmap */
+        for (uint32_t w = 0; w < old_words; w++) {
+            uint64_t word = old_bm[w];
+            while (word) {
+                int bit = __builtin_ctzll(word);
+                word &= word - 1;
+                drain_position(j, old_bm, w * 64 + (uint32_t)bit, v);
+                worker_duties(j);
+            }
+        }
+        return;
+    }
+    uint32_t idx = 0;
+    for (uint32_t w = 0; w < old_words; w++) {
+        uint64_t word = old_bm[w];
+        while (word) {
+            int bit = __builtin_ctzll(word);
+            positions[idx++] = w * 64 + (uint32_t)bit;
+            word &= word - 1;
+        }
+    }
+
+    if (nt > pos_count)
+        nt = pos_count;
+
+    parity_work_t *works   = NULL;
+    pthread_t     *threads = NULL;
+    void         **fps     = NULL;
+    int           *created = NULL;
+    int            par_ok  = 0;
+
+    if (nt > 1) {
+        works   = calloc(nt, sizeof(parity_work_t));
+        threads = calloc(nt, sizeof(pthread_t));
+        fps     = calloc(nt, sizeof(void *));
+        created = calloc(nt, sizeof(int));
+        par_ok  = works && threads && fps && created;
+
+        /* One chunk per thread; scratch vectors for chunks 1..nt-1 (chunk 0
+         * is the worker's, with its own vector) */
+        for (unsigned t = 0; t < nt && par_ok; t++) {
+            uint32_t start, count;
+            journal_chunk(pos_count, nt, t, &start, &count);
+            works[t].journal   = j;
+            works[t].batch     = old_bm;
+            works[t].positions = positions + start;
+            works[t].count     = count;
+            if (t == 0) {
+                works[t].v = v;
+                continue;
+            }
+            works[t].v = lr_alloc_vector((int)(nd + np), s->cfg.block_size, &fps[t]);
+            if (!works[t].v)
+                par_ok = 0;
+        }
+    }
+
+    if (par_ok) {
+        drain_wait_t wait;
+        pthread_mutex_init(&wait.lock, NULL);
+        pthread_cond_init(&wait.cond, NULL);
+        wait.left = 0;
+
+        /* Chunks 1..nt-1 on threads of their own; one whose thread could
+         * not be created runs here, after chunk 0. */
+        for (unsigned t = 1; t < nt; t++) {
+            works[t].wait = &wait;
+            pthread_mutex_lock(&wait.lock);
+            wait.left++;
+            pthread_mutex_unlock(&wait.lock);
+            created[t] = pthread_create(&threads[t], NULL,
+                                        parity_worker_thread, &works[t]) == 0;
+            if (!created[t]) {
+                pthread_mutex_lock(&wait.lock);
+                wait.left--;
+                pthread_mutex_unlock(&wait.lock);
+                works[t].wait = NULL;
+            }
+        }
+        works[0].duties = 1;
+        parity_worker_thread(&works[0]);
+        for (unsigned t = 1; t < nt; t++) {
+            if (!created[t]) {
+                works[t].duties = 1;
+                parity_worker_thread(&works[t]);
+            }
+        }
+
+        /* Wait for the others, keeping up the duties meanwhile. */
+        pthread_mutex_lock(&wait.lock);
+        while (wait.left > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_cond_timedwait(&wait.cond, &wait.lock, &ts);
+            pthread_mutex_unlock(&wait.lock);
+            worker_duties(j);
+            pthread_mutex_lock(&wait.lock);
+        }
+        pthread_mutex_unlock(&wait.lock);
+        for (unsigned t = 1; t < nt; t++)
+            if (created[t])
+                pthread_join(threads[t], NULL);
+        pthread_cond_destroy(&wait.cond);
+        pthread_mutex_destroy(&wait.lock);
+    } else {
+        /* One thread, or the parallel setup failed */
+        for (uint32_t i = 0; i < pos_count; i++) {
+            drain_position(j, old_bm, positions[i], v);
+            worker_duties(j);
+        }
+    }
+
+    for (unsigned t = 1; fps && t < nt; t++)
+        free(fps[t]);
+    free(works);
+    free(threads);
+    free(fps);
+    free(created);
+    free(positions);
+}
+
 static void *worker_thread(void *arg)
 {
     lr_journal *j = (lr_journal *)arg;
@@ -607,12 +992,22 @@ static void *worker_thread(void *arg)
 
     if (nd > 0 && np > 0) {
         v = lr_alloc_vector((int)(nd + np), s->cfg.block_size, &freeptr);
+        if (!v)
+            fprintf(stderr, "journal: ERROR: out of memory for the parity "
+                            "scratch blocks; no parity is updated until the "
+                            "next mount\n");
     }
 
-    time_t   last_save      = time(NULL);
-    time_t   last_retry     = time(NULL);
+    j->last_save_ms = now_ms();
+    j->last_sync_ms = j->last_save_ms;
+    time_t   last_drive_chk = time(NULL);
+    time_t   last_space_chk = time(NULL);
     uint32_t stale_reported = 0;
     int      resync_more    = 0;
+
+    pthread_mutex_lock(&j->bitmap_lock);
+    j->retry_delay = LR_STALE_RETRY_S;
+    pthread_mutex_unlock(&j->bitmap_lock);
 
     while (1) {
         /* Wait for wake signal or interval timeout.
@@ -641,40 +1036,63 @@ static void *worker_thread(void *arg)
         resync_more = 0;
 
         if (!j->running) {
+            pthread_cond_broadcast(&j->drain_cond);
             pthread_mutex_unlock(&j->bitmap_lock);
             break;
         }
         pthread_mutex_unlock(&j->bitmap_lock);
 
-        /* Periodic metadata + bitmap save — done BEFORE the swap so the saved
+        /* Periodic checkpoint, when due — done BEFORE the swap so the saved
          * bitmap contains the dirty positions that are about to be drained.
-         * This ensures crash recovery works: if the process dies after the save
-         * but before (or during) the drain, those positions are re-drained on
-         * the next mount. */
-        if (j->save_interval_s > 0) {
-            time_t now = time(NULL);
-            if (now - last_save >= (time_t)j->save_interval_s) {
-                journal_checkpoint(j);
-                last_save = now;
-            }
+         * Namespace changes logged since the last cycle become durable here
+         * at the latest. */
+        worker_duties(j);
+        intent_sync(s);
+
+        /* A drive treated as missing that has its marker again (its disk
+         * was mounted) is taken back, and what it held up is retried. */
+        time_t cycle_time = time(NULL);
+        int    drives_back = 0;
+        if (cycle_time - last_drive_chk >= LR_STALE_RETRY_S) {
+            last_drive_chk = cycle_time;
+            drives_back = drive_recheck_absent(s) > 0;
         }
 
-        /* Namespace changes logged since the last cycle become durable
-         * here at the latest. */
-        intent_sync(s);
+        /* A parity volume that was full: has room been made? */
+        int space_back = 0;
+        if (s->parity && __atomic_load_n(&s->parity->nospace, __ATOMIC_RELAXED) &&
+            cycle_time - last_space_chk >= LR_STALE_RETRY_S) {
+            last_space_chk = cycle_time;
+            if (parity_has_space(s->parity)) {
+                __atomic_store_n(&s->parity->nospace, 0, __ATOMIC_RELAXED);
+                fprintf(stderr, "journal: the parity volume(s) have room "
+                                "again; files can grow\n");
+                space_back = 1;
+            }
+        }
 
         /* Atomically swap out the bitmap */
         pthread_mutex_lock(&j->bitmap_lock);
 
-        /* Positions an earlier drain could not update are tried again every
-         * so often, and at once when asked (a rebuild has just put data
-         * back).  Not on every cycle: each try costs a lookup and a failed
-         * open per position for as long as the drive stays away. */
-        time_t cycle_time = time(NULL);
-        if (j->stale && (j->retry_pending ||
-                         cycle_time - last_retry >= LR_STALE_RETRY_S)) {
-            bm_merge(&j->bitmap, &j->bitmap_words, j->stale, j->stale_words);
-            last_retry = cycle_time;
+        /* Positions an earlier drain could not update are tried again: at
+         * once when asked (a rebuild has just put data back) or when what
+         * held them up may be gone, otherwise after a delay that grows
+         * while tries achieve nothing.  Not while an fsync is waiting,
+         * unless asked: it would wait for all of them. */
+        int      had_stale    = j->stale != NULL;
+        int      retry        = 0;
+        int      put_back     = 0;
+        uint32_t stale_before = 0;
+        if (j->stale) {
+            int now = j->retry_pending || drives_back || space_back;
+            if (now)
+                j->retry_delay = LR_STALE_RETRY_S;
+            if (now || (cycle_time >= j->next_retry && j->flush_waiters == 0)) {
+                stale_before = bm_count(j->stale, j->stale_words);
+                /* Out of memory: they stay stale, and are tried later. */
+                retry = bm_merge(&j->bitmap, &j->bitmap_words,
+                                 j->stale, j->stale_words) == 0;
+            }
         }
         j->retry_pending = 0;
 
@@ -682,6 +1100,7 @@ static void *worker_thread(void *arg)
         uint32_t  old_words = j->bitmap_words;
         j->bitmap       = NULL;
         j->bitmap_words = 0;
+        uint64_t  my_seq = ++j->swap_seq;
 
         if (np == 0 || bm_is_empty(old_bm, old_words)) {
             /* Nothing to do, or no parity to do it to */
@@ -692,16 +1111,24 @@ static void *worker_thread(void *arg)
              * blocks: the positions cannot be drained, and must not be
              * forgotten either.  They stay stale (and in the bitmap file). */
             if (bm_merge(&j->stale, &j->stale_words, old_bm, old_words) != 0)
-                fprintf(stderr, "journal: out of memory recording positions "
-                                "with stale parity; run a repair\n");
+                journal_lost(j);
             free(old_bm);
             old_bm = NULL;
+        } else if (!(j->unsynced = bm_dup(old_bm, old_words))) {
+            /* No memory for the copy the bitmap file needs while the batch
+             * is drained: put it back and try next cycle. */
+            j->bitmap       = old_bm;
+            j->bitmap_words = old_words;
+            old_bm   = NULL;
+            retry    = 0;
+            put_back = 1;
         } else {
             /* The batch speaks for its positions from here on: publish it
              * for journal_position_stale and take them out of the stale
              * set, which gets back whatever fails again.  Mark processing
              * before releasing the lock so journal_flush can't see a false
              * "empty + idle" window between the swap and the parity writes. */
+            j->unsynced_words = old_words;
             for (uint32_t w = 0; w < old_words && w < j->stale_words; w++)
                 j->stale[w] &= ~old_bm[w];
             for (unsigned p = 0; p < LR_LEV_MAX; p++)
@@ -714,95 +1141,12 @@ static void *worker_thread(void *arg)
         pthread_mutex_unlock(&j->bitmap_lock);
 
         /* Process each dirty position.  drain_position clears a position's
-         * bit in old_bm once its parity is written. */
+         * bit in old_bm once its parity is written.  Then make the writes
+         * durable: until then the whole batch stays in the bitmap file. */
+        uint32_t sync_failed = 0;
         if (old_bm) {
-            unsigned nt = j->nthreads > 0 ? j->nthreads : 1;
-
-            /* Collect the positions */
-            uint32_t pos_count = bm_count(old_bm, old_words);
-            uint32_t *positions = malloc((size_t)pos_count * sizeof(uint32_t));
-            if (positions) {
-                uint32_t idx = 0;
-                for (uint32_t w = 0; w < old_words; w++) {
-                    uint64_t word = old_bm[w];
-                    while (word) {
-                        int bit = __builtin_ctzll(word);
-                        positions[idx++] = w * 64 + (uint32_t)bit;
-                        word &= word - 1;
-                    }
-                }
-            }
-
-            if (nt > pos_count) nt = pos_count;
-
-            parity_work_t *works   = NULL;
-            pthread_t     *threads = NULL;
-            void         **fps     = NULL;
-            int            par_ok  = 0;
-
-            if (positions && nt > 1) {
-                works   = malloc(nt * sizeof(parity_work_t));
-                threads = malloc((nt - 1) * sizeof(pthread_t));
-                fps     = calloc(nt, sizeof(void *));
-                par_ok  = works && threads && fps;
-
-                /* One chunk per thread; scratch vectors for threads 1..nt-1 */
-                for (unsigned t = 0; t < nt && par_ok; t++) {
-                    uint32_t start, count;
-                    journal_chunk(pos_count, nt, t, &start, &count);
-                    works[t].journal   = j;
-                    works[t].batch     = old_bm;
-                    works[t].positions = positions + start;
-                    works[t].count     = count;
-                    if (t == 0) {
-                        works[t].v = v;
-                        continue;
-                    }
-                    works[t].v = lr_alloc_vector((int)(nd + np),
-                                     s->cfg.block_size, &fps[t]);
-                    if (!works[t].v) par_ok = 0;
-                }
-            }
-
-            if (par_ok) {
-                /* Spawn threads 1..nt-1, run chunk 0 inline; a chunk whose
-                 * thread could not be created is run here too. */
-                int *created = calloc(nt - 1, sizeof(int));
-                for (unsigned t = 1; t < nt; t++) {
-                    if (created)
-                        created[t-1] = (pthread_create(&threads[t-1], NULL,
-                                        parity_worker_thread, &works[t]) == 0);
-                }
-                parity_worker_thread(&works[0]);
-                for (unsigned t = 1; t < nt; t++) {
-                    if (created && created[t-1])
-                        pthread_join(threads[t-1], NULL);
-                    else
-                        parity_worker_thread(&works[t]);
-                }
-                free(created);
-            } else if (positions) {
-                /* One thread, or the parallel setup failed */
-                for (uint32_t i = 0; i < pos_count; i++)
-                    drain_position(j, old_bm, positions[i], v);
-            } else {
-                /* No memory for the position list: walk the bitmap */
-                for (uint32_t w = 0; w < old_words; w++) {
-                    uint64_t word = old_bm[w];
-                    while (word) {
-                        int bit = __builtin_ctzll(word);
-                        word &= word - 1;
-                        drain_position(j, old_bm, w * 64 + (uint32_t)bit, v);
-                    }
-                }
-            }
-
-            for (unsigned t = 1; fps && t < nt; t++)
-                free(fps[t]);
-            free(works);
-            free(threads);
-            free(fps);
-            free(positions);
+            drain_batch(j, old_bm, old_words, v);
+            sync_failed = parity_sync(s->parity);
         }
 
         /* Whatever is left in the batch could not be updated: keep it as
@@ -810,12 +1154,21 @@ static void *worker_thread(void *arg)
          * which wait for the attempt, not for it to succeed. */
         pthread_mutex_lock(&j->bitmap_lock);
         if (old_bm) {
+            uint32_t valid = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED);
+            if (sync_failed & ~valid)
+                __atomic_fetch_or(&j->resync_spoiled, sync_failed & ~valid,
+                                  __ATOMIC_RELAXED);
+            if (sync_failed & valid)
+                sync_failed_stale(j, old_bm, j->unsynced, old_words,
+                                  sync_failed & valid);
             if (bm_merge(&j->stale, &j->stale_words, old_bm, old_words) != 0)
-                fprintf(stderr, "journal: out of memory recording positions "
-                                "with stale parity; run a repair\n");
+                journal_lost(j);
             j->inflight       = NULL;
             j->inflight_words = 0;
             free(old_bm);
+            free(j->unsynced);
+            j->unsynced       = NULL;
+            j->unsynced_words = 0;
         }
         uint32_t parked = park_failing_levels(j);
         uint32_t nstale = bm_count(j->stale, j->stale_words);
@@ -828,12 +1181,43 @@ static void *worker_thread(void *arg)
                 j->lvl_stale[p] = NULL;
                 j->lvl_words[p] = 0;
             }
+            j->retry_delay = LR_STALE_RETRY_S;
+        } else if (retry) {
+            /* No better for trying: wait longer before the next try. */
+            if (nstale >= stale_before) {
+                j->retry_delay *= 2;
+                if (j->retry_delay > LR_STALE_RETRY_MAX_S)
+                    j->retry_delay = LR_STALE_RETRY_MAX_S;
+            } else {
+                j->retry_delay = LR_STALE_RETRY_S;
+            }
+            j->next_retry = cycle_time + (time_t)j->retry_delay;
+        } else if (!had_stale) {
+            j->next_retry = cycle_time + (time_t)j->retry_delay;
         }
+        j->stale_count = nstale;
+        int lost = j->lost;
+        j->lost = 0;
         int save_levels   = j->levels_changed;
         j->levels_changed = 0;
         j->processing = 0;
+        /* A batch put back was not attempted: whoever waits for it goes on
+         * waiting, for the cycle that does take it. */
+        if (!put_back)
+            j->done_seq = my_seq;
         pthread_cond_broadcast(&j->drain_cond);
         pthread_mutex_unlock(&j->bitmap_lock);
+
+        if (lost) {
+            /* journal_lost took every level out of use; a pass already
+             * under way may have gone past where the lost position is. */
+            j->resync_levels = 0;
+            fprintf(stderr, "journal: ERROR: out of memory recording which "
+                            "positions have out-of-date parity.  All parity "
+                            "levels are taken out of use and rewritten in "
+                            "full; nothing can be recovered until that is "
+                            "done.\n");
+        }
 
         if (parked) {
             char buf[64];
@@ -849,16 +1233,16 @@ static void *worker_thread(void *arg)
         /* Which levels are in use has changed: the content file must say so
          * before anything relies on a level that is no longer current. */
         if (save_levels)
-            journal_checkpoint(j);
+            journal_checkpoint(s);
 
         if (nstale != stale_reported) {
             if (nstale > 0)
                 fprintf(stderr,
-                        "journal: parity is stale at %u position(s): data "
-                        "there could not be read, or a parity write failed. "
-                        "Blocks at those positions may not be recoverable "
-                        "until the data is back and parity has been "
-                        "recomputed.\n",
+                        "journal: WARNING: parity is stale at %u position(s): "
+                        "data there could not be read, or a parity write "
+                        "failed. Blocks at those positions may not be "
+                        "recoverable until the data is back and parity has "
+                        "been recomputed.\n",
                         nstale);
             else
                 fprintf(stderr,
@@ -951,11 +1335,11 @@ void journal_done(lr_journal *j)
 
         pthread_join(j->worker, NULL);
 
-        /* Clean shutdown: remove the persistent bitmap file, unless there
-         * are positions whose parity could not be brought up to date; those
-         * are saved for the next mount to retry.  Without a worker nothing
-         * was drained, so the file (and the dirty positions loaded from it)
-         * must survive as it is. */
+        /* Clean shutdown: the bitmap file is rewritten with whatever is
+         * still out of date (nothing, normally; positions the drain could
+         * not update otherwise).  Without a worker nothing was drained, so
+         * the file (and the dirty positions loaded from it) must survive as
+         * it is. */
         journal_bitmap_save(j);
     }
 
@@ -965,6 +1349,7 @@ void journal_done(lr_journal *j)
     pthread_cond_destroy(&j->drain_cond);
     free(j->bitmap);
     free(j->stale);
+    free(j->unsynced);
     for (unsigned p = 0; p < LR_LEV_MAX; p++)
         free(j->lvl_stale[p]);
     memset(j, 0, sizeof(*j));
@@ -972,9 +1357,26 @@ void journal_done(lr_journal *j)
 
 void journal_mark_dirty_range(lr_journal *j, uint32_t start, uint32_t count)
 {
+    if (count == 0)
+        return;
     pthread_mutex_lock(&j->bitmap_lock);
-    for (uint32_t i = 0; i < count; i++)
-        bm_set(&j->bitmap, &j->bitmap_words, start + i);
+    int fresh = 0, lost = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        int r = bm_set(&j->bitmap, &j->bitmap_words, start + i);
+        if (r < 0)
+            lost = 1;
+        else if (r > 0)
+            fresh = 1;
+    }
+    /* A position that was not dirty yet goes into the intent log too: it
+     * is what tells a mount after a crash where parity was being caught up,
+     * however long ago the bitmap file was saved.  One already dirty has
+     * been logged since the last checkpoint, or is in the bitmap file it
+     * saved. */
+    if (fresh || lost)
+        intent_log_dirty(j->state, start, count);
+    if (lost)
+        journal_lost(j);
     /* No signal here: drain is timer-driven so the periodic save fires first
      * and captures the dirty bitmap before it is drained (crash recovery).
      * Explicit drains (fsync, unmount) use journal_flush() which signals. */
@@ -986,21 +1388,69 @@ void journal_flush(lr_journal *j)
     pthread_mutex_lock(&j->bitmap_lock);
 
     /* No worker, nobody to wait for (the mount never came up). */
-    if (!j->started) {
+    if (!j->started || !j->running) {
         pthread_mutex_unlock(&j->bitmap_lock);
         return;
     }
 
-    /* Wait until both the bitmap is empty AND the worker has finished
-     * processing the batch it swapped out.  Ask for a cycle before each
-     * wait: positions marked dirty during a drain need another one. */
-    while (j->processing || j->retry_pending || !bitmap_is_empty(j)) {
-        j->wake_pending = 1;
-        pthread_cond_signal(&j->wake_cond);
-        pthread_cond_wait(&j->drain_cond, &j->bitmap_lock);
+    /* Every position dirty now is either in the batch being drained or in
+     * the bitmap the next swap takes: wait for the end of that next batch,
+     * and no longer.  Positions others dirty meanwhile are not waited for,
+     * so a steady writer elsewhere cannot hold this up. */
+    if (j->processing || j->retry_pending || !bitmap_is_empty(j)) {
+        uint64_t target = j->swap_seq + 1;
+        j->flush_waiters++;
+        while (j->done_seq < target && j->running) {
+            j->wake_pending = 1;
+            pthread_cond_signal(&j->wake_cond);
+            pthread_cond_wait(&j->drain_cond, &j->bitmap_lock);
+        }
+        j->flush_waiters--;
     }
 
     pthread_mutex_unlock(&j->bitmap_lock);
+}
+
+void journal_status(lr_journal *j, lr_journal_status *st)
+{
+    memset(st, 0, sizeof(*st));
+    pthread_mutex_lock(&j->bitmap_lock);
+    uint64_t *u = NULL;
+    uint32_t  uw = 0;
+    if (bm_merge(&u, &uw, j->bitmap, j->bitmap_words) == 0 &&
+        bm_merge(&u, &uw, j->inflight, j->inflight_words) == 0)
+        st->dirty = bm_count(u, uw);
+    else
+        st->dirty = bm_count(j->bitmap, j->bitmap_words);
+    free(u);
+    st->stale = bm_count(j->stale, j->stale_words);
+    if (j->stale && j->next_retry > 0) {
+        time_t now = time(NULL);
+        st->retry_in = j->next_retry > now ? (unsigned)(j->next_retry - now) : 0;
+    }
+    st->parked = j->parked;
+    pthread_mutex_unlock(&j->bitmap_lock);
+    /* Owned by the worker: a snapshot is good enough for a report. */
+    st->resync_levels = __atomic_load_n(&j->resync_levels, __ATOMIC_RELAXED);
+    st->resync_pos    = __atomic_load_n(&j->resync_pos, __ATOMIC_RELAXED);
+    st->resync_end    = __atomic_load_n(&j->resync_end, __ATOMIC_RELAXED);
+}
+
+uint32_t journal_unprotected_count(lr_journal *j)
+{
+    pthread_mutex_lock(&j->bitmap_lock);
+    uint64_t *u = NULL;
+    uint32_t  w = 0, n;
+    if (bm_merge(&u, &w, j->bitmap, j->bitmap_words) == 0 &&
+        bm_merge(&u, &w, j->inflight, j->inflight_words) == 0 &&
+        bm_merge(&u, &w, j->stale, j->stale_words) == 0)
+        n = bm_count(u, w);
+    else
+        n = bm_count(j->bitmap, j->bitmap_words) +
+            bm_count(j->stale, j->stale_words);
+    free(u);
+    pthread_mutex_unlock(&j->bitmap_lock);
+    return n;
 }
 
 uint32_t journal_stale_levels(lr_journal *j, uint32_t pos)
@@ -1055,10 +1505,21 @@ void journal_retry_stale(lr_journal *j)
     pthread_mutex_unlock(&j->bitmap_lock);
 }
 
+int journal_set_bitmap_paths(lr_journal *j, const char *const *paths,
+                             unsigned n)
+{
+    if (n > 8)
+        n = 8;
+    j->bitmap_npaths = n;
+    for (unsigned i = 0; i < n; i++)
+        snprintf(j->bitmap_paths[i], sizeof(j->bitmap_paths[i]), "%s", paths[i]);
+    return journal_bitmap_load(j);
+}
+
 int journal_set_bitmap_path(lr_journal *j, const char *path)
 {
-    snprintf(j->bitmap_path, sizeof(j->bitmap_path), "%s", path);
-    return journal_bitmap_load(j); /* restore dirty positions from previous run */
+    int r = journal_set_bitmap_paths(j, &path, 1);
+    return r < 0 ? -1 : 0;
 }
 
 void journal_scrub_request(lr_journal *j)

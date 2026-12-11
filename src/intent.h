@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <limits.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 struct lr_state;
 struct lr_file;
@@ -18,14 +19,21 @@ struct lr_symlink;
  * unmount.  Between two saves every create, unlink, rename, mkdir, rmdir,
  * symlink, truncate, attribute change and change of a file's parity
  * positions is appended to `<first_content_path>.log` as it happens, in the
- * same critical section that changes the in-memory state.  The log is cut
- * back to its header each time the content file is saved (and the bitmap
- * with it), and removed at a clean unmount.
+ * same critical section that changes the in-memory state.  So is every
+ * range of positions that becomes dirty (a `dirty` record, appended under
+ * the journal's bitmap_lock when a write sets a bit that was clear).
  *
- * A log found at mount therefore means the last shutdown was not clean.  Its
- * records are applied on top of the content file, each file's recorded size
- * is compared with the real file, and every position touched on the way is
- * marked dirty.  See intent_recover.
+ * A checkpoint (journal_checkpoint) takes its snapshot of the content file
+ * and of the dirty positions, and appends a `gen` marker in the same
+ * critical section; it then writes the files with no lock held.  Once they
+ * are on disk the log is rewritten to hold only what came after the marker.
+ * The log is removed at a clean unmount.
+ *
+ * A log found at mount therefore means the last shutdown was not clean.  The
+ * records after the marker of the generation that was loaded are applied on
+ * top of the content file, each file's recorded size is compared with the
+ * real file, and every position touched on the way, or named by a dirty
+ * record, is marked dirty.  See intent_recover.
  *
  * Appends are not fsynced one by one: they survive the daemon dying, which
  * is the common case.  fsync and fsyncdir on the mount sync the log, and the
@@ -44,20 +52,29 @@ struct lr_symlink;
  *   rename|FROM|TO                   move a file, a symlink, or a directory
  *                                    with everything below it; whatever was
  *                                    at TO is replaced
+ *   dirty|START|COUNT                parity at these positions may not match
+ *                                    the data
+ *   gen|N                            the records after this follow content
+ *                                    generation N
  * Replay stops at the first line that is incomplete or fails its CRC.
  */
 typedef struct lr_intent {
     int             fd;
     char            path[PATH_MAX + 8];
     pthread_mutex_t lock;
-    int             unsynced;   /* appended since the last fsync */
-    int             failed;     /* an append or sync failed since the last reset */
+    uint64_t        appended;     /* records appended so far */
+    uint64_t        synced;       /* ... of which known to be on the disk */
+    int             dir_unsynced; /* the file was replaced since the last sync */
+    int             failed;       /* an append or sync failed since the last reset */
+    unsigned        fails;        /* failures so far */
+    unsigned        mark_fails;   /* ... when the last marker was written */
 } lr_intent;
 
 typedef struct {
     int      found;      /* a log was there: the last shutdown was not clean */
     int      replayed;   /* its records applied to the loaded state */
-    unsigned records;    /* how many */
+    unsigned records;    /* how many changes to the namespace */
+    unsigned dirty;      /* how many records of positions being written */
     unsigned resized;    /* files whose size on disk differed from the record */
     unsigned torn;       /* 1 if the log ended in a damaged line */
 } lr_intent_recovery;
@@ -101,10 +118,33 @@ void intent_log_rename(struct lr_state *s, const char *from, const char *to);
  */
 int  intent_sync(struct lr_state *s);
 
+/* Append the record of a range of positions becoming dirty.  Caller holds
+ * the journal's bitmap_lock; a no-op without a log. */
+void intent_log_dirty(struct lr_state *s, uint32_t start, uint32_t count);
+
 /*
- * Cut the log back to a header for the current generation.  Call with
- * state_lock held, right after the bitmap and the content file have been
- * saved, so that everything the dropped records described is on disk.
+ * Append the marker of generation s->generation: what follows it describes
+ * changes made after the snapshot a checkpoint is taking.  Call in the
+ * critical section that takes it (state_lock for reading, and the journal's
+ * bitmap_lock).  Returns the offset just past the marker, or -1 (no log, or
+ * the write failed).
+ */
+off_t intent_mark(struct lr_state *s);
+
+/*
+ * The content file of generation `gen` (and the bitmap) are on disk: drop
+ * everything before the marker at `mark`, as returned by intent_mark.  The
+ * file is replaced (temp file, fsync, rename); appends wait only for the
+ * switch.  With mark < 0 (the marker could not be written) nothing is done.
+ * Call with the save lock held (one checkpoint at a time) and state_lock not
+ * held.  Returns 0, or -1 if the log was left as it was.
+ */
+int  intent_compact(struct lr_state *s, off_t mark, uint64_t gen);
+
+/*
+ * Cut the log back to a header for the current generation, dropping every
+ * record.  Call only when nothing can append and the content file just
+ * saved holds everything (intent_open does).
  */
 int  intent_reset(struct lr_state *s);
 

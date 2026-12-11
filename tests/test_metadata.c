@@ -718,6 +718,62 @@ static void test_parity_levels_persisted(void)
     cleanup();
 }
 
+/* A file with no blocks holds no positions: its stale start does not move
+ * the high-water mark (the positions below it would be lost), and is
+ * cleared. */
+static void test_empty_file_start_ignored(void)
+{
+    write_content(CONTENT_PATH,
+                  "# drive_next_free: d0 4\n"
+                  "file|d0|/a|262144|0|4|1000000|0|100644|0|0\n"
+                  "file|d0|/empty|0|100|0|1000000|0|100644|0|0\n");
+    lr_config cfg; make_config(&cfg);
+    lr_state  s;   state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), 0);
+    ASSERT_INT_EQ(s.drives[0].pos_alloc.next_free, 4);
+    lr_file *e = state_find_file(&s, "/empty");
+    ASSERT(e != NULL);
+    if (e)
+        ASSERT_INT_EQ(e->parity_pos_start, 0);
+    ASSERT_INT_EQ(s.recover_dirty_count, 0);
+    state_done(&s);
+    cleanup();
+}
+
+/* A record whose block count does not match its size is not extended from
+ * its stored start (that would take positions another file holds): it gets
+ * a range of its own, and both ranges are recorded as suspect. */
+static void test_mismatched_record_replaced(void)
+{
+    write_content(CONTENT_PATH,
+                  "# drive_next_free: d0 8\n"
+                  "file|d0|/a|131072|0|2|1000000|0|100644|0|0\n"
+                  "file|d0|/b|196608|2|1|1000000|0|100644|0|0\n"
+                  "file|d0|/c|131072|3|2|1000000|0|100644|0|0\n");
+    lr_config cfg; make_config(&cfg);
+    lr_state  s;   state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), 0);
+    lr_file *b = state_find_file(&s, "/b");
+    lr_file *c = state_find_file(&s, "/c");
+    ASSERT(b != NULL && c != NULL);
+    if (b && c) {
+        ASSERT_INT_EQ(b->block_count, 3);
+        ASSERT(b->parity_pos_start >= c->parity_pos_start + c->block_count ||
+               b->parity_pos_start + b->block_count <= c->parity_pos_start);
+        ASSERT(state_find_file_at_pos(&s, 0, b->parity_pos_start) == b);
+        ASSERT(state_find_file_at_pos(&s, 0, 3) == c);
+    }
+    ASSERT_INT_EQ(s.recover_dirty_count, 2);
+    ASSERT_INT_EQ(s.recover_dirty[0].start, 2);       /* the stored range */
+    ASSERT_INT_EQ(s.recover_dirty[0].count, 1);
+    if (b) {
+        ASSERT_INT_EQ(s.recover_dirty[1].start, b->parity_pos_start);
+        ASSERT_INT_EQ(s.recover_dirty[1].count, 3);
+    }
+    state_done(&s);
+    cleanup();
+}
+
 int main(void)
 {
     printf("test_metadata\n");
@@ -736,5 +792,7 @@ int main(void)
     RUN(test_unknown_drive_refused);
     RUN(test_drive_order_change_detected);
     RUN(test_parity_levels_persisted);
+    RUN(test_empty_file_start_ignored);
+    RUN(test_mismatched_record_replaced);
     REPORT();
 }

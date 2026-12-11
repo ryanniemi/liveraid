@@ -1,3 +1,4 @@
+#define _GNU_SOURCE          /* fallocate, SEEK_DATA */
 #include "parity.h"
 #include "journal.h"
 
@@ -9,6 +10,9 @@
 #include <errno.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <sys/statvfs.h>
+#include <linux/falloc.h>
 
 /* ------------------------------------------------------------------ */
 /* Vector allocator                                                     */
@@ -75,8 +79,111 @@ void parity_gen_matrix(uint8_t *m, unsigned nd, unsigned np)
 /* Parity file open / close                                            */
 /* ------------------------------------------------------------------ */
 
+static int write_header(int fd, const char *array_id, unsigned level,
+                        uint32_t block_size)
+{
+    char hdr[LR_PARITY_HDR];
+    memset(hdr, 0, sizeof(hdr));
+    snprintf(hdr, sizeof(hdr),
+             "liveraid parity\nversion: 1\narray: %s\nlevel: %u\n"
+             "blocksize: %u\n", array_id, level, block_size);
+    size_t done = 0;
+    while (done < sizeof(hdr)) {
+        ssize_t n = pwrite(fd, hdr + done, sizeof(hdr) - done, (off_t)done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        done += (size_t)n;
+    }
+    return fsync(fd);
+}
+
+/*
+ * Check (or, for a new file, write) the header of parity level `level`
+ * (1-based).  Returns 0, -1 when the header cannot be written (the level is
+ * then left out), or LR_PARITY_REFUSE.
+ */
+static int check_header(int fd, const char *path, const char *array_id,
+                        unsigned level, uint32_t block_size)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return -1;
+    /* Parity reveals data: whoever can read it can read every file whose
+     * block is alone at a position.  Keep it to the owner. */
+    if (st.st_mode & 077)
+        fchmod(fd, st.st_mode & 0700);
+
+    char hdr[LR_PARITY_HDR + 1];
+    ssize_t got = 0;
+    if (st.st_size > 0) {
+        got = pread(fd, hdr, LR_PARITY_HDR, 0);
+        if (got < 0) {
+            fprintf(stderr, "parity_open: cannot read the header of '%s': %s\n",
+                    path, strerror(errno));
+            return -1;
+        }
+    }
+    hdr[got > 0 ? got : 0] = '\0';
+
+    if (st.st_size == 0 ||
+        (st.st_size <= LR_PARITY_HDR && strncmp(hdr, "liveraid parity\n", 16) == 0)) {
+        /* New, or a parity file with nothing after its header (an array
+         * that never held data, or a header that was being written when we
+         * stopped): nothing is lost by writing it again. */
+        if (write_header(fd, array_id, level, block_size) != 0) {
+            fprintf(stderr, "parity_open: cannot write the header of '%s': %s\n",
+                    path, strerror(errno));
+            return -1;
+        }
+        return 0;
+    }
+
+    if (strncmp(hdr, "liveraid parity\n", 16) != 0) {
+        fprintf(stderr,
+                "parity_open: '%s' is not a liveraid parity file (or was "
+                "written by an older version).  Move it out of the way to "
+                "start this level over.\n", path);
+        return LR_PARITY_REFUSE;
+    }
+    unsigned ver = 0, lev = 0, bs = 0;
+    char arr[64] = "";
+    const char *q;
+    if ((q = strstr(hdr, "\nversion: "))   != NULL) sscanf(q + 10, "%u", &ver);
+    if ((q = strstr(hdr, "\narray: "))     != NULL) sscanf(q + 8, "%63s", arr);
+    if ((q = strstr(hdr, "\nlevel: "))     != NULL) sscanf(q + 8, "%u", &lev);
+    if ((q = strstr(hdr, "\nblocksize: ")) != NULL) sscanf(q + 12, "%u", &bs);
+
+    if (ver != 1) {
+        fprintf(stderr, "parity_open: '%s' is parity format version %u; this "
+                        "liveraid understands version 1\n", path, ver);
+        return LR_PARITY_REFUSE;
+    }
+    if (strcmp(arr, array_id) != 0) {
+        fprintf(stderr,
+                "parity_open: '%s' belongs to another liveraid array.  Is the "
+                "right disk mounted there?  If that array is gone, remove the "
+                "file to start this level over.\n", path);
+        return LR_PARITY_REFUSE;
+    }
+    if (lev != level) {
+        fprintf(stderr,
+                "parity_open: '%s' holds parity level %u of this array but is "
+                "configured as level %u.  Were the parity paths (or disks) "
+                "exchanged?\n", path, lev, level);
+        return LR_PARITY_REFUSE;
+    }
+    if (bs != block_size) {
+        fprintf(stderr, "parity_open: '%s' was written with blocksize %u, the "
+                        "config says %u\n", path, bs, block_size);
+        return LR_PARITY_REFUSE;
+    }
+    return 0;
+}
+
 int parity_open(lr_parity_handle *ph, const lr_config *cfg,
-                unsigned must_exist)
+                const char *array_id, unsigned must_exist)
 {
     unsigned nd = cfg->drive_count;
     unsigned np = cfg->parity_levels;
@@ -95,11 +202,52 @@ int parity_open(lr_parity_handle *ph, const lr_config *cfg,
          * is not there, the likeliest reason is that the parity disk is not
          * mounted, and a new, empty file in the directory underneath would
          * then be read as parity. */
-        int flags = O_RDWR | (i < must_exist ? 0 : O_CREAT);
-        ph->fds[i] = open(cfg->parity_path[i], flags, 0600);
-        if (ph->fds[i] < 0)
+        int flags = O_RDWR | O_CLOEXEC | (i < must_exist ? 0 : O_CREAT);
+        int fd = open(cfg->parity_path[i], flags, 0600);
+        if (fd < 0) {
             fprintf(stderr, "parity_open: cannot open parity level %u ('%s'): "
                             "%s\n", i + 1, cfg->parity_path[i], strerror(errno));
+            continue;
+        }
+        /* Two levels in one file (through a link, or a path spelled two
+         * ways) would overwrite each other. */
+        struct stat st;
+        int alias = -1;
+        if (fstat(fd, &st) == 0)
+            for (unsigned k = 0; k < i; k++) {
+                struct stat ost;
+                if (ph->fds[k] >= 0 && fstat(ph->fds[k], &ost) == 0 &&
+                    ost.st_dev == st.st_dev && ost.st_ino == st.st_ino)
+                    alias = (int)k;
+            }
+        if (alias >= 0) {
+            fprintf(stderr, "parity_open: parity levels %d and %u are the "
+                            "same file ('%s')\n", alias + 1, i + 1,
+                    cfg->parity_path[i]);
+            close(fd);
+            parity_close(ph);
+            return LR_PARITY_REFUSE;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            fprintf(stderr, "parity_open: parity file '%s' is in use by "
+                            "another process (another array?)\n",
+                    cfg->parity_path[i]);
+            close(fd);
+            parity_close(ph);
+            return LR_PARITY_REFUSE;
+        }
+        int rc = check_header(fd, cfg->parity_path[i], array_id, i + 1,
+                              cfg->block_size);
+        if (rc == LR_PARITY_REFUSE) {
+            close(fd);
+            parity_close(ph);
+            return LR_PARITY_REFUSE;
+        }
+        if (rc != 0) {
+            close(fd);
+            continue;
+        }
+        ph->fds[i] = fd;
     }
 
     if (nd == 0 || np == 0)
@@ -141,7 +289,7 @@ int64_t parity_level_size(const lr_parity_handle *ph, unsigned lev)
     struct stat st;
     if (lev >= ph->levels || ph->fds[lev] < 0 || fstat(ph->fds[lev], &st) != 0)
         return -1;
-    return (int64_t)st.st_size;
+    return st.st_size > LR_PARITY_HDR ? (int64_t)st.st_size - LR_PARITY_HDR : 0;
 }
 
 uint32_t parity_check_levels(lr_state *s, int quiet)
@@ -197,9 +345,46 @@ uint32_t parity_check_levels(lr_state *s, int quiet)
     return valid;
 }
 
+uint32_t parity_sync(lr_parity_handle *ph)
+{
+    uint32_t failed = 0;
+    for (unsigned i = 0; i < ph->levels && i < LR_LEV_MAX; i++) {
+        if (ph->fds[i] < 0)
+            continue;
+        if (fdatasync(ph->fds[i]) != 0) {
+            failed |= 1u << i;
+            if (ph->write_errno[i] == 0)
+                ph->write_errno[i] = errno ? errno : EIO;
+        }
+    }
+    return failed;
+}
+
+/* Room enough to be worth trying again: some blocks' worth, and not just
+ * the reserve the filesystem keeps back. */
+#define LR_PARITY_SPACE_MIN (64ull << 20)
+
+int parity_has_space(const lr_parity_handle *ph)
+{
+    for (unsigned i = 0; i < ph->levels && i < LR_LEV_MAX; i++) {
+        if (ph->fds[i] < 0)
+            continue;
+        struct statvfs sv;
+        if (fstatvfs(ph->fds[i], &sv) != 0)
+            return 0;
+        uint64_t avail = (uint64_t)sv.f_bavail * sv.f_frsize;
+        uint64_t want  = LR_PARITY_SPACE_MIN + 16ull * ph->block_size;
+        if (avail < want)
+            return 0;
+    }
+    return 1;
+}
+
 void parity_close(lr_parity_handle *ph)
 {
     unsigned i;
+    /* Normally a no-op: the journal syncs after every drain. */
+    parity_sync(ph);
     for (i = 0; i < LR_LEV_MAX; i++) {
         if (ph->fds[i] >= 0) {
             close(ph->fds[i]);
@@ -222,7 +407,7 @@ int parity_read_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
     if (lev >= ph->levels || ph->fds[lev] < 0)
         return -1;
 
-    off_t  offset = (off_t)pos * ph->block_size;
+    off_t  offset = LR_PARITY_HDR + (off_t)pos * ph->block_size;
     size_t done   = 0;
 
     /* A short count is not the end of the file until a read returns 0: a
@@ -258,8 +443,22 @@ int parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
         return -1;
     }
 
-    off_t  offset = (off_t)pos * ph->block_size;
+    off_t  offset = LR_PARITY_HDR + (off_t)pos * ph->block_size;
     size_t done   = 0;
+
+    /* A block of zeros (the position holds nothing, or only holes) is kept
+     * as a hole: parity space then follows the data rather than the
+     * positions, as it does for sparse files.  Its last byte is written, so
+     * that the block is inside the file: a block past the end reads as
+     * never written.  Where holes cannot be punched it is written out. */
+    const unsigned char *b = buf;
+    if (ph->block_size > 1 && b[0] == 0 &&
+        memcmp(b, b + 1, ph->block_size - 1) == 0 &&
+        fallocate(ph->fds[lev], FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                  offset, ph->block_size - 1) == 0) {
+        done = ph->block_size - 1;
+    }
+
     while (done < ph->block_size) {
         ssize_t n = pwrite(ph->fds[lev], (const char *)buf + done,
                            ph->block_size - done, offset + (off_t)done);
@@ -271,6 +470,8 @@ int parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
             continue;
         if (n == 0)
             errno = ENOSPC;
+        if (errno == ENOSPC || errno == EDQUOT)
+            __atomic_store_n(&ph->nospace, 1, __ATOMIC_RELAXED);
         return -1;
     }
     return 0;
@@ -313,16 +514,45 @@ static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
         memset(buf, 0, bs);
         return 0;
     }
+    if (state_drive_absent(s, d))
+        return -1;
 
-    int fd = open(f->real_path, O_RDONLY);
+    int fd = open(f->real_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
-    ssize_t n = pread(fd, buf, bs, offset);
+
+    /* A block that is all hole is zeros: no need to read it. */
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size >= offset + (off_t)want) {
+        off_t data = lseek(fd, offset, SEEK_DATA);
+        if ((data < 0 && errno == ENXIO) ||
+            (data >= 0 && data >= offset + (off_t)want)) {
+            close(fd);
+            memset(buf, 0, bs);
+            return 0;
+        }
+    }
+
+    /* Only the bytes the record covers: parity must describe what the
+     * content file says the file holds, which is what a rebuild writes
+     * back, not anything the real file has beyond it. */
+    size_t done = 0;
+    while (done < want) {
+        ssize_t n = pread(fd, (char *)buf + done, want - done,
+                          offset + (off_t)done);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
+    }
     close(fd);
-    if (n < (ssize_t)want)
+    if (done < want)
         return -1;
-    if (n < (ssize_t)bs)
-        memset((char *)buf + n, 0, bs - (size_t)n);
+    if (want < bs)
+        memset((char *)buf + want, 0, bs - want);
     return 0;
 }
 
@@ -653,6 +883,17 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
             }
         }
         pthread_rwlock_unlock(&s->parity_lock);
+    }
+
+    /* What was fixed is fixed once it is on the disk. */
+    if (repair && result->parity_fixed > 0) {
+        uint32_t sf = parity_sync(s->parity);
+        if (sf) {
+            fprintf(stderr, "repair: ERROR: syncing the repaired parity "
+                            "failed (%s); run the repair again\n",
+                    strerror(s->parity->write_errno[__builtin_ctz(sf)]));
+            result->read_errors++;
+        }
     }
 
     free(freeptr);

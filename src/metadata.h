@@ -29,12 +29,29 @@ int metadata_load(lr_state *s);
 /*
  * Save state to every path in cfg.content_paths, each atomically
  * (temp file, fsync, rename, fsync of the directory).  A path that fails
- * keeps the file it had.  Callers hold state_lock (reading is enough);
- * concurrent saves are serialised here.
+ * keeps the file it had.  Call with no lock held: it takes the save lock,
+ * then state_lock (read) only while the image is built; the disk writes
+ * happen with state_lock released.
  *
  * Returns 0 if every path was written, 1 if only some were, -1 if none.
  */
 int metadata_save(lr_state *s);
+
+/* The parts of a save, for a checkpoint that does more under the same
+ * locks (journal.c).  Lock order: the save lock, then state_lock.
+ *
+ * metadata_build: the image of a new generation, into a malloc'd buffer.
+ *   Caller holds the save lock and state_lock (read).  0 or -1.
+ * metadata_write: that image to every content path.  Caller holds the save
+ *   lock only.  Returns as metadata_save. */
+/* fsync the directory holding path, so a rename into it survives a
+ * crash.  0, or -1 with errno set. */
+int  metadata_fsync_parent_dir(const char *path);
+
+void metadata_save_lock(void);
+void metadata_save_unlock(void);
+int  metadata_build(lr_state *s, char **buf, size_t *len);
+int  metadata_write(lr_state *s, const char *buf, size_t len);
 
 /* ------------------------------------------------------------------ */
 /* Records, shared with the intent log (intent.c)                      */
@@ -66,5 +83,8 @@ void metadata_put_symlink(FILE *out, const lr_symlink *sl);
 void     metadata_put_escaped(FILE *out, const char *str);
 void     metadata_unescape(char *str);
 uint32_t metadata_crc32(const void *buf, size_t len);
+
+/* The same CRC over pieces: start with crc = 0, feed each piece in order. */
+uint32_t metadata_crc32_update(uint32_t crc, const void *buf, size_t len);
 
 #endif /* LR_METADATA_H */

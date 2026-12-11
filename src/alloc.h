@@ -51,4 +51,12 @@ uint32_t alloc_positions(lr_pos_allocator *a, uint32_t count);
  */
 void     free_positions(lr_pos_allocator *a, uint32_t start, uint32_t count);
 
+/*
+ * Take the `count` positions starting at `start`, if all of them are free:
+ * inside one free extent, or at the high-water mark (bumping it).  Used to
+ * grow a file in place.  Returns 0, or -1 with nothing changed (some are in
+ * use, the namespace would overflow, or memory ran out splitting an extent).
+ */
+int      alloc_take(lr_pos_allocator *a, uint32_t start, uint32_t count);
+
 #endif /* LR_ALLOC_H */
