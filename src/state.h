@@ -46,6 +46,9 @@ typedef struct lr_file {
     uid_t    uid;
     gid_t    gid;
     int      open_count;        /* number of open FUSE file handles, guarded by state_lock */
+    uint32_t change_seq;        /* bumped whenever the content, size or positions change or
+                                 * the file is opened; a live rebuild compares it before
+                                 * putting a reconstruction in the file's place */
     int      unlinked;          /* removed from the namespace while handles were still open:
                                  * no longer in file_table/file_list, owns no parity positions,
                                  * freed when the last handle is released */
@@ -115,6 +118,37 @@ typedef struct lr_state {
 
     pthread_rwlock_t  state_lock;
 
+    /* Keeps parity updates and scrub apart.  A drain or resync holds it
+     * shared while it reads one position's data and writes its parity; scrub
+     * holds it exclusively while it reads, compares and repairs one position,
+     * so a repair can never put back parity computed from data that a drain
+     * has since superseded.  Taken before state_lock. */
+    pthread_rwlock_t  parity_lock;
+
+    /* Keeps data writes and recovery apart.  lr_write2 holds it shared from
+     * before its pwrite until the positions are marked dirty; recovery holds
+     * it exclusively, so it never decodes with data that is newer than the
+     * parity it has just checked.  Taken before state_lock. */
+    pthread_rwlock_t  write_lock;
+
+    /* Content-file generation: one more with every save.  The loader takes
+     * the valid copy with the highest generation. */
+    uint64_t          generation;
+    int               content_loaded;   /* a content file was found and loaded */
+
+    /* Parity levels that are initialised and current everywhere except at
+     * positions the journal reports (bit p = level p+1).  A level that is
+     * new, was unavailable, failed a write, or whose file came back empty is
+     * not valid until a resync has rewritten all of it; recovery uses valid
+     * levels only.  Saved in the content file. */
+    uint32_t          parity_valid;
+    unsigned          parity_known;     /* levels the content file knew about */
+
+    /* Set by metadata_load when a drive's place among the `data` lines is
+     * not the one it had when parity was written: every level must be
+     * recomputed. */
+    int               drive_order_changed;
+
     /* Per-drive sorted position index for parity worker lookup */
     lr_pos_entry     *pos_index[LR_DRIVE_MAX];
     uint32_t          pos_index_count[LR_DRIVE_MAX];
@@ -128,6 +162,23 @@ typedef struct lr_state {
     /* Set to 1 by lr_destroy after metadata_save; prevents duplicate save
      * in the post-fuse_main cleanup block in main(). */
     int               metadata_saved;
+
+    /* Set by lr_init: the filesystem was actually served.  Nothing can have
+     * changed otherwise, so main() saves nothing on the way out. */
+    int               mounted;
+
+    /* Instance lock (see lock.h); -1 when not held. */
+    int               lock_fd;
+
+    /* Intent log (see intent.h); NULL when there is none. */
+    struct lr_intent *ilog;
+
+    /* Filled by intent_recover after an unclean shutdown: position ranges
+     * whose parity may not match the data.  main() marks them dirty once the
+     * journal exists, then frees the list. */
+    lr_extent        *recover_dirty;
+    unsigned          recover_dirty_count;
+    unsigned          recover_dirty_cap;
 } lr_state;
 
 extern lr_state *g_state;
@@ -188,5 +239,37 @@ void state_rebuild_pos_index(lr_state *s, unsigned drive_idx);
 
 /* Binary search: find file on drive_idx that has data at position pos. */
 lr_file *state_find_file_at_pos(lr_state *s, unsigned drive_idx, uint32_t pos);
+
+/*--------------------------------------------------------------------
+ * Threads
+ *------------------------------------------------------------------*/
+
+/*
+ * pthread_create for a background thread, with SIGTERM, SIGINT and SIGHUP
+ * blocked in it.  Those must reach the thread that runs the FUSE loop: it is
+ * the one whose blocking read the signal has to interrupt for the shutdown
+ * to begin.
+ */
+int lr_thread_create(pthread_t *t, void *(*fn)(void *), void *arg);
+
+/*--------------------------------------------------------------------
+ * Whole-tree operations
+ *------------------------------------------------------------------*/
+
+/*
+ * Move the record at `from` (a file, symlink or directory) and every record
+ * below it to `to`: vpaths are rewritten, files get their new real path, and
+ * the tables are re-keyed.  Records already at the destination are the
+ * caller's to remove first.  Caller holds state_lock for writing.
+ */
+void state_rename_tree(lr_state *s, const char *from, const char *to);
+
+/*
+ * Rebuild every drive's position allocator from the file records: the
+ * positions in use are exactly those the files have, everything else below
+ * the high-water mark is free.  The high-water mark is kept unless a file
+ * reaches past it.  Also rebuilds the position indexes.
+ */
+void state_rebuild_allocators(lr_state *s);
 
 #endif /* LR_STATE_H */

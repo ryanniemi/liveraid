@@ -11,7 +11,8 @@ VERSION   := v0.01.$(shell printf '%04d' $(BUILD_NUM))
 # Main sources (everything except the auto-generated version.c)
 SRC_SRCS = src/main.c src/config.c src/state.c src/alloc.c \
            src/metadata.c src/fuse_ops.c src/parity.c src/journal.c \
-           src/lr_hash.c src/lr_list.c src/rebuild.c src/ctrl.c
+           src/lr_hash.c src/lr_list.c src/rebuild.c src/ctrl.c \
+           src/lock.c src/intent.c
 OBJS = $(SRC_SRCS:.c=.o)
 DEPS = $(OBJS:.o=.d) src/version.d
 
@@ -42,7 +43,8 @@ TEST_LDFLAGS = -lpthread
 
 TEST_BINS = tests/test_alloc tests/test_hash tests/test_list \
             tests/test_state tests/test_metadata tests/test_config \
-            tests/test_journal tests/test_parity
+            tests/test_journal tests/test_parity tests/test_lock \
+            tests/test_intent
 
 tests/test_alloc: tests/test_alloc.c src/alloc.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^
@@ -62,11 +64,17 @@ tests/test_metadata: tests/test_metadata.c src/metadata.c src/state.c src/alloc.
 tests/test_config: tests/test_config.c src/config.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^
 
-tests/test_journal: tests/test_journal.c src/journal.c src/parity.c src/metadata.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c
+tests/test_journal: tests/test_journal.c src/journal.c src/parity.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LDFLAGS) -lisal
 
-tests/test_parity: tests/test_parity.c src/parity.c src/journal.c src/metadata.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c
+tests/test_parity: tests/test_parity.c src/parity.c src/journal.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c
 	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LDFLAGS) -lisal
+
+tests/test_lock: tests/test_lock.c src/lock.c
+	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LDFLAGS)
+
+tests/test_intent: tests/test_intent.c src/intent.c src/metadata.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c
+	$(CC) $(TEST_CFLAGS) -o $@ $^ $(TEST_LDFLAGS)
 
 test: $(TEST_BINS)
 	@rc=0; for t in $(TEST_BINS); do $$t || rc=1; done; exit $$rc

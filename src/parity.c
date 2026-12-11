@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 /* ------------------------------------------------------------------ */
 /* Vector allocator                                                     */
@@ -74,7 +75,8 @@ void parity_gen_matrix(uint8_t *m, unsigned nd, unsigned np)
 /* Parity file open / close                                            */
 /* ------------------------------------------------------------------ */
 
-int parity_open(lr_parity_handle *ph, const lr_config *cfg)
+int parity_open(lr_parity_handle *ph, const lr_config *cfg,
+                unsigned must_exist)
 {
     unsigned nd = cfg->drive_count;
     unsigned np = cfg->parity_levels;
@@ -89,13 +91,15 @@ int parity_open(lr_parity_handle *ph, const lr_config *cfg)
         ph->fds[i] = -1;
 
     for (i = 0; i < np; i++) {
-        ph->fds[i] = open(cfg->parity_path[i], O_RDWR | O_CREAT, 0644);
-        if (ph->fds[i] < 0) {
-            fprintf(stderr, "parity_open: cannot open '%s': %s\n",
-                    cfg->parity_path[i], strerror(errno));
-            parity_close(ph);
-            return -1;
-        }
+        /* A level the array already has is never created here.  If its file
+         * is not there, the likeliest reason is that the parity disk is not
+         * mounted, and a new, empty file in the directory underneath would
+         * then be read as parity. */
+        int flags = O_RDWR | (i < must_exist ? 0 : O_CREAT);
+        ph->fds[i] = open(cfg->parity_path[i], flags, 0600);
+        if (ph->fds[i] < 0)
+            fprintf(stderr, "parity_open: cannot open parity level %u ('%s'): "
+                            "%s\n", i + 1, cfg->parity_path[i], strerror(errno));
     }
 
     if (nd == 0 || np == 0)
@@ -123,6 +127,76 @@ int parity_open(lr_parity_handle *ph, const lr_config *cfg)
     return 0;
 }
 
+uint32_t parity_open_mask(const lr_parity_handle *ph)
+{
+    uint32_t m = 0;
+    for (unsigned i = 0; i < ph->levels; i++)
+        if (ph->fds[i] >= 0)
+            m |= 1u << i;
+    return m;
+}
+
+int64_t parity_level_size(const lr_parity_handle *ph, unsigned lev)
+{
+    struct stat st;
+    if (lev >= ph->levels || ph->fds[lev] < 0 || fstat(ph->fds[lev], &st) != 0)
+        return -1;
+    return (int64_t)st.st_size;
+}
+
+uint32_t parity_check_levels(lr_state *s, int quiet)
+{
+    lr_parity_handle *ph = s->parity;
+    if (!ph)
+        return 0;
+
+    uint32_t max_pos = 0;
+    for (unsigned d = 0; d < s->drive_count; d++)
+        if (s->drives[d].pos_alloc.next_free > max_pos)
+            max_pos = s->drives[d].pos_alloc.next_free;
+
+    uint32_t open_mask = parity_open_mask(ph);
+    uint32_t all       = ph->levels >= 32 ? 0xFFFFFFFFu : (1u << ph->levels) - 1;
+
+    /* An array with nothing in it has nothing to be out of date with. */
+    if (!s->content_loaded || max_pos == 0)
+        return open_mask;
+
+    uint32_t valid = s->parity_valid & all;
+
+    if (s->drive_order_changed)
+        valid = 0;
+
+    for (unsigned p = 0; p < ph->levels; p++) {
+        uint32_t bit = 1u << p;
+        if (!(valid & bit)) {
+            if (!quiet && (open_mask & bit) && !s->drive_order_changed)
+                fprintf(stderr, "liveraid: parity level %u is not initialised "
+                                "and will be written in full\n", p + 1);
+            continue;
+        }
+        if (!(open_mask & bit)) {
+            if (!quiet)
+                fprintf(stderr,
+                        "liveraid: WARNING: parity level %u is unavailable.  "
+                        "It is not used or updated, and will be rewritten in "
+                        "full once its file is back.\n", p + 1);
+            valid &= ~bit;
+        } else if (parity_level_size(ph, p) == 0) {
+            /* Every drained position has been written, so an empty file
+             * under an array that holds data is a new one (a replaced
+             * parity disk), not this level's parity. */
+            if (!quiet)
+                fprintf(stderr,
+                        "liveraid: parity level %u ('%s') is empty although "
+                        "the array holds data; it will be written in full\n",
+                        p + 1, s->cfg.parity_path[p]);
+            valid &= ~bit;
+        }
+    }
+    return valid;
+}
+
 void parity_close(lr_parity_handle *ph)
 {
     unsigned i;
@@ -148,27 +222,57 @@ int parity_read_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
     if (lev >= ph->levels || ph->fds[lev] < 0)
         return -1;
 
-    off_t   offset = (off_t)pos * ph->block_size;
-    ssize_t n      = pread(ph->fds[lev], buf, ph->block_size, offset);
-    if (n != (ssize_t)ph->block_size) {
-        if (n >= 0)
-            memset((char *)buf + n, 0, ph->block_size - n); /* sparse read */
-        else
-            return -1;
+    off_t  offset = (off_t)pos * ph->block_size;
+    size_t done   = 0;
+
+    /* A short count is not the end of the file until a read returns 0: a
+     * buffered pread that runs into an unreadable region returns the bytes
+     * before it and only then the error. */
+    while (done < ph->block_size) {
+        ssize_t n = pread(ph->fds[lev], (char *)buf + done,
+                          ph->block_size - done, offset + (off_t)done);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n == 0)
+            break;
+        if (errno == EINTR)
+            continue;
+        return -1;
     }
-    return 0;
+    if (done == ph->block_size)
+        return 0;
+
+    /* The block lies (partly) past the end of the parity file: it has never
+     * been written.  The caller decides what that means. */
+    memset((char *)buf + done, 0, ph->block_size - done);
+    return 1;
 }
 
 int parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
                        const void *buf)
 {
-    if (lev >= ph->levels || ph->fds[lev] < 0)
+    if (lev >= ph->levels || ph->fds[lev] < 0) {
+        errno = EBADF;
         return -1;
+    }
 
-    off_t   offset = (off_t)pos * ph->block_size;
-    ssize_t n      = pwrite(ph->fds[lev], buf, ph->block_size, offset);
-    if (n != (ssize_t)ph->block_size)
+    off_t  offset = (off_t)pos * ph->block_size;
+    size_t done   = 0;
+    while (done < ph->block_size) {
+        ssize_t n = pwrite(ph->fds[lev], (const char *)buf + done,
+                           ph->block_size - done, offset + (off_t)done);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n == 0)
+            errno = ENOSPC;
         return -1;
+    }
     return 0;
 }
 
@@ -226,12 +330,16 @@ static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
 /* Parity update                                                        */
 /* ------------------------------------------------------------------ */
 
-int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v)
+int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
+                           uint32_t *failed_levels)
 {
     unsigned d;
     unsigned nd         = s->drive_count;
     unsigned np         = s->parity ? s->parity->levels : 0;
     uint32_t block_size = s->cfg.block_size;
+
+    if (failed_levels)
+        *failed_levels = 0;
 
     if (np == 0 || !s->parity)
         return 0;
@@ -250,13 +358,20 @@ int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v)
                    (uint8_t **)scratch_v,
                    (uint8_t **)scratch_v + nd);
 
-    /* Write parity blocks */
-    int write_err = 0;
+    /* Write every level that is open.  One level failing says nothing about
+     * the others: the caller takes that level out of use instead of treating
+     * the position as stale everywhere. */
     for (unsigned p = 0; p < np; p++) {
-        if (parity_write_block(s->parity, p, pos, scratch_v[nd + p]) != 0)
-            write_err = 1;
+        if (s->parity->fds[p] < 0)
+            continue;
+        if (parity_write_block(s->parity, p, pos, scratch_v[nd + p]) != 0) {
+            if (failed_levels)
+                *failed_levels |= 1u << p;
+            if (s->parity->write_errno[p] == 0)
+                s->parity->write_errno[p] = errno ? errno : EIO;
+        }
     }
-    return write_err ? -1 : 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -270,8 +385,10 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
         return -1;
 
     /* Parity that is waiting to be recomputed, or could not be, describes
-     * blocks that have since changed: decoding with it returns garbage. */
-    if (s->journal && journal_position_stale(s->journal, pos))
+     * blocks that have since changed: decoding with it returns garbage.
+     * Where only some levels missed their write, the others are current. */
+    uint32_t stale = s->journal ? journal_stale_levels(s->journal, pos) : 0;
+    if (stale == JOURNAL_ALL_LEVELS)
         return LR_RECOVER_STALE;
 
     unsigned nd         = s->drive_count;
@@ -313,12 +430,24 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
         }
     }
 
-    /* Read the nfailed lowest parity levels */
-    for (int p = 0; p < nfailed; p++) {
-        if (parity_read_block(s->parity, (unsigned)p, pos, v[nd + p]) != 0) {
-            free(freeptr);
-            return -1;
-        }
+    /* Take nfailed parity levels that can be used: valid (initialised and
+     * kept up to date) and readable in full at this position.  Any rows of
+     * the Cauchy matrix decode, so a level that is out of use or unreadable
+     * is simply passed over for the next one.  A block that lies past the
+     * end of a parity file was never written and is not taken as zeros. */
+    uint32_t valid = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED);
+    int lvl[LR_LEV_MAX];
+    int nlvl = 0;
+    for (unsigned p = 0; p < np && nlvl < nfailed; p++) {
+        if (!(valid & (1u << p)) || (stale & (1u << p)))
+            continue;
+        if (parity_read_block(s->parity, p, pos, v[nd + nlvl]) != 0)
+            continue;
+        lvl[nlvl++] = (int)p;
+    }
+    if (nlvl < nfailed) {
+        free(freeptr);
+        return stale ? LR_RECOVER_STALE : -1;
     }
 
     /*
@@ -346,7 +475,7 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
         surv_rows[si++] = d;
     }
     for (int p = 0; p < nfailed; p++)
-        surv_rows[si++] = (int)nd + p;
+        surv_rows[si++] = (int)nd + lvl[p];
 
     for (int i = 0; i < (int)nd; i++)
         memcpy(dec_matrix + i * nd, enc_matrix + surv_rows[i] * nd, nd);
@@ -400,7 +529,8 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
 /* Scrub                                                                */
 /* ------------------------------------------------------------------ */
 
-int parity_scrub(lr_state *s, lr_scrub_result *result, int repair)
+int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
+                 const volatile int *stop)
 {
     memset(result, 0, sizeof(*result));
 
@@ -429,7 +559,24 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair)
     }
     pthread_rwlock_unlock(&s->state_lock);
 
+    int stopped = 0;
     for (uint32_t pos = 0; pos < max_pos; pos++) {
+        if (stop && *stop) {
+            stopped = 1;
+            break;
+        }
+
+        /* Only levels in use are checked: one that is waiting to be
+         * rewritten in full is known not to match, and the resync deals
+         * with it. */
+        uint32_t valid = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED);
+
+        /* Exclusive against the drain for this one position, from the data
+         * reads to the repair write.  Otherwise a drain could write parity
+         * for newer data in between, and the repair would put the older
+         * parity back over it with nothing left to say the position is
+         * stale. */
+        pthread_rwlock_wrlock(&s->parity_lock);
         pthread_rwlock_rdlock(&s->state_lock);
 
         int read_err = 0;
@@ -443,6 +590,7 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair)
         result->positions_checked++;
 
         if (read_err) {
+            pthread_rwlock_unlock(&s->parity_lock);
             result->read_errors++;
             continue;
         }
@@ -453,34 +601,60 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair)
                        (uint8_t **)v,
                        (uint8_t **)v + nd);
 
-        /* Read stored parity into v[nd+np..nd+2*np-1] and compare */
-        int mismatch        = 0;
+        /* Read stored parity into v[nd+np..nd+2*np-1] and compare.  A block
+         * past the end of the parity file reads as zeros here, so parity
+         * that was never written shows up as a mismatch and can be
+         * repaired. */
+        uint32_t mismatch   = 0;
         int parity_read_err = 0;
         for (unsigned p = 0; p < np; p++) {
-            if (parity_read_block(s->parity, p, pos, v[nd + np + p]) != 0) {
+            if (!(valid & (1u << p)))
+                continue;
+            int r = parity_read_block(s->parity, p, pos, v[nd + np + p]);
+            if (r < 0) {
                 parity_read_err = 1;
                 break;
             }
-            if (memcmp(v[nd + p], v[nd + np + p], block_size) != 0)
-                mismatch = 1;
+            /* A block the file does not hold counts as a mismatch even if
+             * zeros happen to be right: recovery will not read it. */
+            if (r > 0 || memcmp(v[nd + p], v[nd + np + p], block_size) != 0)
+                mismatch |= 1u << p;
         }
 
         if (parity_read_err) {
             result->read_errors++;
         } else if (mismatch) {
+            /* A position waiting in the journal is not a mismatch: its
+             * parity is about to be recomputed, and it is the journal's to
+             * write.  Taking write_lock first lets any write that has
+             * reached the disk but not yet the bitmap finish marking. */
+            if (s->journal) {
+                pthread_rwlock_wrlock(&s->write_lock);
+                pthread_rwlock_unlock(&s->write_lock);
+                if (journal_position_stale(s->journal, pos)) {
+                    pthread_rwlock_unlock(&s->parity_lock);
+                    result->positions_pending++;
+                    continue;
+                }
+            }
             result->parity_mismatches++;
             if (repair) {
                 int write_err = 0;
                 for (unsigned p = 0; p < np; p++) {
+                    if (!(mismatch & (1u << p)))
+                        continue;
                     if (parity_write_block(s->parity, p, pos, v[nd + p]) != 0)
                         write_err = 1;
                 }
                 if (!write_err)
                     result->parity_fixed++;
+                else
+                    result->read_errors++;
             }
         }
+        pthread_rwlock_unlock(&s->parity_lock);
     }
 
     free(freeptr);
-    return 0;
+    return stopped;
 }

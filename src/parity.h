@@ -20,6 +20,10 @@ typedef struct lr_parity_handle {
     /* ISA-L: (nd+np)*nd Cauchy encoding matrix and precomputed tables */
     uint8_t *enc_matrix;         /* (nd+np) * nd bytes */
     uint8_t *gftbls;             /* 32 * nd * np bytes */
+
+    /* errno of the first failed write to each level since it was last
+     * reported (0 = none); for the message only. */
+    int      write_errno[LR_LEV_MAX];
 } lr_parity_handle;
 
 /*
@@ -29,15 +33,46 @@ typedef struct lr_parity_handle {
  */
 void parity_gen_matrix(uint8_t *m, unsigned nd, unsigned np);
 
-/* Open/create parity files.  Returns 0 on success. */
-int  parity_open(lr_parity_handle *ph, const lr_config *cfg);
+/*
+ * Open the parity files.  The lowest `must_exist` levels are opened without
+ * O_CREAT (pass the number of levels the array already has; 0 for a new
+ * array); the rest are created if missing.
+ *
+ * A level that cannot be opened is reported on stderr and left closed
+ * (fds[level] == -1): the array runs without it and parity_check_levels
+ * takes it out of use.  Returns 0 unless memory ran out.
+ */
+int  parity_open(lr_parity_handle *ph, const lr_config *cfg,
+                 unsigned must_exist);
 void parity_close(lr_parity_handle *ph);
 
-/* Read one block from parity level `lev` at position `pos`. */
+/* Bit p set: level p+1 is open. */
+uint32_t parity_open_mask(const lr_parity_handle *ph);
+
+/* Size in bytes of a level's file, or -1 if it is not open. */
+int64_t parity_level_size(const lr_parity_handle *ph, unsigned lev);
+
+/*
+ * Decide, after the content file is loaded and the parity files are open,
+ * which levels may be used for recovery: s->parity_valid less every level
+ * that is not open, whose file is empty although the array holds data, or
+ * all of them if the drive order changed.  A new array's open levels are all
+ * valid.  Returns the mask; the caller stores (and saves) it.  Prints what it
+ * found unless quiet.
+ */
+uint32_t parity_check_levels(lr_state *s, int quiet);
+
+/*
+ * Read one block from parity level `lev` at position `pos`.
+ * Returns 0 for a whole block, -1 on a read error or a closed level, and 1
+ * if the block lies (partly) past the end of the file, i.e. was never
+ * written; the missing part of buf is then zero.
+ */
 int  parity_read_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
                        void *buf);
 
-/* Write one block to parity level `lev` at position `pos`. */
+/* Write one block to parity level `lev` at position `pos`.  Returns 0, or
+ * -1 with errno set. */
 int  parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
                         const void *buf);
 
@@ -46,17 +81,26 @@ int  parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
  * `scratch_v` must have room for (nd + np) blocks of block_size bytes;
  * use lr_alloc_vector() to obtain it.
  *
- * Returns 0 when the parity blocks were written.  Returns -1, leaving the
- * position's parity stale, when a parity write failed or when a data block
- * that should exist could not be read (in which case nothing is written).
+ * Caller must hold state_lock for reading (and parity_lock shared, so a
+ * scrub cannot interleave with it).
+ *
+ * Returns -1, having written nothing and leaving the position's parity
+ * stale, when a data block that should exist could not be read.  Returns 0
+ * once parity has been computed and written to every open level;
+ * *failed_levels (if not NULL) then has bit p set for each level whose write
+ * failed.  A level that is not open is skipped and not reported.
  */
-int  parity_update_position(lr_state *s, uint32_t pos, void **scratch_v);
+int  parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
+                            uint32_t *failed_levels);
 
 /*
  * Reconstruct one data block for drive `drive_idx` at parity position `pos`.
  * Additional drives returning EIO are auto-detected (up to np total failures).
+ * Uses whichever valid parity levels can be read at the position.
  *
- * Caller must hold state_lock for reading.
+ * Caller must hold state_lock for reading, and write_lock exclusively so
+ * that no write to another drive's file lands between the staleness check
+ * and the reads.
  * Returns 0 on success, -1 if too many failures or parity unavailable, and
  * LR_RECOVER_STALE if the position's parity is not current (it is waiting
  * in the journal, or could not be recomputed), so cannot be decoded with.
@@ -78,14 +122,21 @@ typedef struct {
     uint32_t parity_mismatches;
     uint32_t parity_fixed;
     uint32_t read_errors;
+    uint32_t positions_pending;  /* differed, but waiting in the journal: not counted */
 } lr_scrub_result;
 
 /*
- * Walk every parity position and verify stored parity matches recomputed.
- * If repair != 0, overwrite any mismatched parity blocks with the correct
- * values (use this after adding a new parity level or after a crash).
+ * Walk every parity position and verify that stored parity matches
+ * recomputed parity on every level in use.  If repair != 0, overwrite
+ * mismatched parity blocks with the correct values (use this after a crash).
+ * Positions waiting in the journal are not counted as mismatches.
+ *
+ * `stop`, if not NULL, is polled before each position; when it becomes
+ * non-zero the scrub ends early.  Returns 0 when the walk completed, 1 when
+ * it was stopped (result then covers the part done), -1 if out of memory.
  */
-int  parity_scrub(lr_state *s, lr_scrub_result *result, int repair);
+int  parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
+                  const volatile int *stop);
 
 /* ------------------------------------------------------------------ */
 /* Vector allocator                                                     */

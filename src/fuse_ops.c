@@ -1,5 +1,6 @@
 #define FUSE_USE_VERSION 35
 #include <fuse.h>
+#include <fuse_lowlevel.h>   /* fuse_session_exit */
 
 #include "fuse_ops.h"
 #include "state.h"
@@ -7,11 +8,14 @@
 #include "journal.h"
 #include "parity.h"
 #include "ctrl.h"
+#include "lock.h"
+#include "intent.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -28,6 +32,17 @@ typedef struct {
                      * A pointer rather than a vpath, so the handle follows the
                      * file across renames. */
 } lr_fh_t;
+
+/*
+ * Flags for open(2) on the real file.  O_APPEND is left out: the kernel has
+ * already turned an appending write into a write at an explicit offset, and
+ * pwrite on an O_APPEND descriptor ignores its offset and appends instead,
+ * which misplaces page-cache writeback of a shared mapping.
+ */
+static int backing_flags(int flags)
+{
+    return flags & ~O_APPEND;
+}
 
 /*
  * A file record has just been removed from file_table/file_list.  Free it,
@@ -169,7 +184,9 @@ static void file_emptied(lr_state *s, lr_file *f, int fd)
         state_rebuild_pos_index(s, f->drive_idx);
     }
     f->size = 0;
+    f->change_seq++;
     drop_suid_sgid(f, fd);
+    intent_log_file(s, f);
 }
 
 /*--------------------------------------------------------------------
@@ -700,20 +717,21 @@ static int lr_open(const char *path, struct fuse_file_info *fi)
     snprintf(real, sizeof(real), "%s", f->real_path);
     int has_parity = (s->parity != NULL && s->parity->levels > 0);
     f->open_count++;
+    f->change_seq++;
     fh->file = f;
 
     int fd, saved;
     if (fi->flags & O_TRUNC) {
         /* The kernel passes O_TRUNC through, so this open empties the real
          * file; bring size and parity positions in line under the same lock. */
-        fd = open(real, fi->flags & ~O_CREAT);
+        fd = open(real, backing_flags(fi->flags) & ~O_CREAT);
         saved = errno;
         if (fd >= 0)
             file_emptied(s, f, fd);
         pthread_rwlock_unlock(&s->state_lock);
     } else {
         pthread_rwlock_unlock(&s->state_lock);
-        fd = open(real, fi->flags & ~O_CREAT);
+        fd = open(real, backing_flags(fi->flags) & ~O_CREAT);
         saved = errno;
     }
     if (fd >= 0) {
@@ -746,6 +764,10 @@ static int lr_release(const char *path, struct fuse_file_info *fi)
     lr_state *s  = g_state;
 
     pthread_rwlock_wrlock(&s->state_lock);
+    /* Writes log a file only when its positions change; the size they
+     * leave behind is recorded here at the latest. */
+    if ((fi->flags & O_ACCMODE) != O_RDONLY && !fh->file->unlinked)
+        intent_log_file(s, fh->file);
     file_put(fh->file);
     pthread_rwlock_unlock(&s->state_lock);
 
@@ -758,29 +780,25 @@ static int lr_release(const char *path, struct fuse_file_info *fi)
 /*--------------------------------------------------------------------
  * read / write
  *------------------------------------------------------------------*/
-static int lr_read(const char *path, char *buf, size_t size, off_t offset,
-                   struct fuse_file_info *fi)
+/*
+ * Reconstruct [offset, offset+size) of the file from parity.  Returns the
+ * number of bytes produced (short only at the file's recorded end) or a
+ * negative errno.  Takes write_lock exclusively, then state_lock for reading:
+ * a write to another drive's file at the same position must not land between
+ * the check that parity is current and the reads that decode with it.
+ */
+static int recover_range(lr_state *s, lr_file *f, char *buf, size_t size,
+                         off_t offset)
 {
-    (void)path;
-    lr_fh_t *fh = (lr_fh_t *)(uintptr_t)fi->fh;
-
-    if (fh->fd >= 0) {
-        ssize_t n = pread(fh->fd, buf, size, offset);
-        if (n >= 0)
-            return (int)n;
-        if (errno != EIO)
-            return -errno;
-    }
-
-    /* EIO or dead-drive (fd == -1): attempt transparent recovery from parity */
-    lr_state *s = g_state;
+    pthread_rwlock_wrlock(&s->write_lock);
     pthread_rwlock_rdlock(&s->state_lock);
 
+    int rc;
+
     /* An unlinked file has given up its parity positions: nothing to recover from. */
-    lr_file *f = fh->file;
     if (f->unlinked || !s->parity || s->parity->levels == 0) {
-        pthread_rwlock_unlock(&s->state_lock);
-        return -EIO;
+        rc = -EIO;
+        goto out;
     }
 
     uint32_t bs          = s->cfg.block_size;
@@ -790,8 +808,8 @@ static int lr_read(const char *path, char *buf, size_t size, off_t offset,
     int64_t  file_size   = f->size;
 
     if ((int64_t)offset >= file_size) {
-        pthread_rwlock_unlock(&s->state_lock);
-        return 0;
+        rc = 0;
+        goto out;
     }
     if ((int64_t)(offset + (off_t)size) > file_size)
         size = (size_t)(file_size - offset);
@@ -801,22 +819,24 @@ static int lr_read(const char *path, char *buf, size_t size, off_t offset,
 
     void *tmp = malloc(bs);
     if (!tmp) {
-        pthread_rwlock_unlock(&s->state_lock);
-        return -ENOMEM;
+        rc = -ENOMEM;
+        goto out;
     }
 
     ssize_t total = 0;
-    for (uint32_t blk = first_blk; blk <= last_blk && blk < block_count; blk++) {
-        uint32_t pos = pos_start + blk;
-        if (parity_recover_block(s, drive_idx, pos, tmp) != 0) {
-            /* Fail the whole request: the kernel takes a short read for
-             * end of file and hands the caller zeros for the rest. */
+    for (uint32_t blk = first_blk; blk <= last_blk; blk++) {
+        /* Fail the whole request rather than return a short count: the
+         * kernel takes a short read for end of file and hands the caller
+         * zeros for the rest. */
+        if (blk >= block_count ||
+            parity_recover_block(s, drive_idx, pos_start + blk, tmp) != 0) {
             free(tmp);
-            pthread_rwlock_unlock(&s->state_lock);
-            return -EIO;
+            rc = -EIO;
+            goto out;
         }
         off_t    blk_base   = (off_t)blk * bs;
-        off_t    copy_start = (offset > blk_base) ? (offset - blk_base) : 0;
+        off_t    cur        = offset + total;
+        off_t    copy_start = (cur > blk_base) ? (cur - blk_base) : 0;
         size_t   copy_len   = bs - (size_t)copy_start;
         if (copy_len > size - (size_t)total)
             copy_len = size - (size_t)total;
@@ -825,8 +845,62 @@ static int lr_read(const char *path, char *buf, size_t size, off_t offset,
     }
 
     free(tmp);
+    rc = (int)total;
+out:
     pthread_rwlock_unlock(&s->state_lock);
-    return (int)total;
+    pthread_rwlock_unlock(&s->write_lock);
+    return rc;
+}
+
+static int lr_read(const char *path, char *buf, size_t size, off_t offset,
+                   struct fuse_file_info *fi)
+{
+    (void)path;
+    lr_fh_t  *fh = (lr_fh_t *)(uintptr_t)fi->fh;
+    lr_state *s  = g_state;
+    size_t    done = 0;
+
+    if (fh->fd >= 0) {
+        /* Read until the request is full.  A buffered pread that meets an
+         * unreadable region returns the bytes before it and reports EIO only
+         * on the next call, so one short count says nothing about whether
+         * the file ends there. */
+        while (done < size) {
+            ssize_t n = pread(fh->fd, buf + done, size - done,
+                              offset + (off_t)done);
+            if (n > 0) {
+                done += (size_t)n;
+                continue;
+            }
+            if (n == 0)
+                break;                  /* the real file ends here */
+            if (errno == EINTR)
+                continue;
+            if (errno != EIO)
+                return done > 0 ? (int)done : -errno;
+            break;                      /* unreadable: recover the rest */
+        }
+        if (done == size)
+            return (int)done;
+
+        /* Short of the request.  That is the end of the file only if the
+         * record agrees; anything missing before the recorded size has to
+         * come from parity, never be passed off as end of file. */
+        pthread_rwlock_rdlock(&s->state_lock);
+        int64_t file_size = fh->file->size;
+        int     gone      = fh->file->unlinked;
+        pthread_rwlock_unlock(&s->state_lock);
+        if (gone || (int64_t)(offset + (off_t)done) >= file_size)
+            return (int)done;
+    }
+
+    /* EIO, a real file shorter than its record, or a dead drive (fd == -1):
+     * transparent recovery from parity for what is still missing. */
+    int rc = recover_range(s, fh->file, buf + done, size - done,
+                           offset + (off_t)done);
+    if (rc < 0)
+        return rc;
+    return (int)done + rc;
 }
 
 /*--------------------------------------------------------------------
@@ -846,7 +920,7 @@ static int lr_create(const char *path, mode_t mode,
     lr_file *existing_f = state_find_file(s, path);
     if (existing_f) {
         lr_file *f = existing_f;
-        int fd = open(f->real_path, fi->flags, mode);
+        int fd = open(f->real_path, backing_flags(fi->flags), mode);
         if (fd < 0) {
             int saved = errno;
             pthread_rwlock_unlock(&s->state_lock);
@@ -856,6 +930,7 @@ static int lr_create(const char *path, mode_t mode,
         if (fi->flags & O_TRUNC)
             file_emptied(s, f, fd);
         f->open_count++;
+        f->change_seq++;
         pthread_rwlock_unlock(&s->state_lock);
 
         fh->fd   = fd;
@@ -879,7 +954,7 @@ static int lr_create(const char *path, mode_t mode,
     /* Create parent directories, inheriting modes from other drives */
     mkdirs_p(s, drive_idx, real);
 
-    int fd = open(real, fi->flags | O_CREAT, mode);
+    int fd = open(real, backing_flags(fi->flags) | O_CREAT, mode);
     if (fd < 0) {
         int saved = errno;
         pthread_rwlock_unlock(&s->state_lock);
@@ -922,6 +997,7 @@ static int lr_create(const char *path, mode_t mode,
     state_insert_file(s, f);
     f->open_count = 1;
     state_rebuild_pos_index(s, drive_idx);
+    intent_log_file(s, f);
 
     pthread_rwlock_unlock(&s->state_lock);
 
@@ -961,6 +1037,7 @@ static int lr_do_symlink(const char *target, const char *link_path)
     sl->gid       = (gid_t)fuse_get_context()->gid;
 
     state_insert_symlink(s, sl);
+    intent_log_symlink(s, sl);
     pthread_rwlock_unlock(&s->state_lock);
     return 0;
 }
@@ -998,6 +1075,7 @@ static int lr_unlink(const char *path)
     if (!f) {
         lr_symlink *sl = state_remove_symlink(s, path);
         if (sl) {
+            intent_log_unlink(s, path);
             pthread_rwlock_unlock(&s->state_lock);
             free(sl);
             return 0;
@@ -1009,12 +1087,17 @@ static int lr_unlink(const char *path)
     char real[PATH_MAX];
     snprintf(real, sizeof(real), "%s", f->real_path);
     file_drop(s, f);
+    intent_log_unlink(s, path);
 
     pthread_rwlock_unlock(&s->state_lock);
 
     /* unlink after releasing the lock: avoids holding wrlock during a
-     * potentially slow disk operation. */
-    unlink(real);
+     * potentially slow disk operation.  The record is gone either way; a
+     * real file that could not be removed is reported, since it would come
+     * back under a later create of the same name. */
+    if (unlink(real) != 0 && errno != ENOENT)
+        fprintf(stderr, "liveraid: unlink of '%s' failed: %s (the file is "
+                        "no longer part of the array)\n", real, strerror(errno));
     return 0;
 }
 
@@ -1073,6 +1156,7 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
             snprintf(sl->vpath, PATH_MAX, "%s", to);
             uint32_t h = lr_hash_string(sl->vpath);
             lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl, h);
+            intent_log_rename(s, from, to);
             pthread_rwlock_unlock(&s->state_lock);
             free(old_dest);
             if (old_file_real[0])
@@ -1080,85 +1164,96 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
             return 0;
         }
 
-        /* RENAME_NOREPLACE: fail if destination already exists */
-        if ((flags & RENAME_NOREPLACE) && is_any_dir(s, to)) {
+        /* ---- A directory ---- */
+        if (strcmp(from, to) == 0) {
             pthread_rwlock_unlock(&s->state_lock);
-            return -EEXIST;
+            return 0;
         }
 
         size_t from_len = strlen(from);
 
-        /* Rename the real backing directory on each drive that has it */
+        /* Not into itself.  (The kernel refuses this before asking.) */
+        if (path_is_under(to, from, from_len)) {
+            pthread_rwlock_unlock(&s->state_lock);
+            return -EINVAL;
+        }
+
+        /* What is at the destination decides whether this can be done at
+         * all, and it has to be decided before anything is moved: a rename
+         * that fails must leave both trees as they were. */
+        int to_is_file = state_find_file(s, to) || state_find_symlink(s, to);
+        int to_is_dir  = !to_is_file && is_any_dir(s, to);
+        int refuse = 0;
+        if ((flags & RENAME_NOREPLACE) && (to_is_file || to_is_dir))
+            refuse = -EEXIST;
+        else if (to_is_file)
+            refuse = -ENOTDIR;
+        else if (to_is_dir && dir_has_entries(s, to))
+            refuse = -ENOTEMPTY;
+        if (refuse) {
+            pthread_rwlock_unlock(&s->state_lock);
+            return refuse;
+        }
+
+        /* An empty directory at the destination is replaced: take its
+         * backing directories away first.  One that turns out to hold
+         * something the content file does not know of stops the rename
+         * here, before the source has been touched. */
+        if (to_is_dir) {
+            for (unsigned i = 0; i < s->drive_count; i++) {
+                char real_to[PATH_MAX];
+                real_path_on_drive(s, i, to, real_to, sizeof(real_to));
+                if (rmdir(real_to) != 0 && errno != ENOENT) {
+                    int saved = errno;
+                    pthread_rwlock_unlock(&s->state_lock);
+                    return -saved;
+                }
+            }
+        }
+
+        /* Rename the real backing directory on each drive that has it.  The
+         * destination's parent may not exist on that drive yet (it does on
+         * whichever drives hold files in it): create it as a file create
+         * would.  If any drive fails, the ones already done are put back. */
         int rc = 0;
+        unsigned char moved[LR_DRIVE_MAX] = { 0 };
         for (unsigned i = 0; i < s->drive_count && rc == 0; i++) {
             char real_from[PATH_MAX], real_to[PATH_MAX];
             real_path_on_drive(s, i, from, real_from, sizeof(real_from));
             real_path_on_drive(s, i, to,   real_to,   sizeof(real_to));
             struct stat st;
             if (lstat(real_from, &st) == 0 && S_ISDIR(st.st_mode)) {
+                mkdirs_p(s, i, real_to);
                 if (rename(real_from, real_to) != 0)
                     rc = -errno;
+                else
+                    moved[i] = 1;
             }
         }
         if (rc != 0) {
+            for (unsigned i = 0; i < s->drive_count; i++) {
+                if (!moved[i])
+                    continue;
+                char real_from[PATH_MAX], real_to[PATH_MAX];
+                real_path_on_drive(s, i, from, real_from, sizeof(real_from));
+                real_path_on_drive(s, i, to,   real_to,   sizeof(real_to));
+                if (rename(real_to, real_from) != 0)
+                    fprintf(stderr, "liveraid: rename of '%s' failed and "
+                                    "'%s' could not be moved back to '%s': "
+                                    "%s\n", from, real_to, real_from,
+                            strerror(errno));
+            }
             pthread_rwlock_unlock(&s->state_lock);
             return rc;
         }
 
-        /* Update all lr_file vpaths whose prefix matches from */
-        lr_list_node *node = lr_list_head(&s->file_list);
-        while (node) {
-            lr_file *file = (lr_file *)node->data;
-            node = node->next;
-            if (strncmp(file->vpath, from, from_len) == 0 &&
-                (file->vpath[from_len] == '/' || file->vpath[from_len] == '\0')) {
-                lr_hash_remove(&s->file_table, &file->vpath_node);
-                char new_vpath[PATH_MAX];
-                snprintf(new_vpath, sizeof(new_vpath), "%s%s",
-                         to, file->vpath + from_len);
-                snprintf(file->vpath, sizeof(file->vpath), "%s", new_vpath);
-                const char *rel = file->vpath[0] == '/' ? file->vpath + 1 : file->vpath;
-                snprintf(file->real_path, sizeof(file->real_path), "%s%s",
-                         s->drives[file->drive_idx].dir, rel);
-                uint32_t h = lr_hash_string(file->vpath);
-                lr_hash_insert(&s->file_table, &file->vpath_node, file, h);
-            }
-        }
+        /* The directory that was at the destination is gone, and with it
+         * its record: the one that arrives brings its own. */
+        free(state_remove_dir(s, to));
 
-        /* Update all lr_dir entries whose vpath matches from or has it as prefix */
-        node = lr_list_head(&s->dir_list);
-        while (node) {
-            lr_dir *dir = (lr_dir *)node->data;
-            node = node->next;
-            if (strcmp(dir->vpath, from) == 0 ||
-                (strncmp(dir->vpath, from, from_len) == 0 &&
-                 dir->vpath[from_len] == '/')) {
-                lr_hash_remove(&s->dir_table, &dir->vpath_node);
-                char new_vpath[PATH_MAX];
-                snprintf(new_vpath, sizeof(new_vpath), "%s%s",
-                         to, dir->vpath + from_len);
-                snprintf(dir->vpath, sizeof(dir->vpath), "%s", new_vpath);
-                uint32_t h = lr_hash_string(dir->vpath);
-                lr_hash_insert(&s->dir_table, &dir->vpath_node, dir, h);
-            }
-        }
-
-        /* Update all lr_symlink entries whose vpath has from as prefix */
-        node = lr_list_head(&s->symlink_list);
-        while (node) {
-            lr_symlink *sl = (lr_symlink *)node->data;
-            node = node->next;
-            if (strncmp(sl->vpath, from, from_len) == 0 &&
-                (sl->vpath[from_len] == '/' || sl->vpath[from_len] == '\0')) {
-                lr_hash_remove(&s->symlink_table, &sl->vpath_node);
-                char new_vpath[PATH_MAX];
-                snprintf(new_vpath, sizeof(new_vpath), "%s%s",
-                         to, sl->vpath + from_len);
-                snprintf(sl->vpath, sizeof(sl->vpath), "%s", new_vpath);
-                uint32_t h = lr_hash_string(sl->vpath);
-                lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl, h);
-            }
-        }
+        /* Re-key every record at or below the directory. */
+        state_rename_tree(s, from, to);
+        intent_log_rename(s, from, to);
 
         pthread_rwlock_unlock(&s->state_lock);
         return 0;
@@ -1222,6 +1317,8 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
      * position index rebuilt in between is missing it. */
     state_insert_file(s, f);
     state_rebuild_pos_index(s, f->drive_idx);
+    f->change_seq++;
+    intent_log_rename(s, from, to);
 
     pthread_rwlock_unlock(&s->state_lock);
     return 0;
@@ -1274,6 +1371,7 @@ static int lr_mkdir(const char *path, mode_t mode)
             d->mode = S_IFDIR | (mode & 07777);
         }
         state_insert_dir(s, d);
+        intent_log_dir(s, d);
     }
 
     pthread_rwlock_unlock(&s->state_lock);
@@ -1308,6 +1406,7 @@ static int lr_rmdir(const char *path)
     }
 
     lr_dir *d = state_remove_dir(s, path);
+    intent_log_rmdir(s, path);
     pthread_rwlock_unlock(&s->state_lock);
     free(d);
     return 0;
@@ -1341,9 +1440,11 @@ static int lr_truncate(const char *path, off_t size,
 
     uint32_t old_blocks = f->block_count;
     uint32_t new_blocks = blocks_for_size((uint64_t)size, s->cfg.block_size);
+    int64_t  old_size   = f->size;
 
     f->size        = (int64_t)size;
     f->block_count = new_blocks;
+    f->change_seq++;
 
     lr_pos_allocator *pa = &s->drives[f->drive_idx].pos_alloc;
     if (new_blocks > old_blocks) {
@@ -1352,6 +1453,7 @@ static int lr_truncate(const char *path, off_t size,
             uint32_t new_pos = alloc_positions(pa, new_blocks);
             if (new_pos == UINT32_MAX) {
                 f->block_count = 0;   /* nothing allocated: no parity coverage */
+                intent_log_file(s, f);
                 pthread_rwlock_unlock(&s->state_lock);
                 return -ENOSPC;
             }
@@ -1373,6 +1475,7 @@ static int lr_truncate(const char *path, off_t size,
             if (new_pos == UINT32_MAX) {
                 f->block_count = 0;
                 state_rebuild_pos_index(s, f->drive_idx);
+                intent_log_file(s, f);
                 pthread_rwlock_unlock(&s->state_lock);
                 return -ENOSPC;
             }
@@ -1392,7 +1495,17 @@ static int lr_truncate(const char *path, off_t size,
                        old_blocks - new_blocks);
     }
 
+    /* A shrink that ends inside a block cuts the tail off the block that is
+     * now the last one: bytes that parity still encodes as data have become
+     * zero padding, so that position must be recomputed too.  This holds
+     * whether or not whole blocks were freed as well. */
+    if ((int64_t)size < old_size && new_blocks > 0 && new_blocks <= old_blocks &&
+        (uint64_t)size % s->cfg.block_size != 0 && s->journal)
+        journal_mark_dirty_range(s->journal,
+                                 f->parity_pos_start + new_blocks - 1, 1);
+
     state_rebuild_pos_index(s, f->drive_idx);
+    intent_log_file(s, f);
 
     pthread_rwlock_unlock(&s->state_lock);
     return 0;
@@ -1463,9 +1576,12 @@ static int lr_utimens(const char *path, const struct timespec ts[2],
                 f->mtime_sec  = st.st_mtim.tv_sec;
                 f->mtime_nsec = st.st_mtim.tv_nsec;
             }
+            f->change_seq++;
+            intent_log_file(s, f);
         }
+        int saved = errno;
         pthread_rwlock_unlock(&s->state_lock);
-        return rc ? -errno : 0;
+        return rc ? -saved : 0;
     }
 
     /* Symlink: update mtime in-memory */
@@ -1473,6 +1589,7 @@ static int lr_utimens(const char *path, const struct timespec ts[2],
         lr_symlink *sl = state_find_symlink(s, path);
         if (sl) {
             set_mtime(&sl->mtime_sec, &sl->mtime_nsec, &ts[1]);
+            intent_log_symlink(s, sl);
             pthread_rwlock_unlock(&s->state_lock);
             return 0;
         }
@@ -1505,6 +1622,8 @@ static int lr_utimens(const char *path, const struct timespec ts[2],
                 set_mtime(&d->mtime_sec, &d->mtime_nsec, &ts[1]);
             ret = 0;
         }
+        if (d)
+            intent_log_dir(s, d);
         pthread_rwlock_unlock(&s->state_lock);
         return ret;
     }
@@ -1529,10 +1648,14 @@ static int lr_chmod(const char *path, mode_t mode,
         char real[PATH_MAX];
         snprintf(real, sizeof(real), "%s", f->real_path);
         int rc = chmod(real, mode);
-        if (rc == 0)
+        int saved = errno;
+        if (rc == 0) {
             f->mode = (f->mode & ~(mode_t)07777) | (mode & 07777);
+            f->change_seq++;
+            intent_log_file(s, f);
+        }
         pthread_rwlock_unlock(&s->state_lock);
-        return rc ? -errno : 0;
+        return rc ? -saved : 0;
     }
 
     /* Symlink: chmod has no meaning; accept silently */
@@ -1557,8 +1680,10 @@ static int lr_chmod(const char *path, mode_t mode,
                     ret = -errno;
             }
         }
-        if (d)
+        if (d) {
             d->mode = (d->mode & ~(mode_t)07777) | (mode & 07777);
+            intent_log_dir(s, d);
+        }
         if (ret == -ENOENT && is_virtual_dir(s, path))
             ret = 0;
         pthread_rwlock_unlock(&s->state_lock);
@@ -1585,6 +1710,7 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
         char real[PATH_MAX];
         snprintf(real, sizeof(real), "%s", f->real_path);
         int rc = lchown(real, uid, gid);
+        int saved = errno;
         if (rc == 0) {
             if (uid != (uid_t)-1) f->uid = uid;
             if (gid != (gid_t)-1) f->gid = gid;
@@ -1592,9 +1718,11 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
             struct stat st;
             if (lstat(real, &st) == 0)
                 f->mode = st.st_mode;
+            f->change_seq++;
+            intent_log_file(s, f);
         }
         pthread_rwlock_unlock(&s->state_lock);
-        return rc ? -errno : 0;
+        return rc ? -saved : 0;
     }
 
     /* Symlink: update uid/gid in-memory */
@@ -1603,6 +1731,7 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
         if (sl) {
             if (uid != (uid_t)-1) sl->uid = uid;
             if (gid != (gid_t)-1) sl->gid = gid;
+            intent_log_symlink(s, sl);
             pthread_rwlock_unlock(&s->state_lock);
             return 0;
         }
@@ -1627,6 +1756,7 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
         if (d) {
             if (uid != (uid_t)-1) d->uid = uid;
             if (gid != (gid_t)-1) d->gid = gid;
+            intent_log_dir(s, d);
         }
         if (ret == -ENOENT && is_virtual_dir(s, path))
             ret = 0;
@@ -1662,6 +1792,15 @@ static int lr_fsync(const char *path, int datasync,
     if (fdatasync(fh->fd) != 0)
         return -errno;
 
+    /* Then the record of the file: that it exists, under this name, with
+     * this size and these positions. */
+    pthread_rwlock_rdlock(&s->state_lock);
+    if (!fh->file->unlinked)
+        intent_log_file(s, fh->file);
+    pthread_rwlock_unlock(&s->state_lock);
+    if (intent_sync(s) != 0)
+        return -EIO;
+
     /* Then bring parity up to date, so the caller's durability guarantee
      * covers it too.  Writes have already marked what they changed; nothing
      * is marked here, since recomputing parity that is current gains nothing
@@ -1670,6 +1809,33 @@ static int lr_fsync(const char *path, int datasync,
         journal_flush(s->journal);
 
     return 0;
+}
+
+/*
+ * fsync on a directory: what an application calls after renaming a file
+ * into place, to make the new name durable.  The names live in the backing
+ * directories and in the intent log; sync both.
+ */
+static int lr_fsyncdir(const char *path, int datasync,
+                       struct fuse_file_info *fi)
+{
+    (void)datasync; (void)fi;
+    lr_state *s = g_state;
+    int err = 0;
+
+    for (unsigned i = 0; i < s->drive_count; i++) {
+        char real[PATH_MAX];
+        real_path_on_drive(s, i, path, real, sizeof(real));
+        int fd = open(real, O_RDONLY | O_DIRECTORY);
+        if (fd < 0)
+            continue;       /* not on this drive, or the drive is away */
+        if (fsync(fd) != 0 && !err)
+            err = errno;
+        close(fd);
+    }
+    if (intent_sync(s) != 0)
+        return -EIO;
+    return err ? -err : 0;
 }
 
 /*--------------------------------------------------------------------
@@ -1686,18 +1852,29 @@ static int lr_write2(const char *path, const char *buf, size_t size,
 
     lr_state *s = g_state;
 
+    /* Shared with other writers, exclusive against recovery: until the
+     * positions below are marked dirty, parity describes the old data, and a
+     * recovery decoding another drive's block with the new data would get
+     * garbage without knowing it. */
+    pthread_rwlock_rdlock(&s->write_lock);
+
     ssize_t n = pwrite(fh->fd, buf, size, offset);
-    if (n < 0)
-        return -errno;
+    if (n < 0) {
+        int saved = errno;
+        pthread_rwlock_unlock(&s->write_lock);
+        return -saved;
+    }
 
     int64_t new_end = (int64_t)(offset + n);
 
     pthread_rwlock_wrlock(&s->state_lock);
     lr_file *f = fh->file;
+    f->change_seq++;
     drop_suid_sgid(f, fh->fd);
     if (!f->unlinked) {   /* an unlinked file has no metadata or parity to maintain */
         uint32_t bs         = s->cfg.block_size;
         uint32_t old_blocks = f->block_count;
+        uint32_t old_pos    = f->parity_pos_start;
         uint32_t new_blocks = blocks_for_size(
                 (uint64_t)(new_end > f->size ? new_end : f->size), bs);
         uint32_t dirty_start = 0, dirty_count = 0;
@@ -1750,6 +1927,13 @@ static int lr_write2(const char *path, const char *buf, size_t size,
         if (new_end > f->size)
             f->size = new_end;
 
+        /* Which positions a file holds must survive a crash: without it
+         * the next mount would hand them to another file while parity still
+         * carries this one's data.  Size changes inside the last block are
+         * left to fsync, close and the size check at recovery. */
+        if (f->block_count != old_blocks || f->parity_pos_start != old_pos)
+            intent_log_file(s, f);
+
         if (f->block_count > 0 && s->journal) {
             if (dirty_count > 0)
                 journal_mark_dirty_range(s->journal, dirty_start, dirty_count);
@@ -1763,6 +1947,7 @@ static int lr_write2(const char *path, const char *buf, size_t size,
         }
     }
     pthread_rwlock_unlock(&s->state_lock);
+    pthread_rwlock_unlock(&s->write_lock);
 
     return (int)n;
 }
@@ -1770,14 +1955,71 @@ static int lr_write2(const char *path, const char *buf, size_t size,
 /*--------------------------------------------------------------------
  * destroy
  *------------------------------------------------------------------*/
-static void lr_destroy(void *private_data)
+/* The session, for the signal handler; NULL before lr_init and once the
+ * shutdown has begun. */
+static struct fuse_session *volatile g_session;
+static volatile sig_atomic_t g_exit_requested;
+static volatile sig_atomic_t g_shutting_down;
+
+/*
+ * Called from the SIGTERM/SIGINT/SIGHUP handler.  Async-signal-safe.
+ *
+ * While serving: ask the FUSE loop to end; the shutdown then runs on the
+ * main thread.  During the shutdown: nothing, it must not be cut short
+ * (the content file is saved before anything that can take long).  Before
+ * the filesystem is up: remembered, and acted on when it comes up; a second
+ * signal ends the process, which has nothing to save yet.
+ */
+void lr_request_exit(int sig)
 {
-    (void)private_data;
-    lr_state *s = g_state;
-    if (!s)
+    if (g_shutting_down)
+        return;
+    struct fuse_session *se = g_session;
+    if (se) {
+        fuse_session_exit(se);
+        return;
+    }
+    if (g_exit_requested)
+        _exit(128 + sig);
+    g_exit_requested = 1;
+}
+
+/*
+ * Orderly shutdown, once the filesystem is no longer serving requests.
+ *
+ * The content file and the bitmap are saved first.  Bringing parity up to
+ * date comes after, because it can take as long as the slowest drive likes:
+ * if the process is killed while that runs, what is on disk is still the
+ * final namespace plus a bitmap of the positions parity has yet to catch up
+ * on, and the next mount finishes the job.
+ */
+void lr_shutdown(lr_state *s)
+{
+    if (!s || s->metadata_saved)
         return;
 
-    /* Stop control server before tearing down state */
+    g_shutting_down = 1;
+    g_session       = NULL;
+
+    /* `fusermount3 -u` has already returned.  Whoever starts next (a new
+     * mount, an offline rebuild) must wait for the saves below. */
+    lr_lock_set_stopping(s->lock_fd);
+
+    /* Checkpoint: bitmap, content file, and a fresh intent log. */
+    uint32_t valid_saved = s->parity_valid;
+    int save_rc;
+    if (s->journal) {
+        save_rc = journal_checkpoint(s->journal);
+    } else {
+        pthread_rwlock_rdlock(&s->state_lock);
+        save_rc = metadata_save(s);
+        if (save_rc >= 0)
+            intent_reset(s);
+        pthread_rwlock_unlock(&s->state_lock);
+    }
+
+    /* Stop the control server: cuts off its client and makes a running
+     * rebuild or scrub give up. */
     if (s->ctrl) {
         ctrl_stop(s->ctrl);
         free(s->ctrl);
@@ -1786,19 +2028,41 @@ static void lr_destroy(void *private_data)
 
     if (s->journal) {
         journal_flush(s->journal);
-        journal_done(s->journal);
+        journal_done(s->journal);   /* removes the bitmap file if all is drained */
         free(s->journal);
         s->journal = NULL;
     }
 
-    metadata_save(s);
+    /* Nothing else can have changed since the checkpoint, except which
+     * parity levels are in use (a level can fail, or finish being written,
+     * during the final drain) and a first save that did not reach disk. */
+    if (save_rc < 0 || s->parity_valid != valid_saved) {
+        pthread_rwlock_rdlock(&s->state_lock);
+        save_rc = metadata_save(s);
+        pthread_rwlock_unlock(&s->state_lock);
+    }
+    if (save_rc < 0)
+        fprintf(stderr, "liveraid: ERROR: the content file could not be "
+                        "saved at unmount; the changes since the last save "
+                        "are in the intent log and will be replayed at the "
+                        "next mount\n");
     s->metadata_saved = 1;
+
+    /* A clean shutdown leaves no log behind; its absence is how the next
+     * mount knows.  If the save failed the log is all there is: keep it. */
+    intent_close(s, save_rc >= 0);
 
     if (s->parity) {
         parity_close(s->parity);
         free(s->parity);
         s->parity = NULL;
     }
+}
+
+static void lr_destroy(void *private_data)
+{
+    (void)private_data;
+    lr_shutdown(g_state);
 }
 
 /*--------------------------------------------------------------------
@@ -2054,6 +2318,20 @@ static void *lr_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     (void)cfg;
     lr_state *s = g_state;
 
+    /* From here on there is state worth saving at exit, and the process is
+     * the one that will serve (the pid in the lock file was the parent's if
+     * libfuse forked into the background). */
+    s->mounted = 1;
+    lr_lock_set_running(s->lock_fd);
+    {
+        struct fuse_context *ctx = fuse_get_context();
+        if (ctx && ctx->fuse) {
+            g_session = fuse_get_session(ctx->fuse);
+            if (g_exit_requested && g_session)
+                fuse_session_exit(g_session);
+        }
+    }
+
     /* Threads start here rather than in main(): by now libfuse has forked
      * into the background (unless -f was given), and a thread created before
      * that fork would exist only in the parent that has since exited. */
@@ -2110,6 +2388,7 @@ const struct fuse_operations lr_fuse_ops = {
     .chown    = lr_chown,
     .flush       = lr_flush,
     .fsync       = lr_fsync,
+    .fsyncdir    = lr_fsyncdir,
     .getxattr    = lr_getxattr,
     .listxattr   = lr_listxattr,
     .setxattr    = lr_setxattr,

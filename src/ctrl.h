@@ -17,6 +17,10 @@ typedef struct lr_ctrl {
     pthread_t        thread;
     int              started;               /* accept thread exists */
     int              running;
+    volatile int     stop;                  /* set by ctrl_stop: commands give up */
+    pthread_mutex_t  conn_lock;             /* guards conn_fd */
+    int              conn_fd;               /* connection being served, or -1 */
+    int              conn_dead;             /* its client has gone away */
     struct lr_state *state;
     char             sock_path[PATH_MAX + 8];
 } lr_ctrl;
@@ -38,7 +42,9 @@ int  ctrl_open(lr_ctrl *c, struct lr_state *s);
 int  ctrl_start(lr_ctrl *c);
 
 /*
- * Stop the control server.  Closes the socket (unblocks accept), joins the
+ * Stop the control server.  Closes the socket (unblocks accept), cuts off
+ * the connection being served and tells its command to give up (a rebuild
+ * stops at the block it is on, a scrub at the position it is on), joins the
  * thread if one was started, and unlinks the socket path.
  * Safe to call multiple times or when open failed (sock_fd == -1).
  */

@@ -11,6 +11,8 @@ tests/test_metadata
 tests/test_config
 tests/test_journal
 tests/test_parity
+tests/test_lock
+tests/test_intent
 
 # Leftover build artifacts
 snaplive
@@ -20,6 +22,8 @@ snaplive_asan
 *.content
 *.bitmap
 *.ctrl
+*.content.lock
+*.content.log
 *.parity
 *.2parity
 *.3parity

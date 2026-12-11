@@ -205,6 +205,135 @@ static void test_unstarted_journal(void)
     state_done(&g_test_state);
 }
 
+static void write_bitmap_file(const char *path, const char *magic,
+                              uint32_t words_in_header, uint32_t words_written,
+                              uint32_t set_word, uint64_t set_bits)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(1); }
+    fwrite(magic, 1, 4, f);
+    fwrite(&words_in_header, sizeof(words_in_header), 1, f);
+    uint64_t *bm = calloc(words_written ? words_written : 1, sizeof(uint64_t));
+    if (set_word < words_written)
+        bm[set_word] = set_bits;
+    fwrite(bm, sizeof(uint64_t), words_written, f);
+    free(bm);
+    fclose(f);
+}
+
+/* The bitmap file covers every position there can be, and one that cannot
+ * be used is reported rather than taken for "nothing is stale". */
+static void test_bitmap_load(void)
+{
+    char path[] = "/tmp/lr_test_bitmap_XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    close(fd);
+    make_state();
+    lr_journal j;
+
+    /* A position past 2^26 (word 2^20), which an earlier size cap refused. */
+    uint32_t big_word = 1u << 20;
+    write_bitmap_file(path, "LRBM", big_word + 1, big_word + 1, big_word, 1u << 5);
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, big_word * 64 + 5), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j, big_word * 64 + 6), 0);
+    ASSERT(journal_stale_levels(&j, big_word * 64 + 5) == JOURNAL_ALL_LEVELS);
+    journal_done(&j);
+
+    /* No file: clean. */
+    unlink(path);
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, 3), 0);
+    journal_done(&j);
+
+    /* Wrong magic, a header that disagrees with the file size, a zero
+     * count, a file cut short: all unusable. */
+    struct { const char *magic; uint32_t hdr, written; } bad[] = {
+        { "XXXX", 1, 1 },
+        { "LRBM", 2, 1 },
+        { "LRBM", 1, 3 },
+        { "LRBM", 0, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        write_bitmap_file(path, bad[i].magic, bad[i].hdr, bad[i].written, 0, 8);
+        ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+        ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), -1);
+        ASSERT_INT_EQ(journal_position_stale(&j, 3), 0);
+        journal_done(&j);
+    }
+    FILE *f = fopen(path, "w");
+    fputs("LRB", f);
+    fclose(f);
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), -1);
+    journal_done(&j);
+
+    unlink(path);
+    state_done(&g_test_state);
+}
+
+/* An explicit save writes what is dirty, and removes the file when nothing
+ * is. */
+static void test_bitmap_save(void)
+{
+    char path[] = "/tmp/lr_test_bitmap_XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT(fd >= 0);
+    close(fd);
+    unlink(path);
+
+    make_state();
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), 0);
+    journal_mark_dirty_range(&j, 70, 3);
+    ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
+    ASSERT_INT_EQ(access(path, F_OK), 0);
+    journal_done(&j);                                   /* never started: file kept */
+
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, 69), 0);
+    ASSERT_INT_EQ(journal_position_stale(&j, 70), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j, 72), 1);
+    ASSERT_INT_EQ(journal_position_stale(&j, 73), 0);
+
+    /* Drained (no parity here, so the drain is a no-op): the save removes
+     * the file. */
+    ASSERT_INT_EQ(journal_start(&j), 0);
+    journal_flush(&j);
+    ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
+    ASSERT(access(path, F_OK) != 0);
+    journal_done(&j);
+
+    /* A path that cannot be written is an error, not silence. */
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_set_bitmap_path(&j, "/tmp/lr_no_such_dir/bitmap"), 0);
+    journal_mark_dirty_range(&j, 1, 1);
+    ASSERT_INT_EQ(journal_save_bitmap(&j), -1);
+    journal_done(&j);
+
+    state_done(&g_test_state);
+}
+
+/* One scrub at a time. */
+static void test_scrub_slot(void)
+{
+    make_state();
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
+    ASSERT_INT_EQ(journal_scrub_begin(&j), 0);
+    ASSERT_INT_EQ(journal_scrub_begin(&j), -1);
+    journal_scrub_end(&j);
+    ASSERT_INT_EQ(journal_scrub_begin(&j), 0);
+    journal_scrub_end(&j);
+    journal_done(&j);
+    state_done(&g_test_state);
+}
+
 int main(void)
 {
     printf("test_journal\n");
@@ -214,5 +343,8 @@ int main(void)
     RUN(test_scrub_request_is_prompt);
     RUN(test_chunks_tile_the_range);
     RUN(test_unstarted_journal);
+    RUN(test_bitmap_load);
+    RUN(test_bitmap_save);
+    RUN(test_scrub_slot);
     REPORT();
 }

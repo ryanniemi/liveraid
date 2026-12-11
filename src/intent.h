@@ -1,0 +1,114 @@
+#ifndef LR_INTENT_H
+#define LR_INTENT_H
+
+#include <pthread.h>
+#include <limits.h>
+#include <stdint.h>
+
+struct lr_state;
+struct lr_file;
+struct lr_dir;
+struct lr_symlink;
+
+/*
+ * Intent log: the changes to the namespace since the content file was last
+ * saved.
+ *
+ * The content file is written in full, every bitmap_interval seconds and at
+ * unmount.  Between two saves every create, unlink, rename, mkdir, rmdir,
+ * symlink, truncate, attribute change and change of a file's parity
+ * positions is appended to `<first_content_path>.log` as it happens, in the
+ * same critical section that changes the in-memory state.  The log is cut
+ * back to its header each time the content file is saved (and the bitmap
+ * with it), and removed at a clean unmount.
+ *
+ * A log found at mount therefore means the last shutdown was not clean.  Its
+ * records are applied on top of the content file, each file's recorded size
+ * is compared with the real file, and every position touched on the way is
+ * marked dirty.  See intent_recover.
+ *
+ * Appends are not fsynced one by one: they survive the daemon dying, which
+ * is the common case.  fsync and fsyncdir on the mount sync the log, and the
+ * journal worker does so every cycle, so a power failure costs at most a few
+ * seconds of namespace changes that nobody asked to be made durable.
+ *
+ * File format (text):
+ *   # liveraid log
+ *   # generation: N          the content-file generation the records follow
+ *   RECORD|CRC32             one per line; CRC-32 of RECORD, 8 hex digits
+ *
+ * Records, fields escaped as in the content file:
+ *   file|...  dir|...  symlink|...   as in the content file: add or replace
+ *   unlink|VPATH                     remove a file or symlink
+ *   rmdir|VPATH                      remove a directory record
+ *   rename|FROM|TO                   move a file, a symlink, or a directory
+ *                                    with everything below it; whatever was
+ *                                    at TO is replaced
+ * Replay stops at the first line that is incomplete or fails its CRC.
+ */
+typedef struct lr_intent {
+    int             fd;
+    char            path[PATH_MAX + 8];
+    pthread_mutex_t lock;
+    int             unsynced;   /* appended since the last fsync */
+    int             failed;     /* an append or sync failed since the last reset */
+} lr_intent;
+
+typedef struct {
+    int      found;      /* a log was there: the last shutdown was not clean */
+    int      replayed;   /* its records applied to the loaded state */
+    unsigned records;    /* how many */
+    unsigned resized;    /* files whose size on disk differed from the record */
+    unsigned torn;       /* 1 if the log ended in a damaged line */
+} lr_intent_recovery;
+
+/*
+ * Look for the log a previous run left at `path` and bring the state that
+ * metadata_load produced up to date with it.  Call after metadata_load and
+ * before anything else looks at the state.
+ *
+ * If there is a log: applies its records when it follows the content file
+ * that was loaded (same generation), then makes every file record agree with
+ * the size of its real file where that file can be seen, rebuilds the
+ * position allocators from the file records, and collects the positions
+ * whose parity may be wrong in s->recover_dirty for the caller to mark dirty.
+ *
+ * Returns 0 (and fills *out), or -1 if the log exists but cannot be read or
+ * memory ran out; the state is then not to be used.
+ */
+int  intent_recover(struct lr_state *s, const char *path,
+                    lr_intent_recovery *out);
+
+/*
+ * Start a new log at `path` for the current generation and attach it to the
+ * state (s->ilog).  Call after the content file has been saved.
+ * Returns 0, or -1 (message on stderr; s->ilog stays NULL).
+ */
+int  intent_open(struct lr_state *s, const char *path);
+
+/* Append one record.  Caller holds state_lock; a no-op without a log. */
+void intent_log_file(struct lr_state *s, const struct lr_file *f);
+void intent_log_dir(struct lr_state *s, const struct lr_dir *d);
+void intent_log_symlink(struct lr_state *s, const struct lr_symlink *sl);
+void intent_log_unlink(struct lr_state *s, const char *vpath);
+void intent_log_rmdir(struct lr_state *s, const char *vpath);
+void intent_log_rename(struct lr_state *s, const char *from, const char *to);
+
+/*
+ * Make everything appended so far durable.  Returns 0, or -1 if an append
+ * or the sync failed since the log was last reset: changes made since then
+ * may not survive a crash.  0 without a log.
+ */
+int  intent_sync(struct lr_state *s);
+
+/*
+ * Cut the log back to a header for the current generation.  Call with
+ * state_lock held, right after the bitmap and the content file have been
+ * saved, so that everything the dropped records described is on disk.
+ */
+int  intent_reset(struct lr_state *s);
+
+/* Close the log; with remove_file != 0 also delete it (clean shutdown). */
+void intent_close(struct lr_state *s, int remove_file);
+
+#endif /* LR_INTENT_H */

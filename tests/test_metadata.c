@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <stdint.h>
 
 #define CONTENT_PATH "/tmp/lr_test_meta.content"
 
@@ -26,7 +27,63 @@ static void make_config(lr_config *cfg)
     snprintf(cfg->mountpoint, PATH_MAX, "/tmp/lr_test_mount");
 }
 
-static void cleanup(void) { unlink(CONTENT_PATH); }
+#define CONTENT_PATH2 "/tmp/lr_test_meta.content2"
+
+static void cleanup(void) { unlink(CONTENT_PATH); unlink(CONTENT_PATH2); }
+
+/* CRC-32 as the content file footer uses it (IEEE, reflected). */
+static uint32_t crc32_of(const char *p, size_t n)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= (unsigned char)p[i];
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+/* Write a hand-made content file: body plus a matching footer. */
+static void write_content(const char *path, const char *body)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(1); }
+    fputs(body, f);
+    fprintf(f, "# crc32: %08X\n", crc32_of(body, strlen(body)));
+    fclose(f);
+}
+
+/* Read a whole file into a malloc'd, NUL-terminated buffer. */
+static char *slurp(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char *buf = malloc(1 << 20);
+    *len = fread(buf, 1, (1 << 20) - 1, f);
+    buf[*len] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void spit(const char *path, const char *buf, size_t len)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(1); }
+    fwrite(buf, 1, len, f);
+    fclose(f);
+}
+
+static lr_file *mkfile(const char *vpath, uint32_t pos, uint32_t blocks)
+{
+    lr_file *f = calloc(1, sizeof(lr_file));
+    snprintf(f->vpath,     PATH_MAX, "%s", vpath);
+    snprintf(f->real_path, PATH_MAX, "/tmp%s", vpath);
+    f->size             = (int64_t)blocks * 65536;
+    f->parity_pos_start = pos;
+    f->block_count      = blocks;
+    f->mode             = S_IFREG | 0644;
+    return f;
+}
 
 /* ------------------------------------------------------------------ */
 
@@ -129,11 +186,9 @@ static void test_roundtrip_dir(void)
 /* A file record missing any of its 11 fields is skipped, not half-loaded. */
 static void test_short_record_skipped(void)
 {
-    FILE *raw = fopen(CONTENT_PATH, "w");
-    ASSERT(raw != NULL);
-    fprintf(raw, "file|d0|/short.txt|4096|0|1|1000000|500000000\n");
-    fprintf(raw, "file|d0|/full.txt|4096|1|1|1000000|500000000|100600|7|8\n");
-    fclose(raw);
+    write_content(CONTENT_PATH,
+                  "file|d0|/short.txt|4096|0|1|1000000|500000000\n"
+                  "file|d0|/full.txt|4096|1|1|1000000|500000000|100600|7|8\n");
 
     lr_config cfg; make_config(&cfg);
     lr_state  s;   state_init(&s, &cfg);
@@ -343,6 +398,326 @@ static void test_long_symlink_record(void)
     cleanup();
 }
 
+/* A content file that is cut short, or damaged, is refused: nothing of it
+ * is loaded, and the caller must not go on to save over it. */
+static void test_damaged_file_refused(void)
+{
+    cleanup();
+    lr_config cfg; make_config(&cfg);
+    {
+        lr_state s; state_init(&s, &cfg);
+        state_insert_file(&s, mkfile("/a", 0, 1));
+        state_insert_file(&s, mkfile("/b", 1, 1));
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+    }
+    size_t len;
+    char *good = slurp(CONTENT_PATH, &len);
+    ASSERT(good != NULL && len > 40);
+
+    /* Cut short: the footer is gone. */
+    spit(CONTENT_PATH, good, len - 20);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), -1);
+        ASSERT_INT_EQ(s.content_loaded, 0);
+        state_done(&s);
+    }
+
+    /* One byte changed: the footer no longer matches. */
+    char *bad = malloc(len);
+    memcpy(bad, good, len);
+    char *rec = strstr(bad, "file|d0|/a");
+    ASSERT(rec != NULL);
+    if (rec) rec[9] = 'z';
+    spit(CONTENT_PATH, bad, len);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), -1);
+        state_done(&s);
+    }
+
+    /* Empty file (a save that died at the first byte). */
+    spit(CONTENT_PATH, "", 0);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), -1);
+        state_done(&s);
+    }
+
+    /* The intact file still loads. */
+    spit(CONTENT_PATH, good, len);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.content_loaded, 1);
+        ASSERT_INT_EQ(s.file_list.count, 2);
+        state_done(&s);
+    }
+    free(good); free(bad);
+    cleanup();
+}
+
+/* With several content paths the newest intact copy is loaded, whichever
+ * path it is on. */
+static void test_newest_valid_copy_wins(void)
+{
+    cleanup();
+    lr_config cfg; make_config(&cfg);
+    snprintf(cfg.content_paths[1], PATH_MAX, CONTENT_PATH2);
+    cfg.content_count = 2;
+
+    size_t old_len, new_len;
+    char *old_img, *new_img;
+    {
+        lr_state s; state_init(&s, &cfg);
+        state_insert_file(&s, mkfile("/a", 0, 1));
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        old_img = slurp(CONTENT_PATH, &old_len);
+        state_insert_file(&s, mkfile("/b", 1, 1));
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        new_img = slurp(CONTENT_PATH, &new_len);
+        ASSERT(s.generation == 2);
+        state_done(&s);
+    }
+
+    /* First path missed the last save. */
+    spit(CONTENT_PATH, old_img, old_len);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.file_list.count, 2);
+        ASSERT(s.generation == 2);
+        state_done(&s);
+    }
+
+    /* First path damaged, second good. */
+    spit(CONTENT_PATH, new_img, new_len / 2);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.file_list.count, 2);
+        state_done(&s);
+    }
+
+    /* First path missing altogether, second good: not a new array. */
+    unlink(CONTENT_PATH);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.content_loaded, 1);
+        ASSERT_INT_EQ(s.file_list.count, 2);
+        state_done(&s);
+    }
+
+    /* Newest copy damaged: the older intact one is better than nothing. */
+    spit(CONTENT_PATH, old_img, old_len);
+    spit(CONTENT_PATH2, new_img, new_len - 5);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.file_list.count, 1);
+        ASSERT(s.generation == 1);
+        state_done(&s);
+    }
+
+    /* A copy that exists but cannot be read (here: a directory) and no
+     * other: refused, not taken for a new array. */
+    unlink(CONTENT_PATH);
+    unlink(CONTENT_PATH2);
+    ASSERT_INT_EQ(mkdir(CONTENT_PATH2, 0755), 0);
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), -1);
+        state_done(&s);
+    }
+    rmdir(CONTENT_PATH2);
+
+    free(old_img); free(new_img);
+    cleanup();
+}
+
+/* A save that cannot reach a path says so, and leaves the file that was
+ * there untouched. */
+static void test_save_failure_reported(void)
+{
+    cleanup();
+    lr_config cfg; make_config(&cfg);
+    lr_state s; state_init(&s, &cfg);
+    state_insert_file(&s, mkfile("/a", 0, 1));
+    ASSERT_INT_EQ(metadata_save(&s), 0);
+
+    size_t len;
+    char *before = slurp(CONTENT_PATH, &len);
+
+    /* Second path in a directory that does not exist. */
+    snprintf(s.cfg.content_paths[1], PATH_MAX, "/tmp/lr_no_such_dir/content");
+    s.cfg.content_count = 2;
+    ASSERT_INT_EQ(metadata_save(&s), 1);                /* some, not all */
+
+    /* Only the bad path. */
+    snprintf(s.cfg.content_paths[0], PATH_MAX, "/tmp/lr_no_such_dir/content");
+    s.cfg.content_count = 1;
+    state_insert_file(&s, mkfile("/b", 1, 1));
+    ASSERT_INT_EQ(metadata_save(&s), -1);
+
+    /* The good path was rewritten by the partial save and not since. */
+    size_t len2;
+    char *after = slurp(CONTENT_PATH, &len2);
+    ASSERT(after != NULL && strstr(after, "/a") != NULL &&
+           strstr(after, "/b") == NULL);
+    ASSERT(access(CONTENT_PATH ".tmp", F_OK) != 0);     /* no temp left */
+
+    free(before); free(after);
+    state_done(&s);
+    cleanup();
+}
+
+/* The block size an array was created with cannot be changed. */
+static void test_blocksize_mismatch_refused(void)
+{
+    cleanup();
+    lr_config cfg; make_config(&cfg);
+    {
+        lr_state s; state_init(&s, &cfg);
+        state_insert_file(&s, mkfile("/a", 0, 1));
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+    }
+    cfg.block_size = 131072;
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), -1);
+        state_done(&s);
+    }
+    cleanup();
+}
+
+/* Records for a drive the config no longer has are not dropped quietly. */
+static void test_unknown_drive_refused(void)
+{
+    cleanup();
+    write_content(CONTENT_PATH,
+                  "# blocksize: 65536\n"
+                  "file|d0|/here|65536|0|1|1|0|100644|0|0\n"
+                  "file|gone|/lost|65536|0|1|1|0|100644|0|0\n");
+    lr_config cfg; make_config(&cfg);
+    lr_state  s;   state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), -1);
+    state_done(&s);
+
+    /* A newer format than this build knows is refused too. */
+    write_content(CONTENT_PATH, "# version: 99\n");
+    state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), -1);
+    state_done(&s);
+    cleanup();
+}
+
+/* A drive's place among the data lines fixes its weight in parity: the
+ * loader notices when a drive that holds data has moved. */
+static void test_drive_order_change_detected(void)
+{
+    cleanup();
+    lr_config cfg; make_config(&cfg);
+    snprintf(cfg.drives[1].name, 64, "d1");
+    snprintf(cfg.drives[1].dir, PATH_MAX, "/tmp");
+    snprintf(cfg.drives[2].name, 64, "d2");
+    snprintf(cfg.drives[2].dir, PATH_MAX, "/tmp");
+    cfg.drive_count = 3;
+    {
+        lr_state s; state_init(&s, &cfg);
+        lr_file *f = mkfile("/a", 0, 2); f->drive_idx = 0;
+        state_insert_file(&s, f);
+        f = mkfile("/b", 0, 2); f->drive_idx = 1;
+        state_insert_file(&s, f);
+        s.drives[0].pos_alloc.next_free = 2;
+        s.drives[1].pos_alloc.next_free = 2;   /* d2 holds nothing */
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+    }
+
+    /* Same order, and a drive appended: fine. */
+    lr_config c2 = cfg;
+    snprintf(c2.drives[3].name, 64, "d3");
+    snprintf(c2.drives[3].dir, PATH_MAX, "/tmp");
+    c2.drive_count = 4;
+    {
+        lr_state s; state_init(&s, &c2);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.drive_order_changed, 0);
+        state_done(&s);
+    }
+
+    /* The empty last drive removed: fine. */
+    c2 = cfg;
+    c2.drive_count = 2;
+    {
+        lr_state s; state_init(&s, &c2);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.drive_order_changed, 0);
+        state_done(&s);
+    }
+
+    /* Two drives that hold data swapped: parity no longer matches. */
+    c2 = cfg;
+    snprintf(c2.drives[0].name, 64, "d1");
+    snprintf(c2.drives[1].name, 64, "d0");
+    {
+        lr_state s; state_init(&s, &c2);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.drive_order_changed, 1);
+        state_done(&s);
+    }
+
+    /* A drive inserted ahead of one that holds data: same. */
+    c2 = cfg;
+    snprintf(c2.drives[0].name, 64, "new");
+    snprintf(c2.drives[1].name, 64, "d0");
+    snprintf(c2.drives[2].name, 64, "d1");
+    snprintf(c2.drives[3].name, 64, "d2");
+    snprintf(c2.drives[3].dir, PATH_MAX, "/tmp");
+    c2.drive_count = 4;
+    {
+        lr_state s; state_init(&s, &c2);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(s.drive_order_changed, 1);
+        state_done(&s);
+    }
+    cleanup();
+}
+
+/* Which parity levels are in use survives a save and load. */
+static void test_parity_levels_persisted(void)
+{
+    cleanup();
+    lr_config cfg; make_config(&cfg);
+    cfg.parity_levels = 3;
+    {
+        lr_state s; state_init(&s, &cfg);
+        s.parity_valid = 0x5;
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+    }
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ((int)s.parity_valid, 0x5);
+        ASSERT_INT_EQ((int)s.parity_known, 3);
+        state_done(&s);
+    }
+    /* A file that says nothing about parity: all configured levels. */
+    write_content(CONTENT_PATH, "# blocksize: 65536\n");
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ((int)s.parity_valid, 0x7);
+        ASSERT_INT_EQ((int)s.parity_known, 3);
+        state_done(&s);
+    }
+    cleanup();
+}
+
 int main(void)
 {
     printf("test_metadata\n");
@@ -354,5 +729,12 @@ int main(void)
     RUN(test_roundtrip_special_names);
     RUN(test_long_symlink_record);
     RUN(test_allocator_persisted);
+    RUN(test_damaged_file_refused);
+    RUN(test_newest_valid_copy_wins);
+    RUN(test_save_failure_reported);
+    RUN(test_blocksize_mismatch_refused);
+    RUN(test_unknown_drive_refused);
+    RUN(test_drive_order_change_detected);
+    RUN(test_parity_levels_persisted);
     REPORT();
 }

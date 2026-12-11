@@ -5,6 +5,9 @@
 #include <pthread.h>
 #include <signal.h>
 #include <limits.h>
+#include <time.h>
+
+#include "config.h"
 
 struct lr_state;
 
@@ -39,6 +42,27 @@ typedef struct lr_journal {
     uint32_t        inflight_words;
     int             retry_pending; /* retry the stale positions next cycle */
 
+    /* Which levels a stale position is stale on.  A position whose data
+     * could not be read is stale on every level and has no bit here; one
+     * where only some parity writes failed has a bit for each level that
+     * failed, and the other levels can still be decoded with.  Guarded by
+     * bitmap_lock. */
+    uint64_t       *lvl_stale[LR_LEV_MAX];
+    uint32_t        lvl_words[LR_LEV_MAX];
+
+    /* Whole levels being rewritten (see "Resync" in journal.c).  Owned by
+     * the worker, except resync_spoiled, which drain threads set. */
+    uint32_t        resync_levels;   /* levels the pass in progress covers */
+    uint32_t        resync_pos;      /* next position of the pass */
+    uint32_t        resync_end;
+    time_t          resync_next_try;
+    uint32_t        resync_spoiled;  /* a write to these levels failed outside the pass */
+    uint32_t        resync_reported; /* failures already logged, per level */
+    int             resync_data_reported;
+    uint32_t        parked;          /* levels taken out of use until the next mount */
+    int             levels_changed;  /* s->parity_valid changed: save the content
+                                      * file.  Guarded by bitmap_lock. */
+
     /* Background worker */
     pthread_t       worker;
     int             started;      /* worker thread exists (journal_start) */
@@ -61,6 +85,14 @@ typedef struct lr_journal {
     /* Scrub / repair */
     volatile sig_atomic_t scrub_pending;  /* set by SIGUSR1 handler */
     volatile sig_atomic_t repair_pending; /* set by SIGUSR2 handler */
+    int             scrub_running;        /* one scrub at a time; guarded by bitmap_lock */
+    pthread_t       scrub_thread;         /* runs a scrub asked for by signal */
+    int             scrub_thread_started;
+    int             scrub_thread_repair;
+    volatile int    scrub_stop;           /* tells that thread to give up */
+
+    /* One save of the bitmap file at a time. */
+    pthread_mutex_t save_lock;
 
     struct lr_state *state;
 } lr_journal;
@@ -93,12 +125,47 @@ void journal_mark_dirty_range(lr_journal *j, uint32_t start, uint32_t count);
 void journal_flush(lr_journal *j);
 
 /*
- * Is the parity at `pos` out of date?  True while the position is dirty,
- * being drained, or stale.  Recovery must not decode with such parity.
+ * On which parity levels is `pos` out of date?  Bit p set means level p+1
+ * must not be decoded with.  Every bit is set (JOURNAL_ALL_LEVELS) while the
+ * position is dirty, being drained, or stale because its data could not be
+ * read; where only some parity writes failed, only those levels are set.
  * Works on a journal that was never started (offline rebuild), where it
  * reports the positions loaded from the bitmap file.
  */
+#define JOURNAL_ALL_LEVELS 0xFFFFFFFFu
+uint32_t journal_stale_levels(lr_journal *j, uint32_t pos);
+
+/* Is the parity at `pos` out of date on any level? */
 int  journal_position_stale(lr_journal *j, uint32_t pos);
+
+/*
+ * Save the bitmap file now (dirty, in-flight and stale positions).  Returns
+ * 0 on success or when there is no path, -1 if the file could not be
+ * written (the old file, if any, is left as it was).
+ */
+int  journal_save_bitmap(lr_journal *j);
+
+/*
+ * Checkpoint: save the bitmap, then the content file, then cut the intent
+ * log back to its header, all under state_lock (taken here, for reading) so
+ * no change to the namespace or to the dirty set can fall between the three.
+ * The order matters: a log record may only be dropped once the positions it
+ * touched are in the saved bitmap (or drained) and its effect is in the
+ * content file.
+ *
+ * Returns what metadata_save returned (0 all paths, 1 some), or -1 if the
+ * bitmap or every content path could not be written; the log is then left
+ * as it is.
+ */
+int  journal_checkpoint(lr_journal *j);
+
+/*
+ * At most one scrub or repair runs at a time.  journal_scrub_begin returns 0
+ * and reserves the slot, or -1 if one is already running; journal_scrub_end
+ * gives it back.  The control thread uses these around parity_scrub.
+ */
+int  journal_scrub_begin(lr_journal *j);
+void journal_scrub_end(lr_journal *j);
 
 /* Ask the worker to retry the stale positions now (data has come back). */
 void journal_retry_stale(lr_journal *j);
@@ -106,8 +173,13 @@ void journal_retry_stale(lr_journal *j);
 /*
  * Set the path for the on-disk dirty-bitmap file and load any existing
  * bitmap (crash recovery).  Call after journal_init, before journal_start.
+ *
+ * Returns 0 if there was no file or it was loaded.  Returns -1 if a file is
+ * there but cannot be used (damaged, unreadable, out of memory): the
+ * positions with stale parity are then unknown, and the caller must treat
+ * all parity as out of date.
  */
-void journal_set_bitmap_path(lr_journal *j, const char *path);
+int  journal_set_bitmap_path(lr_journal *j, const char *path);
 
 /* Request a full parity scrub (also triggerable via SIGUSR1). */
 void journal_scrub_request(lr_journal *j);

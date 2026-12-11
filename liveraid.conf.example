@@ -4,6 +4,14 @@
 
 # Data drives: "data NAME DIR"
 # Name must be unique; dir is the root path for that drive.
+# The content file refers to drives by NAME, and parity depends on the ORDER
+# of these lines.  Once the array holds data:
+#   - add new drives after the existing lines;
+#   - do not rename a drive (the mount is refused);
+#   - do not reorder the lines or remove any but the last (all parity is then
+#     rewritten in full, and nothing can be recovered from it until that is
+#     done).
+# DIR may change: point it at a replacement disk and run "liveraid rebuild".
 data 1 /mnt/disk1/
 data 2 /mnt/disk2/
 data 3 /mnt/disk3/
@@ -12,17 +20,25 @@ data 3 /mnt/disk3/
 # Level 1 = can recover 1 failed drive
 # Level 2 = can recover 2 failed drives, etc. (up to 6)
 # Levels must be contiguous starting from 1.
+# Each level is one file about as large as the fullest data drive; it must fit
+# under the maximum file size of the filesystem it is on.  A level added later
+# is filled in the background and used once complete.  A parity file that is
+# missing at mount is not recreated: to replace a parity disk, create an empty
+# file at the path.
 parity 1 /mnt/parity1/liveraid.parity
 parity 2 /mnt/parity2/liveraid.parity
 
-# Content file (metadata; list multiple for redundancy)
+# Content file (metadata).  List several, on different disks, for redundancy:
+# all are written on each save and the newest intact copy is loaded.  Next to
+# the first one liveraid keeps PATH.lock, PATH.log, PATH.bitmap and PATH.ctrl.
 content /var/lib/liveraid/liveraid.content
 content /mnt/disk1/liveraid.content
 
 # Mount point
 mountpoint /srv/array
 
-# Block size in KiB (default 256); the resulting byte count must be a multiple of 64
+# Block size in KiB (default 256); the resulting byte count must be a multiple of 64.
+# Fixed once the array holds data: a mount with a different value is refused.
 #blocksize 256
 
 # Drive selection policy for new files:
@@ -38,7 +54,9 @@ mountpoint /srv/array
 #parity_threads 4
 
 # Seconds between periodic metadata and bitmap saves (default 300, range 1–86400).
-# The bitmap is saved before each drain so that dirty positions are captured for
-# crash recovery.  Lower values shrink the crash-recovery window at the cost of
-# more frequent disk writes.
+# Creates, deletes, renames and size changes are logged as they happen and
+# survive a crash regardless of this setting.  What it bounds is how long a
+# block overwritten in place can go without its position being recorded on
+# disk as needing a parity update.  Lower values shrink that window at the
+# cost of more frequent disk writes.
 #bitmap_interval 300

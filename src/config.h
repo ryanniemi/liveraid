@@ -4,9 +4,10 @@
 #include <stdint.h>
 #include <limits.h>
 
-/* ISA-L gf_gen_cauchy1_matrix uses row indices 0..(nd+np-1) as GF(2^8) elements.
- * All indices must be distinct bytes, so nd + np <= 256.
- * With LR_LEV_MAX parity levels reserved, the max data drives is 256 - LR_LEV_MAX. */
+/* Parity coefficients are a Cauchy matrix over GF(2^8): data drive j uses
+ * field element j, parity level p uses element LR_DRIVE_MAX + p (see
+ * parity_gen_matrix).  All elements must be distinct bytes, so
+ * LR_DRIVE_MAX + LR_LEV_MAX <= 256. */
 #define LR_LEV_MAX    6
 #define LR_DRIVE_MAX  (256 - LR_LEV_MAX)  /* = 250 */
 

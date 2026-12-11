@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define BS 4096u
 
@@ -60,8 +61,9 @@ static void array_open(unsigned nd, unsigned np)
     cfg.parity_levels = np;
 
     state_init(&g_s, &cfg);
-    if (parity_open(&g_ph, &g_s.cfg) != 0) { fprintf(stderr, "parity_open\n"); exit(1); }
+    if (parity_open(&g_ph, &g_s.cfg, 0) != 0) { fprintf(stderr, "parity_open\n"); exit(1); }
     g_s.parity = &g_ph;
+    g_s.parity_valid = (1u << np) - 1;                  /* all levels in use */
 }
 
 static void array_close(void)
@@ -114,7 +116,7 @@ static int update_all(uint32_t npos)
     void **v = lr_alloc_vector((int)(g_s.drive_count + g_ph.levels), BS, &fp);
     int rc = 0;
     for (uint32_t pos = 0; pos < npos; pos++)
-        if (parity_update_position(&g_s, pos, v) != 0)
+        if (parity_update_position(&g_s, pos, v, NULL) != 0)
             rc = -1;
     free(fp);
     return rc;
@@ -257,12 +259,12 @@ static void test_unreadable_block_keeps_parity(void)
     ASSERT_INT_EQ(truncate(f0->real_path, BS + 10), 0);
     void *fp;
     void **v = lr_alloc_vector(3, BS, &fp);
-    ASSERT_INT_EQ(parity_update_position(&g_s, 0, v), 0);   /* block 0 whole */
-    ASSERT(parity_update_position(&g_s, 1, v) != 0);        /* block 1 short */
+    ASSERT_INT_EQ(parity_update_position(&g_s, 0, v, NULL), 0);   /* block 0 whole */
+    ASSERT(parity_update_position(&g_s, 1, v, NULL) != 0);        /* block 1 short */
     free(fp);
 
     lr_scrub_result r;
-    parity_scrub(&g_s, &r, 1);
+    parity_scrub(&g_s, &r, 1, NULL);
     ASSERT_INT_EQ(r.read_errors, 1);
     ASSERT_INT_EQ(r.parity_mismatches, 0);
 
@@ -306,7 +308,7 @@ static void test_added_drive_keeps_parity(void)
     lr_file *f0 = add_file(0, "a", 0, 3, 0, 0);
     add_file(1, "b", 0, 3, 0, 0);
     lr_scrub_result r;
-    parity_scrub(&g_s, &r, 0);
+    parity_scrub(&g_s, &r, 0, NULL);
     ASSERT_INT_EQ(r.positions_checked, 3);
     ASSERT_INT_EQ(r.parity_mismatches, 0);
     ASSERT_INT_EQ(r.read_errors, 0);
@@ -320,10 +322,10 @@ static void test_added_drive_keeps_parity(void)
     array_open(3, 2);                                   /* one more level */
     add_file(0, "a", 0, 3, 0, 0);
     add_file(1, "b", 0, 3, 0, 0);
-    parity_scrub(&g_s, &r, 1);                          /* fills level 2 */
+    parity_scrub(&g_s, &r, 1, NULL);                          /* fills level 2 */
     ASSERT_INT_EQ(r.parity_mismatches, 3);
     ASSERT_INT_EQ(r.parity_fixed, 3);
-    parity_scrub(&g_s, &r, 0);
+    parity_scrub(&g_s, &r, 0, NULL);
     ASSERT_INT_EQ(r.parity_mismatches, 0);
     array_close();
 
@@ -356,6 +358,378 @@ static void test_stale_position_refused(void)
     fixture_remove();
 }
 
+/* Recovery takes whichever levels can be used: one that is out of use, or
+ * whose file does not hold the block, is passed over for the next. */
+static void test_recover_uses_any_usable_level(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    lr_file *f0 = add_file(0, "a", 0, 2, 1, 12);
+    add_file(1, "b", 0, 2, 1, 13);
+    ASSERT_INT_EQ(update_all(2), 0);
+
+    unsigned char want[BS], got[BS];
+    read_real(f0->real_path, 1, want);
+    char moved[PATH_MAX + 8];
+    snprintf(moved, sizeof(moved), "%s.gone", f0->real_path);
+    ASSERT_INT_EQ(rename(f0->real_path, moved), 0);     /* drive 0 "missing" */
+
+    /* Level 1 out of use: level 2 alone decodes. */
+    g_s.parity_valid = 0x2;
+    memset(got, 0, BS);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    /* No level in use: nothing to decode with. */
+    g_s.parity_valid = 0;
+    ASSERT(parity_recover_block(&g_s, 0, 1, got) != 0);
+
+    /* Level 1 in use, but its file has lost the block: not read as zeros,
+     * and level 2 takes over. */
+    g_s.parity_valid = 0x3;
+    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[0], BS), 0);
+    memset(got, 0, BS);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    /* Both files short: refused rather than decoded from zeros. */
+    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[1], BS + 17), 0);
+    ASSERT(parity_recover_block(&g_s, 0, 1, got) != 0);
+
+    /* A scrub sees the missing blocks as mismatches, and repair puts them
+     * back. */
+    ASSERT_INT_EQ(rename(moved, f0->real_path), 0);
+    lr_scrub_result r;
+    parity_scrub(&g_s, &r, 1, NULL);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);
+    ASSERT_INT_EQ(r.parity_fixed, 1);
+    ASSERT_INT_EQ(rename(f0->real_path, moved), 0);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    array_close();
+    fixture_remove();
+}
+
+/* A parity write that fails is reported per level and does not stop the
+ * other levels from being written. */
+static void test_update_reports_failed_levels(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    lr_file *f0 = add_file(0, "a", 0, 1, 1, 14);
+    add_file(1, "b", 0, 1, 1, 15);
+
+    /* Level 1 cannot be written (read-only descriptor). */
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = open(g_s.cfg.parity_path[0], O_RDONLY);
+    ASSERT(g_ph.fds[0] >= 0);
+
+    void *fp;
+    void **v = lr_alloc_vector(4, BS, &fp);
+    uint32_t failed = 0xffff;
+    ASSERT_INT_EQ(parity_update_position(&g_s, 0, v, &failed), 0);
+    ASSERT_INT_EQ((int)failed, 0x1);
+    free(fp);
+
+    /* Level 2 got its block: with level 1 out of use, recovery works. */
+    unsigned char want[BS], got[BS];
+    read_real(f0->real_path, 0, want);
+    char moved[PATH_MAX + 8];
+    snprintf(moved, sizeof(moved), "%s.gone", f0->real_path);
+    ASSERT_INT_EQ(rename(f0->real_path, moved), 0);
+    g_s.parity_valid = 0x2;
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 0, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    array_close();
+    fixture_remove();
+}
+
+/* Which levels a mount may trust. */
+static void test_check_levels(void)
+{
+    fixture_root();
+    array_open(2, 3);
+    add_file(0, "a", 0, 2, 1, 16);
+    add_file(1, "b", 0, 2, 1, 17);
+    ASSERT_INT_EQ(update_all(2), 0);
+
+    /* A new array: every open level. */
+    g_s.content_loaded = 0;
+    g_s.parity_valid   = 0;
+    ASSERT_INT_EQ((int)parity_check_levels(&g_s, 1), 0x7);
+
+    /* An existing one: what the content file says ... */
+    g_s.content_loaded = 1;
+    g_s.parity_valid   = 0x7;
+    ASSERT_INT_EQ((int)parity_check_levels(&g_s, 1), 0x7);
+    g_s.parity_valid   = 0x5;
+    ASSERT_INT_EQ((int)parity_check_levels(&g_s, 1), 0x5);
+
+    /* ... less a level whose file is empty (a replaced parity disk) ... */
+    g_s.parity_valid   = 0x7;
+    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[1], 0), 0);
+    ASSERT_INT_EQ((int)parity_check_levels(&g_s, 1), 0x5);
+
+    /* ... less one that is not open ... */
+    close(g_ph.fds[2]);
+    g_ph.fds[2] = -1;
+    ASSERT_INT_EQ((int)parity_check_levels(&g_s, 1), 0x1);
+
+    /* ... and none at all once the drive order has changed. */
+    g_s.drive_order_changed = 1;
+    ASSERT_INT_EQ((int)parity_check_levels(&g_s, 1), 0);
+
+    array_close();
+    fixture_remove();
+}
+
+/* A level the array already has is not created when its file is missing. */
+static void test_open_does_not_recreate(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    static lr_config cfg;
+    cfg = g_s.cfg;
+    array_close();
+    ASSERT_INT_EQ(unlink(cfg.parity_path[0]), 0);
+    lr_parity_handle ph;
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, 2), 0);        /* both must exist */
+    ASSERT(ph.fds[0] < 0);
+    ASSERT(ph.fds[1] >= 0);
+    ASSERT_INT_EQ((int)parity_open_mask(&ph), 0x2);
+    ASSERT(access(cfg.parity_path[0], F_OK) != 0);      /* still missing */
+    parity_close(&ph);
+
+    ASSERT_INT_EQ(parity_open(&ph, &cfg, 0), 0);        /* a new array */
+    ASSERT(ph.fds[0] >= 0);
+    ASSERT_INT_EQ(access(cfg.parity_path[0], F_OK), 0);
+    parity_close(&ph);
+
+    fixture_remove();
+}
+
+/* A scrub leaves levels that are out of use alone, skips positions the
+ * journal still has to write, and stops when told to. */
+static void test_scrub_scope(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    add_file(0, "a", 0, 3, 1, 18);
+    add_file(1, "b", 0, 3, 1, 19);
+    ASSERT_INT_EQ(update_all(3), 0);
+
+    /* Damage level 2 at position 1. */
+    unsigned char junk[BS];
+    memset(junk, 0xA5, BS);
+    ASSERT_INT_EQ(parity_write_block(&g_ph, 1, 1, junk), 0);
+
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);
+
+    g_s.parity_valid = 0x1;                             /* level 2 out of use */
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+    ASSERT_INT_EQ(r.parity_fixed, 0);
+    g_s.parity_valid = 0x3;
+
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_s, 1000, 1), 0);  /* never started */
+    g_s.journal = &j;
+    journal_mark_dirty_range(&j, 1, 1);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);              /* the journal's to write */
+    ASSERT_INT_EQ(r.parity_fixed, 0);
+    ASSERT_INT_EQ(r.positions_pending, 1);
+    g_s.journal = NULL;
+    journal_done(&j);
+
+    volatile int stop = 1;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, &stop), 1);
+    ASSERT_INT_EQ(r.positions_checked, 0);
+
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);
+    ASSERT_INT_EQ(r.parity_fixed, 1);
+
+    array_close();
+    fixture_remove();
+}
+
+/* Rewrite a registered file's contents with a new pattern. */
+static void refill(lr_file *f, unsigned seed)
+{
+    int fd = open(f->real_path, O_WRONLY | O_TRUNC | O_CREAT, 0644);
+    unsigned char buf[BS];
+    for (uint32_t b = 0; b < f->block_count; b++) {
+        for (unsigned i = 0; i < BS; i++)
+            buf[i] = (unsigned char)((seed * 131u + b * 31u + i * 7u + (i >> 8)) & 0xff);
+        if (write(fd, buf, BS) != (ssize_t)BS) { perror("write"); exit(1); }
+    }
+    close(fd);
+}
+
+static void nap_ms(long ms)
+{
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+
+/* The drain: a parity level whose writes fail leaves its positions stale on
+ * that level only, and the other levels go on being usable. */
+static void test_drain_failure_is_per_level(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    lr_file *f0 = add_file(0, "a", 0, 2, 1, 20);
+    add_file(1, "b", 0, 2, 1, 21);
+    ASSERT_INT_EQ(update_all(2), 0);
+
+    /* Level 1 stops taking writes; the data then changes. */
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = open(g_s.cfg.parity_path[0], O_RDONLY);
+    ASSERT(g_ph.fds[0] >= 0);
+    refill(f0, 22);
+
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 1), 0);
+    g_s.journal = &j;
+    ASSERT_INT_EQ(journal_start(&j), 0);
+    journal_mark_dirty_range(&j, 0, 2);
+    journal_flush(&j);
+
+    ASSERT_INT_EQ((int)journal_stale_levels(&j, 0), 0x1);
+    ASSERT_INT_EQ((int)journal_stale_levels(&j, 1), 0x1);
+    ASSERT_INT_EQ((int)g_s.parity_valid, 0x3);          /* a few failures: still in use */
+
+    /* Drive 0 goes missing: level 2 recovers the new contents. */
+    unsigned char want[BS], got[BS];
+    read_real(f0->real_path, 1, want);
+    char moved[PATH_MAX + 8];
+    snprintf(moved, sizeof(moved), "%s.gone", f0->real_path);
+    ASSERT_INT_EQ(rename(f0->real_path, moved), 0);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    /* With level 2 out of use as well there is nothing current left. */
+    g_s.parity_valid = 0x1;
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), LR_RECOVER_STALE);
+    g_s.parity_valid = 0x3;
+
+    g_s.journal = NULL;
+    journal_done(&j);
+    array_close();
+    fixture_remove();
+}
+
+/* A level that keeps failing is taken out of use as a whole. */
+static void test_failing_level_is_parked(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    enum { N = 1100 };                                  /* > LR_LEVEL_FAIL_MAX */
+    add_file(0, "a", 0, N, 1, 23);
+    add_file(1, "b", 0, N, 1, 24);
+
+    close(g_ph.fds[0]);
+    g_ph.fds[0] = open(g_s.cfg.parity_path[0], O_RDONLY);
+    ASSERT(g_ph.fds[0] >= 0);
+
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 2), 0);
+    g_s.journal = &j;
+    ASSERT_INT_EQ(journal_start(&j), 0);
+    journal_mark_dirty_range(&j, 0, N);
+    journal_flush(&j);
+
+    ASSERT_INT_EQ((int)g_s.parity_valid, 0x2);
+    ASSERT_INT_EQ((int)journal_stale_levels(&j, 5), 0); /* current on what is in use */
+
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.positions_checked, N);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+
+    g_s.journal = NULL;
+    journal_done(&j);
+    array_close();
+    fixture_remove();
+}
+
+/* A level that is open but not in use (new, or back after being away) is
+ * written in full by the worker and then put into use. */
+static void test_resync_writes_new_level(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    enum { N = 200 };                                   /* several worker cycles */
+    lr_file *f0 = add_file(0, "a", 0, N, 1, 25);
+    add_file(1, "b", 0, N, 1, 26);
+    ASSERT_INT_EQ(update_all(N), 0);
+
+    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[1], 0), 0);
+    g_s.parity_valid = 0x1;
+
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 1), 0);
+    g_s.journal = &j;
+    ASSERT_INT_EQ(journal_start(&j), 0);
+    for (int i = 0; i < 400 && g_s.parity_valid != 0x3; i++)
+        nap_ms(10);
+    ASSERT_INT_EQ((int)g_s.parity_valid, 0x3);
+
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.positions_checked, N);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+
+    /* And it decodes on its own. */
+    unsigned char want[BS], got[BS];
+    read_real(f0->real_path, N - 1, want);
+    char moved[PATH_MAX + 8];
+    snprintf(moved, sizeof(moved), "%s.gone", f0->real_path);
+    ASSERT_INT_EQ(rename(f0->real_path, moved), 0);
+    g_s.parity_valid = 0x2;
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, N - 1, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    g_s.journal = NULL;
+    journal_done(&j);
+    array_close();
+    fixture_remove();
+}
+
+/* It cannot be written while data is unreadable, and is not put into use. */
+static void test_resync_needs_all_data(void)
+{
+    fixture_root();
+    array_open(2, 2);
+    lr_file *f0 = add_file(0, "a", 0, 4, 1, 27);
+    add_file(1, "b", 0, 4, 1, 28);
+    ASSERT_INT_EQ(update_all(4), 0);
+    ASSERT_INT_EQ(truncate(g_s.cfg.parity_path[1], 0), 0);
+    g_s.parity_valid = 0x1;
+    ASSERT_INT_EQ(unlink(f0->real_path), 0);            /* drive 0 "missing" */
+
+    lr_journal j;
+    ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 1), 0);
+    g_s.journal = &j;
+    ASSERT_INT_EQ(journal_start(&j), 0);
+    nap_ms(400);
+    ASSERT_INT_EQ((int)g_s.parity_valid, 0x1);
+
+    /* Level 1 still recovers the missing file. */
+    unsigned char got[BS];
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 3, got), 0);
+
+    g_s.journal = NULL;
+    journal_done(&j);
+    array_close();
+    fixture_remove();
+}
+
 int main(void)
 {
     printf("test_parity\n");
@@ -366,5 +740,14 @@ int main(void)
     RUN(test_partial_last_block);
     RUN(test_added_drive_keeps_parity);
     RUN(test_stale_position_refused);
+    RUN(test_recover_uses_any_usable_level);
+    RUN(test_update_reports_failed_levels);
+    RUN(test_check_levels);
+    RUN(test_open_does_not_recreate);
+    RUN(test_scrub_scope);
+    RUN(test_drain_failure_is_per_level);
+    RUN(test_failing_level_is_parked);
+    RUN(test_resync_writes_new_level);
+    RUN(test_resync_needs_all_data);
     REPORT();
 }

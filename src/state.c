@@ -1,5 +1,7 @@
+#define _GNU_SOURCE   /* pthread_rwlockattr_setkind_np */
 #include "state.h"
 
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -44,10 +46,34 @@ int state_init(lr_state *s, const lr_config *cfg)
     lr_hash_init(&s->symlink_table);
     lr_list_init(&s->symlink_list);
 
+    s->lock_fd = -1;
+
     if (pthread_rwlock_init(&s->state_lock, NULL) != 0) {
         fprintf(stderr, "state_init: rwlock_init failed\n");
         return -1;
     }
+    /* parity_lock and write_lock have many shared holders (drain threads,
+     * writers) and a rare exclusive one (a scrub, a recovery).  The default
+     * lets new shared holders in ahead of a waiting exclusive one, which
+     * under steady writing would never get its turn. */
+    pthread_rwlockattr_t attr;
+    pthread_rwlockattr_init(&attr);
+    pthread_rwlockattr_setkind_np(&attr,
+                                  PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+    if (pthread_rwlock_init(&s->parity_lock, &attr) != 0) {
+        pthread_rwlockattr_destroy(&attr);
+        pthread_rwlock_destroy(&s->state_lock);
+        fprintf(stderr, "state_init: rwlock_init failed\n");
+        return -1;
+    }
+    if (pthread_rwlock_init(&s->write_lock, &attr) != 0) {
+        pthread_rwlockattr_destroy(&attr);
+        pthread_rwlock_destroy(&s->parity_lock);
+        pthread_rwlock_destroy(&s->state_lock);
+        fprintf(stderr, "state_init: rwlock_init failed\n");
+        return -1;
+    }
+    pthread_rwlockattr_destroy(&attr);
 
     return 0;
 }
@@ -90,7 +116,10 @@ void state_done(lr_state *s)
         free(s->pos_index[i]);
         s->pos_index[i] = NULL;
     }
+    free(s->recover_dirty);
 
+    pthread_rwlock_destroy(&s->write_lock);
+    pthread_rwlock_destroy(&s->parity_lock);
     pthread_rwlock_destroy(&s->state_lock);
     memset(s, 0, sizeof(*s));
 }
@@ -335,4 +364,113 @@ lr_file *state_find_file_at_pos(lr_state *s, unsigned drive_idx, uint32_t pos)
             lo = mid + 1;
     }
     return NULL;
+}
+
+/*--------------------------------------------------------------------
+ * Threads
+ *------------------------------------------------------------------*/
+
+int lr_thread_create(pthread_t *t, void *(*fn)(void *), void *arg)
+{
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGTERM);
+    sigaddset(&block, SIGINT);
+    sigaddset(&block, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &block, &old);
+    int rc = pthread_create(t, NULL, fn, arg);     /* inherits the mask */
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return rc;
+}
+
+/*--------------------------------------------------------------------
+ * Whole-tree operations
+ *------------------------------------------------------------------*/
+
+/* Is vpath `from` itself, or something below it? */
+static int in_tree(const char *vpath, const char *from, size_t from_len)
+{
+    return strncmp(vpath, from, from_len) == 0 &&
+           (vpath[from_len] == '/' || vpath[from_len] == '\0');
+}
+
+void state_rename_tree(lr_state *s, const char *from, const char *to)
+{
+    size_t from_len = strlen(from);
+    char   new_vpath[PATH_MAX];
+    lr_list_node *node;
+
+    node = lr_list_head(&s->file_list);
+    while (node) {
+        lr_file *file = (lr_file *)node->data;
+        node = node->next;
+        if (!in_tree(file->vpath, from, from_len))
+            continue;
+        lr_hash_remove(&s->file_table, &file->vpath_node);
+        snprintf(new_vpath, sizeof(new_vpath), "%s%s", to, file->vpath + from_len);
+        snprintf(file->vpath, sizeof(file->vpath), "%s", new_vpath);
+        const char *rel = file->vpath[0] == '/' ? file->vpath + 1 : file->vpath;
+        snprintf(file->real_path, sizeof(file->real_path), "%s%s",
+                 s->drives[file->drive_idx].dir, rel);
+        lr_hash_insert(&s->file_table, &file->vpath_node, file,
+                       lr_hash_string(file->vpath));
+    }
+
+    node = lr_list_head(&s->dir_list);
+    while (node) {
+        lr_dir *dir = (lr_dir *)node->data;
+        node = node->next;
+        if (!in_tree(dir->vpath, from, from_len))
+            continue;
+        lr_hash_remove(&s->dir_table, &dir->vpath_node);
+        snprintf(new_vpath, sizeof(new_vpath), "%s%s", to, dir->vpath + from_len);
+        snprintf(dir->vpath, sizeof(dir->vpath), "%s", new_vpath);
+        lr_hash_insert(&s->dir_table, &dir->vpath_node, dir,
+                       lr_hash_string(dir->vpath));
+    }
+
+    node = lr_list_head(&s->symlink_list);
+    while (node) {
+        lr_symlink *sl = (lr_symlink *)node->data;
+        node = node->next;
+        if (!in_tree(sl->vpath, from, from_len))
+            continue;
+        lr_hash_remove(&s->symlink_table, &sl->vpath_node);
+        snprintf(new_vpath, sizeof(new_vpath), "%s%s", to, sl->vpath + from_len);
+        snprintf(sl->vpath, sizeof(sl->vpath), "%s", new_vpath);
+        lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl,
+                       lr_hash_string(sl->vpath));
+    }
+}
+
+void state_rebuild_allocators(lr_state *s)
+{
+    for (unsigned d = 0; d < s->drive_count; d++) {
+        lr_pos_allocator *pa = &s->drives[d].pos_alloc;
+        uint32_t high = pa->next_free;
+
+        state_rebuild_pos_index(s, d);     /* sorted by position */
+        const lr_pos_entry *idx = s->pos_index[d];
+        uint32_t            n   = s->pos_index_count[d];
+
+        for (uint32_t i = 0; i < n; i++)
+            if (idx[i].pos_start + idx[i].block_count > high)
+                high = idx[i].pos_start + idx[i].block_count;
+
+        /* Start from "everything below the mark is in use", then free the
+         * gaps between files.  A gap that runs up to the mark lowers it. */
+        pa->ext_count = 0;
+        pa->next_free = high;
+
+        uint32_t cursor = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (idx[i].pos_start > cursor)
+                free_positions(pa, cursor, idx[i].pos_start - cursor);
+            uint32_t end = idx[i].pos_start + idx[i].block_count;
+            if (end > cursor)
+                cursor = end;
+        }
+        if (high > cursor)
+            free_positions(pa, cursor, high - cursor);
+    }
 }
