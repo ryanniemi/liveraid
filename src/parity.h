@@ -122,8 +122,9 @@ int  parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
  * `scratch_v` must have room for (nd + np) blocks of block_size bytes;
  * use lr_alloc_vector() to obtain it.
  *
- * Caller must hold state_lock for reading (and parity_lock shared, so a
- * scrub cannot interleave with it).
+ * Caller holds parity_lock shared, so a scrub cannot interleave with it,
+ * and not state_lock: the function takes it to find the blocks and lets go
+ * of it to read them, so that a drive that hangs does not hold the lock.
  *
  * Returns -1, having written nothing and leaving the position's parity
  * stale, when a data block that should exist could not be read.  Returns 0

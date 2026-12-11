@@ -12,15 +12,32 @@ struct lr_state;
  * The running liveraid process creates this socket so that
  * `liveraid rebuild` can rebuild a failed drive without unmounting.
  *------------------------------------------------------------------*/
+/* Connections served at once.  Only one of them runs a long command
+ * (rebuild, scrub, import); the others get "error busy", or their status. */
+#define LR_CTRL_CONNS 4
+
+struct lr_ctrl;
+
+/* One connection and the thread serving it. */
+typedef struct lr_ctrl_conn {
+    struct lr_ctrl  *ctrl;
+    pthread_t        thread;
+    int              fd;                    /* -1 once the thread is done with it */
+    int              dead;                  /* its client has gone away */
+    int              joinable;              /* thread created, not yet joined */
+    int              finished;              /* thread has returned */
+} lr_ctrl_conn;
+
 typedef struct lr_ctrl {
     int              sock_fd;               /* listening fd; -1 when stopped */
     pthread_t        thread;
     int              started;               /* accept thread exists */
     int              running;
     volatile int     stop;                  /* set by ctrl_stop: commands give up */
-    pthread_mutex_t  conn_lock;             /* guards conn_fd */
-    int              conn_fd;               /* connection being served, or -1 */
-    int              conn_dead;             /* its client has gone away */
+    pthread_mutex_t  conn_lock;             /* guards conns[].fd, .joinable,
+                                               .finished, and busy */
+    lr_ctrl_conn     conns[LR_CTRL_CONNS];
+    char             busy[96];              /* long command running, "" if none */
     struct lr_state *state;
     char             sock_path[PATH_MAX + 8];
 } lr_ctrl;
@@ -42,10 +59,10 @@ int  ctrl_open(lr_ctrl *c, struct lr_state *s);
 int  ctrl_start(lr_ctrl *c);
 
 /*
- * Stop the control server.  Closes the socket (unblocks accept), cuts off
- * the connection being served and tells its command to give up (a rebuild
- * stops at the block it is on, a scrub at the position it is on), joins the
- * thread if one was started, and unlinks the socket path.
+ * Stop the control server.  Shuts the socket down (unblocks accept), joins
+ * the accept thread, cuts off every connection being served and tells its
+ * command to give up (a rebuild stops at the block it is on, a scrub at the
+ * position it is on), joins their threads, and unlinks the socket path.
  * Safe to call multiple times or when open failed (sock_fd == -1).
  */
 void ctrl_stop(lr_ctrl *c);

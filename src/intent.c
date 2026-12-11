@@ -419,7 +419,7 @@ static int drop_file(lr_state *s, const char *vpath)
     if (!old)
         return 0;
     int rc = add_dirty(s, old->parity_pos_start, old->block_count);
-    free(old);
+    lr_file_free(old);
     return rc;
 }
 
@@ -430,18 +430,24 @@ static int apply_record(lr_state *s, char *p)
     int err = 0;
 
     if (strncmp(p, "file|", 5) == 0) {
-        lr_file *f = metadata_parse_file(s, p + 5, &err, NULL);
-        if (!f)
+        char drive[64] = "";
+        lr_file *f = metadata_parse_file(s, p + 5, &err, drive);
+        if (!f) {
+            if (err == LR_REC_REAL)
+                fprintf(stderr, "intent: a file on drive '%s' would have a "
+                                "path longer than %d bytes in the drive's "
+                                "directory; not replayed\n", drive, PATH_MAX);
             return err == LR_REC_NOMEM ? -1 : 0;
+        }
         uint32_t want = blocks_for_size((uint64_t)f->size, s->cfg.block_size);
         if (f->block_count > want)
             f->block_count = want;
         if (drop_file(s, f->vpath) != 0 ||
             add_dirty(s, f->parity_pos_start, f->block_count) != 0) {
-            free(f);
+            lr_file_free(f);
             return -1;
         }
-        free(state_remove_symlink(s, f->vpath));
+        lr_symlink_free(state_remove_symlink(s, f->vpath));
         state_insert_file(s, f);
         return 0;
     }
@@ -449,7 +455,7 @@ static int apply_record(lr_state *s, char *p)
         lr_dir *d = metadata_parse_dir(p + 4, &err);
         if (!d)
             return err == LR_REC_NOMEM ? -1 : 0;
-        free(state_remove_dir(s, d->vpath));
+        lr_dir_free(state_remove_dir(s, d->vpath));
         state_insert_dir(s, d);
         return 0;
     }
@@ -457,9 +463,9 @@ static int apply_record(lr_state *s, char *p)
         lr_symlink *sl = metadata_parse_symlink(p + 8, &err);
         if (!sl)
             return err == LR_REC_NOMEM ? -1 : 0;
-        free(state_remove_symlink(s, sl->vpath));
+        lr_symlink_free(state_remove_symlink(s, sl->vpath));
         if (drop_file(s, sl->vpath) != 0) {
-            free(sl);
+            lr_symlink_free(sl);
             return -1;
         }
         state_insert_symlink(s, sl);
@@ -468,13 +474,13 @@ static int apply_record(lr_state *s, char *p)
     if (strncmp(p, "unlink|", 7) == 0) {
         char *vpath = p + 7;
         metadata_unescape(vpath);
-        free(state_remove_symlink(s, vpath));
+        lr_symlink_free(state_remove_symlink(s, vpath));
         return drop_file(s, vpath);
     }
     if (strncmp(p, "rmdir|", 6) == 0) {
         char *vpath = p + 6;
         metadata_unescape(vpath);
-        free(state_remove_dir(s, vpath));
+        lr_dir_free(state_remove_dir(s, vpath));
         return 0;
     }
     if (strncmp(p, "rename|", 7) == 0) {
@@ -490,10 +496,9 @@ static int apply_record(lr_state *s, char *p)
         /* Whatever was at the destination was replaced. */
         if (drop_file(s, to) != 0)
             return -1;
-        free(state_remove_symlink(s, to));
-        free(state_remove_dir(s, to));
-        state_rename_tree(s, from, to);
-        return 0;
+        lr_symlink_free(state_remove_symlink(s, to));
+        lr_dir_free(state_remove_dir(s, to));
+        return state_rename_tree(s, from, to);
     }
     if (strncmp(p, "dirty|", 6) == 0) {
         char *end;

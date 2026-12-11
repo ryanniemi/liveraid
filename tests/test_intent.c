@@ -58,10 +58,7 @@ static lr_file *mkfile(lr_state *s, unsigned d, const char *vpath,
                        uint32_t pos, uint32_t blocks, int64_t size,
                        int64_t real_bytes)
 {
-    lr_file *f = calloc(1, sizeof(lr_file));
-    snprintf(f->vpath, PATH_MAX, "%s", vpath);
-    snprintf(f->real_path, PATH_MAX, "%s%s", s->cfg.drives[d].dir, vpath + 1);
-    f->drive_idx        = d;
+    lr_file *f = lr_file_new(s, d, vpath);
     f->size             = size;
     f->parity_pos_start = pos;
     f->block_count      = blocks;
@@ -90,9 +87,7 @@ static void base_state(void)
     state_init(&g_s, &g_cfg);
     state_insert_file(&g_s, mkfile(&g_s, 0, "/keep", 0, 2, 2 * BS, 2 * BS));
     state_insert_file(&g_s, mkfile(&g_s, 1, "/gone", 0, 3, 3 * BS, 3 * BS));
-    lr_symlink *sl = calloc(1, sizeof(*sl));
-    snprintf(sl->vpath, PATH_MAX, "/oldlink");
-    snprintf(sl->target, PATH_MAX, "keep");
+    lr_symlink *sl = lr_symlink_new("/oldlink", "keep");
     state_insert_symlink(&g_s, sl);
     g_s.drives[0].pos_alloc.next_free = 2;
     g_s.drives[1].pos_alloc.next_free = 3;
@@ -134,15 +129,12 @@ static void test_replay(void)
     intent_log_file(&g_s, f);
 
     /* mkdir /dir, symlink /dir/l, rename /keep -> /dir/kept */
-    lr_dir *d = calloc(1, sizeof(*d));
-    snprintf(d->vpath, PATH_MAX, "/dir");
+    lr_dir *d = lr_dir_new("/dir");
     d->mode = S_IFDIR | 0750;
     state_insert_dir(&g_s, d);
     intent_log_dir(&g_s, d);
 
-    lr_symlink *sl = calloc(1, sizeof(*sl));
-    snprintf(sl->vpath, PATH_MAX, "/dir/l|nk");
-    snprintf(sl->target, PATH_MAX, "a\nb");
+    lr_symlink *sl = lr_symlink_new("/dir/l|nk", "a\nb");
     state_insert_symlink(&g_s, sl);
     intent_log_symlink(&g_s, sl);
 
@@ -212,12 +204,10 @@ static void test_replay_tree_rename(void)
     state_insert_file(&g_s, mkfile(&g_s, 0, "/a/x", 0, 1, BS, -1));
     state_insert_file(&g_s, mkfile(&g_s, 1, "/a/sub/y", 0, 1, BS, -1));
     state_insert_file(&g_s, mkfile(&g_s, 0, "/ab", 1, 1, BS, -1));   /* not under /a */
-    lr_dir *d = calloc(1, sizeof(*d));
-    snprintf(d->vpath, PATH_MAX, "/a/sub");
+    lr_dir *d = lr_dir_new("/a/sub");
     d->mode = S_IFDIR | 0700;
     state_insert_dir(&g_s, d);
-    d = calloc(1, sizeof(*d));
-    snprintf(d->vpath, PATH_MAX, "/b");                 /* empty dir at the destination */
+    d = lr_dir_new("/b");                               /* empty dir at the destination */
     d->mode = S_IFDIR | 0711;
     state_insert_dir(&g_s, d);
     ASSERT_INT_EQ(metadata_save(&g_s), 0);
@@ -278,7 +268,7 @@ static void test_stale_log_not_replayed(void)
     fixture();
     base_state();
     intent_log_unlink(&g_s, "/gone");
-    free(state_remove_file(&g_s, "/gone"));
+    lr_file_free(state_remove_file(&g_s, "/gone"));
     ASSERT_INT_EQ(metadata_save(&g_s), 0);              /* saved; log not reset */
     state_insert_file(&g_s, mkfile(&g_s, 1, "/gone", 0, 1, BS, BS));  /* a new /gone */
     ASSERT_INT_EQ(metadata_save(&g_s), 0);
@@ -359,7 +349,7 @@ static void test_reset_and_close(void)
     fixture();
     base_state();
     intent_log_unlink(&g_s, "/gone");
-    free(state_remove_file(&g_s, "/gone"));
+    lr_file_free(state_remove_file(&g_s, "/gone"));
     ASSERT_INT_EQ(metadata_save(&g_s), 0);
     ASSERT_INT_EQ(intent_reset(&g_s), 0);
     crash();
@@ -459,7 +449,7 @@ static void test_replay_across_unwritten_marker(void)
     move_keep();
     uint64_t gen;
     ASSERT(checkpoint(0, &gen) > 0);                    /* not written */
-    free(state_remove_file(&g_s, "/moved"));
+    lr_file_free(state_remove_file(&g_s, "/moved"));
     intent_log_unlink(&g_s, "/moved");
     crash();
 

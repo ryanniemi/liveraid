@@ -150,7 +150,7 @@ static void file_retire(lr_file *f)
     if (f->open_count > 0)
         f->unlinked = 1;
     else
-        free(f);
+        lr_file_free(f);
 }
 
 /* Drop one open-handle reference.  Caller holds state_lock for writing. */
@@ -159,7 +159,7 @@ static void file_put(lr_file *f)
     if (f->open_count > 0)
         f->open_count--;
     if (f->open_count == 0 && f->unlinked)
-        free(f);
+        lr_file_free(f);
 }
 
 /*
@@ -172,8 +172,7 @@ static void file_drop(lr_state *s, lr_file *f)
 {
     unsigned drive_idx = f->drive_idx;
 
-    lr_hash_remove(&s->file_table, &f->vpath_node);
-    lr_list_remove(&s->file_list, &f->list_node);
+    state_unlink_file(s, f);
     if (f->block_count > 0) {
         if (s->journal)
             journal_mark_dirty_range(s->journal,
@@ -199,6 +198,12 @@ static int path_is_under(const char *vpath, const char *dir, size_t dir_len)
  */
 static int dir_has_entries(lr_state *s, const char *path)
 {
+    /* The directory index answers at once; the lists are walked only when
+     * it could not be kept (memory ran out). */
+    int below = state_dir_below(s, path);
+    if (below >= 0)
+        return below;
+
     size_t len = strlen(path);
     lr_list_node *node;
 
@@ -300,57 +305,28 @@ static void real_path_on_drive(lr_state *s, unsigned drive_idx,
                                 char *real, size_t real_sz)
 {
     const char *rel = vpath[0] == '/' ? vpath + 1 : vpath;
-    if (rel[0] == '\0')
-        snprintf(real, real_sz, "%s", s->drives[drive_idx].dir);
-    else
-        snprintf(real, real_sz, "%s%s", s->drives[drive_idx].dir, rel);
+    int n = snprintf(real, real_sz, "%s%s", s->drives[drive_idx].dir, rel);
+    /* Cut short, the path would name some other file or directory (an
+     * ancestor, or a shorter name): an empty path names none, so every
+     * call on it fails with ENOENT, as for a drive that does not have it. */
+    if (n < 0 || (size_t)n >= real_sz)
+        real[0] = '\0';
 }
 
 /*--------------------------------------------------------------------
- * Helper: is vpath a directory prefix for any known file?
- * Caller must hold state_lock.
- *------------------------------------------------------------------*/
-static int is_virtual_dir(lr_state *s, const char *vpath)
-{
-    if (strcmp(vpath, "/") == 0)
-        return 1;
-
-    size_t vlen = strlen(vpath);
-    lr_list_node *node = lr_list_head(&s->file_list);
-    while (node) {
-        lr_file *f = (lr_file *)node->data;
-        if (strncmp(f->vpath, vpath, vlen) == 0) {
-            char c = f->vpath[vlen];
-            if (c == '/' || c == '\0')
-                return 1;
-        }
-        node = node->next;
-    }
-    return 0;
-}
-
-/*--------------------------------------------------------------------
- * Helper: is vpath a directory — either a virtual prefix or an actual
- * directory present on at least one data drive (covers empty dirs).
+ * Helper: is vpath a directory?  The root; a directory record (it stands
+ * on its own: the directory exists even when its only backing directory was
+ * on a drive that is gone); a directory that records lie below (files,
+ * symlinks, recorded directories); or a directory on a data drive that is
+ * present (covers empty directories).
  * Caller must hold state_lock.
  *------------------------------------------------------------------*/
 static int is_any_dir(lr_state *s, const char *vpath)
 {
-    if (is_virtual_dir(s, vpath))
+    if (strcmp(vpath, "/") == 0)
         return 1;
-    /* A directory record stands on its own: the directory exists even when
-     * its only backing directory was on a drive that is gone.  So does one
-     * that holds only symlinks or recorded directories. */
-    if (state_find_dir(s, vpath))
+    if (state_find_dir(s, vpath) || dir_has_entries(s, vpath))
         return 1;
-    size_t vlen = strlen(vpath);
-    lr_list_node *node;
-    for (node = lr_list_head(&s->dir_list); node; node = node->next)
-        if (path_is_under(((lr_dir *)node->data)->vpath, vpath, vlen))
-            return 1;
-    for (node = lr_list_head(&s->symlink_list); node; node = node->next)
-        if (path_is_under(((lr_symlink *)node->data)->vpath, vpath, vlen))
-            return 1;
     for (unsigned i = 0; i < s->drive_count; i++) {
         char real[PATH_MAX];
         if (state_drive_absent(s, i))
@@ -374,11 +350,9 @@ static lr_dir *dir_get_or_create(lr_state *s, const char *path)
     if (d)
         return d;
 
-    d = calloc(1, sizeof(lr_dir));
+    d = lr_dir_new(path);
     if (!d)
         return NULL;
-
-    snprintf(d->vpath, PATH_MAX, "%s", path);
 
     for (unsigned i = 0; i < s->drive_count; i++) {
         char real[PATH_MAX];
@@ -511,7 +485,55 @@ static void mkdirs_p(lr_state *s, unsigned drive_idx,
 
 /*--------------------------------------------------------------------
  * getattr
+ *
+ * What the records say is read under state_lock, and every call into a
+ * drive (fstat, lstat, the probes for a backing directory) is made after
+ * it is released: a drive that hangs then holds up the lookups that need
+ * it, not every thread that wants the lock.
  *------------------------------------------------------------------*/
+
+/* The first backing directory of path on a drive that is present: 1 and
+ * its attributes in *st (if st is not NULL), or 0.  Needs no lock: the
+ * drives' directories do not change while the array is mounted. */
+static int backing_dir_stat(lr_state *s, const char *path, struct stat *st)
+{
+    for (unsigned i = 0; i < s->drive_count; i++) {
+        char real[PATH_MAX];
+        struct stat real_st;
+        if (state_drive_absent(s, i))
+            continue;
+        real_path_on_drive(s, i, path, real, sizeof(real));
+        if (lstat(real, &real_st) == 0 && S_ISDIR(real_st.st_mode)) {
+            if (st) {
+                *st = real_st;
+                st->st_nlink = 2;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A copy of a file record's attributes, for use after state_lock is let
+ * go: its paths are not copied (they may be freed by then). */
+static lr_file record_attrs(const lr_file *f)
+{
+    lr_file c = *f;
+    c.vpath = c.real_path = NULL;
+    return c;
+}
+
+/* A directory with nothing on the drives to say what it is: owned by the
+ * daemon's user, as the root is (the kernel checks permissions against what
+ * is reported, default_permissions). */
+static void stat_virtual_dir(struct stat *st)
+{
+    st->st_mode  = S_IFDIR | 0755;
+    st->st_nlink = 2;
+    st->st_uid   = getuid();
+    st->st_gid   = getgid();
+}
+
 static int lr_getattr(const char *path, struct stat *st,
                       struct fuse_file_info *fi)
 {
@@ -525,56 +547,42 @@ static int lr_getattr(const char *path, struct stat *st,
         lr_fh_t *fh = (lr_fh_t *)(uintptr_t)fi->fh;
         int fd = __atomic_load_n(&fh->fd, __ATOMIC_ACQUIRE);
         pthread_rwlock_rdlock(&s->state_lock);
-        if (fd >= 0 && fstat(fd, st) == 0)
-            stat_with_record(fh->file, st);
-        else
-            stat_from_record(fh->file, st);
+        lr_file rec = record_attrs(fh->file);
         pthread_rwlock_unlock(&s->state_lock);
+        if (fd >= 0 && fstat(fd, st) == 0) {
+            stat_with_record(&rec, st);
+        } else {
+            memset(st, 0, sizeof(*st));
+            stat_from_record(&rec, st);
+        }
+        return 0;
+    }
+
+    /* Root directory: the first drive's root, if one is there. */
+    if (strcmp(path, "/") == 0) {
+        if (!backing_dir_stat(s, "/", st))
+            stat_virtual_dir(st);
         return 0;
     }
 
     pthread_rwlock_rdlock(&s->state_lock);
 
-    /* Root directory */
-    if (strcmp(path, "/") == 0) {
-        /* Use the first drive's root stat if available */
-        for (unsigned i = 0; i < s->drive_count; i++) {
-            char real[PATH_MAX];
-            if (state_drive_absent(s, i))
-                continue;
-            real_path_on_drive(s, i, "/", real, sizeof(real));
-            struct stat real_st;
-            if (lstat(real, &real_st) == 0 && S_ISDIR(real_st.st_mode)) {
-                pthread_rwlock_unlock(&s->state_lock);
-                *st = real_st;
-                st->st_nlink = 2;
-                return 0;
-            }
-        }
-        pthread_rwlock_unlock(&s->state_lock);
-        /* The kernel checks permissions against what is reported here
-         * (default_permissions): the daemon's own user, who could do
-         * anything here before that check was turned on. */
-        st->st_mode  = S_IFDIR | 0755;
-        st->st_nlink = 2;
-        st->st_uid   = getuid();
-        st->st_gid   = getgid();
-        return 0;
-    }
-
     /* Real file? */
     lr_file *f = state_find_file(s, path);
     if (f) {
+        lr_file rec  = record_attrs(f);
+        char   *real = state_drive_absent(s, f->drive_idx)
+                       ? NULL : strdup(f->real_path);
+        pthread_rwlock_unlock(&s->state_lock);
         struct stat real_st;
-        if (!state_drive_absent(s, f->drive_idx) &&
-            lstat(f->real_path, &real_st) == 0) {
+        if (real && lstat(real, &real_st) == 0) {
             *st = real_st;
-            stat_with_record(f, st);
+            stat_with_record(&rec, st);
         } else {
             /* File in table but not on disk: use stored metadata */
-            stat_from_record(f, st);
+            stat_from_record(&rec, st);
         }
-        pthread_rwlock_unlock(&s->state_lock);
+        free(real);
         return 0;
     }
 
@@ -592,250 +600,235 @@ static int lr_getattr(const char *path, struct stat *st,
         return 0;
     }
 
-    /* Directory? Check dir_table first (authoritative), then real dirs. */
-    if (is_any_dir(s, path)) {
-        lr_dir *d = state_find_dir(s, path);
-        if (d) {
-            st->st_mode        = S_IFDIR | (d->mode & 07777);
-            st->st_nlink       = 2;
-            st->st_uid         = d->uid;
-            st->st_gid         = d->gid;
-            st->st_mtim.tv_sec  = d->mtime_sec;
-            st->st_mtim.tv_nsec = d->mtime_nsec;
-            st->st_atim        = st->st_mtim;
-            st->st_ctim        = st->st_mtim;
-            st->st_blksize     = 4096;
-            pthread_rwlock_unlock(&s->state_lock);
-            return 0;
-        }
-        for (unsigned i = 0; i < s->drive_count; i++) {
-            char real[PATH_MAX];
-            if (state_drive_absent(s, i))
-                continue;
-            real_path_on_drive(s, i, path, real, sizeof(real));
-            struct stat real_st;
-            if (lstat(real, &real_st) == 0 && S_ISDIR(real_st.st_mode)) {
-                pthread_rwlock_unlock(&s->state_lock);
-                *st = real_st;
-                st->st_nlink = 2;
-                return 0;
-            }
-        }
-        /* Virtual dir with no backing real directory: owned by the
-         * daemon's user, as the root is. */
+    /* Directory?  A record is authoritative, then a backing directory, then
+     * records below (the same test as is_any_dir, each step once). */
+    lr_dir *d = state_find_dir(s, path);
+    if (d) {
+        st->st_mode        = S_IFDIR | (d->mode & 07777);
+        st->st_nlink       = 2;
+        st->st_uid         = d->uid;
+        st->st_gid         = d->gid;
+        st->st_mtim.tv_sec  = d->mtime_sec;
+        st->st_mtim.tv_nsec = d->mtime_nsec;
+        st->st_atim        = st->st_mtim;
+        st->st_ctim        = st->st_mtim;
+        st->st_blksize     = 4096;
         pthread_rwlock_unlock(&s->state_lock);
-        st->st_mode  = S_IFDIR | 0755;
-        st->st_nlink = 2;
-        st->st_uid   = getuid();
-        st->st_gid   = getgid();
         return 0;
     }
-
+    int virt = dir_has_entries(s, path);
     pthread_rwlock_unlock(&s->state_lock);
+
+    if (backing_dir_stat(s, path, st))
+        return 0;
+    if (virt) {
+        stat_virtual_dir(st);
+        return 0;
+    }
     return -ENOENT;
 }
 
 /*--------------------------------------------------------------------
  * readdir
+ *
+ * The names are gathered under state_lock (from the directory index, or
+ * from one walk of the record lists if it could not be kept), with the
+ * attributes the records give; real files are lstat'ed, and the names
+ * handed to the kernel, after it is released.  A set of the names gathered
+ * keeps every name to one entry.
  *------------------------------------------------------------------*/
+typedef struct {
+    lr_hash_node node;      /* in rd_list.names */
+    char        *real;      /* readdir-plus: a file on a present drive */
+    mode_t       rec_mode;  /* that file's recorded mode (0: the real one) */
+    struct stat  st;        /* readdir-plus: attributes from the record */
+    int          have_st;
+    char         name[];
+} rd_entry;
+
+typedef struct {
+    lr_state   *s;
+    const char *path;       /* the directory being listed */
+    int         plus;
+    lr_hash     names;      /* name -> rd_entry */
+    rd_entry  **v;
+    size_t      n, cap;
+    int         oom;        /* a name could not be kept: the listing would
+                             * be incomplete, so the call fails */
+} rd_list;
+
+static int rd_name_cmp(const void *arg, const void *obj)
+{
+    return strcmp((const char *)arg, ((const rd_entry *)obj)->name) != 0;
+}
+
+/* Add name unless it is there already; the new entry, or NULL. */
+static rd_entry *rd_add_name(rd_list *l, const char *name)
+{
+    uint32_t h = lr_hash_string(name);
+    if (lr_hash_search(&l->names, h, rd_name_cmp, name))
+        return NULL;
+    if (l->n == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 64;
+        rd_entry **v = realloc(l->v, nc * sizeof(*v));
+        if (!v) {
+            l->oom = 1;
+            return NULL;
+        }
+        l->v = v;
+        l->cap = nc;
+    }
+    size_t nl = strlen(name);
+    rd_entry *e = calloc(1, sizeof(*e) + nl + 1);
+    if (!e) {
+        l->oom = 1;
+        return NULL;
+    }
+    memcpy(e->name, name, nl + 1);
+    lr_hash_insert(&l->names, &e->node, e, h);
+    l->v[l->n++] = e;
+    return e;
+}
+
+/* A child that records lie at or below.  Caller holds state_lock. */
+static int rd_add_child(const char *name, void *arg)
+{
+    rd_list  *l = (rd_list *)arg;
+    rd_entry *e = rd_add_name(l, name);
+    if (!e)
+        return l->oom;
+    if (!l->plus)
+        return 0;
+
+    char child[PATH_MAX];
+    int  n = snprintf(child, sizeof(child), "%s/%s",
+                      strcmp(l->path, "/") ? l->path : "", name);
+    if (n < 0 || (size_t)n >= sizeof(child))
+        return 0;
+    lr_state *s = l->s;
+    lr_file  *f = state_find_file(s, child);
+    if (f) {
+        stat_from_record(f, &e->st);
+        e->have_st  = 1;
+        e->rec_mode = f->mode;
+        if (!state_drive_absent(s, f->drive_idx) &&
+            !(e->real = strdup(f->real_path))) {
+            l->oom = 1;
+            return 1;
+        }
+        return 0;
+    }
+    lr_symlink *sl = state_find_symlink(s, child);
+    if (sl) {
+        e->st.st_mode         = S_IFLNK | 0777;
+        e->st.st_nlink        = 1;
+        e->st.st_size         = (off_t)strlen(sl->target);
+        e->st.st_uid          = sl->uid;
+        e->st.st_gid          = sl->gid;
+        e->st.st_mtim.tv_sec  = sl->mtime_sec;
+        e->st.st_mtim.tv_nsec = sl->mtime_nsec;
+        e->have_st = 1;
+        return 0;
+    }
+    lr_dir *dd = state_find_dir(s, child);
+    if (dd) {
+        e->st.st_mode         = S_IFDIR | (dd->mode & 07777);
+        e->st.st_nlink        = 2;
+        e->st.st_uid          = dd->uid;
+        e->st.st_gid          = dd->gid;
+        e->st.st_mtim.tv_sec  = dd->mtime_sec;
+        e->st.st_mtim.tv_nsec = dd->mtime_nsec;
+        e->st.st_atim         = e->st.st_mtim;
+        e->st.st_ctim         = e->st.st_mtim;
+        e->have_st = 1;
+    }
+    /* Otherwise a directory that only has records below it: no attributes
+     * here (the kernel asks for them). */
+    return 0;
+}
+
+/* Without the directory index: the first component below path of every
+ * record.  Caller holds state_lock. */
+static void rd_scan_lists(rd_list *l)
+{
+    lr_state *s = l->s;
+    size_t plen = strlen(l->path);
+    int    root = strcmp(l->path, "/") == 0;
+    for (int which = 0; which < 3 && !l->oom; which++) {
+        lr_list_node *node = lr_list_head(which == 0 ? &s->file_list :
+                                          which == 1 ? &s->symlink_list :
+                                                       &s->dir_list);
+        for (; node && !l->oom; node = node->next) {
+            const char *vp = which == 0 ? ((lr_file *)node->data)->vpath :
+                             which == 1 ? ((lr_symlink *)node->data)->vpath :
+                                          ((lr_dir *)node->data)->vpath;
+            const char *rest;
+            if (root)
+                rest = vp[0] == '/' ? vp + 1 : NULL;
+            else
+                rest = path_is_under(vp, l->path, plen) ? vp + plen + 1 : NULL;
+            if (!rest || !rest[0])
+                continue;
+            char   name[NAME_MAX + 1];
+            size_t n = strcspn(rest, "/");
+            if (n == 0 || n >= sizeof(name))
+                continue;
+            memcpy(name, rest, n);
+            name[n] = '\0';
+            rd_add_child(name, l);
+        }
+    }
+}
+
 static int lr_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
                       off_t offset, struct fuse_file_info *fi,
                       enum fuse_readdir_flags flags)
 {
     (void)offset; (void)fi;
     lr_state *s = g_state;
-    int use_plus = (flags & FUSE_READDIR_PLUS) != 0;
 
     filler(buf, ".",  NULL, 0, 0);
     filler(buf, "..", NULL, 0, 0);
 
-    size_t path_len = strlen(path);
-
-    /* Track emitted names to avoid duplicates */
-    char  **seen     = NULL;
-    size_t  seen_cap = 0;
-    size_t  seen_cnt = 0;
-    int     oom      = 0;   /* a name could not be tracked: the listing would
-                             * be incomplete, so the call fails instead */
-
-    /* Returns 1 if name was already seen (or cannot be tracked), 0
-     * otherwise (and adds it) */
-#define SEEN_ADD(nm) ({                                              \
-    int _found = oom;                                                \
-    for (size_t _i = 0; !_found && _i < seen_cnt; _i++) {           \
-        if (strcmp(seen[_i], (nm)) == 0) { _found = 1; break; }     \
-    }                                                                \
-    if (!_found && seen_cnt == seen_cap) {                           \
-        size_t _nc = seen_cap ? seen_cap * 2 : 32;                  \
-        char **_p = realloc(seen, _nc * sizeof(char *));             \
-        if (_p) { seen = _p; seen_cap = _nc; }                      \
-        else    { oom = 1; _found = 1; }                            \
-    }                                                                \
-    if (!_found) {                                                   \
-        char *_d = strdup(nm);                                       \
-        if (_d) seen[seen_cnt++] = _d;                               \
-        else    { oom = 1; _found = 1; }                            \
-    }                                                                \
-    _found;                                                          \
-})
+    rd_list l;
+    memset(&l, 0, sizeof(l));
+    l.s    = s;
+    l.path = path;
+    l.plus = (flags & FUSE_READDIR_PLUS) != 0;
+    lr_hash_init(&l.names);
+    if (!l.names.buckets)
+        return -ENOMEM;
 
     pthread_rwlock_rdlock(&s->state_lock);
-    lr_list_node *node = lr_list_head(&s->file_list);
-
-    while (node) {
-        lr_file *f = (lr_file *)node->data;
-        const char *fp = f->vpath;
-
-        if (strncmp(fp, path, path_len) != 0) {
-            node = node->next;
-            continue;
-        }
-
-        const char *rest = fp + path_len;
-        if (path_len > 1 && rest[0] != '/') {
-            node = node->next;
-            continue;
-        }
-        if (path_len == 1 && rest[0] == '/')
-            rest++;
-        else if (path_len > 1 && rest[0] == '/')
-            rest++;
-
-        if (rest[0] == '\0') {
-            node = node->next;
-            continue;
-        }
-
-        char name[NAME_MAX + 1];
-        const char *slash = strchr(rest, '/');
-        if (slash) {
-            size_t n = (size_t)(slash - rest);
-            if (n >= sizeof(name)) n = sizeof(name) - 1;
-            strncpy(name, rest, n);
-            name[n] = '\0';
-        } else {
-            strncpy(name, rest, sizeof(name) - 1);
-            name[sizeof(name)-1] = '\0';
-        }
-
-        if (!SEEN_ADD(name)) {
-            struct stat st;
-            struct stat *stp = NULL;
-            enum fuse_fill_dir_flags fill_flags = 0;
-            if (use_plus && !slash) {
-                /* Direct file — fill stat from real path or stored metadata */
-                memset(&st, 0, sizeof(st));
-                if (!state_drive_absent(s, f->drive_idx) &&
-                    lstat(f->real_path, &st) == 0)
-                    stat_with_record(f, &st);
-                else
-                    stat_from_record(f, &st);
-                stp        = &st;
-                fill_flags = FUSE_FILL_DIR_PLUS;
-            }
-            filler(buf, name, stp, 0, fill_flags);
-        }
-        node = node->next;
-    }
-
-    /* Add symlinks in this directory */
-    node = lr_list_head(&s->symlink_list);
-    while (node) {
-        lr_symlink *sl_entry = (lr_symlink *)node->data;
-        const char *fp = sl_entry->vpath;
-        node = node->next;
-
-        if (strncmp(fp, path, path_len) != 0)
-            continue;
-        const char *rest = fp + path_len;
-        if (path_len > 1 && rest[0] != '/')
-            continue;
-        if (path_len == 1 && rest[0] == '/')
-            rest++;
-        else if (path_len > 1 && rest[0] == '/')
-            rest++;
-
-        if (rest[0] == '\0')
-            continue;
-
-        /* Deeper down: the first component is a directory here */
-        const char *sslash = strchr(rest, '/');
-        if (sslash != NULL) {
-            char name[NAME_MAX + 1];
-            size_t n = (size_t)(sslash - rest);
-            if (n >= sizeof(name)) n = sizeof(name) - 1;
-            memcpy(name, rest, n);
-            name[n] = '\0';
-            if (!SEEN_ADD(name))
-                filler(buf, name, NULL, 0, 0);
-            continue;
-        }
-
-        if (!SEEN_ADD(rest)) {
-            struct stat st;
-            struct stat *stp = NULL;
-            enum fuse_fill_dir_flags fill_flags = 0;
-            if (use_plus) {
-                memset(&st, 0, sizeof(st));
-                st.st_mode         = S_IFLNK | 0777;
-                st.st_nlink        = 1;
-                st.st_size         = (off_t)strlen(sl_entry->target);
-                st.st_uid          = sl_entry->uid;
-                st.st_gid          = sl_entry->gid;
-                st.st_mtim.tv_sec  = sl_entry->mtime_sec;
-                st.st_mtim.tv_nsec = sl_entry->mtime_nsec;
-                stp        = &st;
-                fill_flags = FUSE_FILL_DIR_PLUS;
-            }
-            filler(buf, rest, stp, 0, fill_flags);
-        }
-    }
-
-    /* Directory records: they exist even with no backing directory on a
-     * drive that is present (it may have been on one that is gone). */
-    node = lr_list_head(&s->dir_list);
-    while (node) {
-        lr_dir *dd = (lr_dir *)node->data;
-        const char *fp = dd->vpath;
-        node = node->next;
-
-        if (!path_is_under(fp, path, path_len) &&
-            !(path_len == 1 && fp[0] == '/' && fp[1] != '\0'))
-            continue;
-        const char *rest = fp + (path_len == 1 ? 1 : path_len + 1);
-        char name[NAME_MAX + 1];
-        const char *dslash = strchr(rest, '/');
-        size_t n = dslash ? (size_t)(dslash - rest) : strlen(rest);
-        if (n == 0)
-            continue;
-        if (n >= sizeof(name)) n = sizeof(name) - 1;
-        memcpy(name, rest, n);
-        name[n] = '\0';
-        if (SEEN_ADD(name))
-            continue;
-        if (use_plus && !dslash) {
-            struct stat st;
-            memset(&st, 0, sizeof(st));
-            st.st_mode        = S_IFDIR | (dd->mode & 07777);
-            st.st_nlink       = 2;
-            st.st_uid         = dd->uid;
-            st.st_gid         = dd->gid;
-            st.st_mtim.tv_sec  = dd->mtime_sec;
-            st.st_mtim.tv_nsec = dd->mtime_nsec;
-            st.st_atim        = st.st_mtim;
-            st.st_ctim        = st.st_mtim;
-            filler(buf, name, &st, 0, FUSE_FILL_DIR_PLUS);
-        } else {
-            filler(buf, name, NULL, 0, 0);
-        }
-    }
-
-    /* Also scan real drive directories for subdirs not in file_table
-     * (e.g. empty directories created via mkdir). */
+    if (state_dir_children(s, path, rd_add_child, &l) < 0)
+        rd_scan_lists(&l);
     unsigned drive_count = s->drive_count;
     pthread_rwlock_unlock(&s->state_lock);
 
-    for (unsigned i = 0; i < drive_count; i++) {
+    for (size_t i = 0; i < l.n && !l.oom; i++) {
+        rd_entry *e = l.v[i];
+        if (!(l.plus && e->have_st)) {
+            filler(buf, e->name, NULL, 0, 0);
+            continue;
+        }
+        struct stat st = e->st;
+        struct stat real_st;
+        if (e->real && lstat(e->real, &real_st) == 0) {
+            /* the real file's, with the mode and owner from the record */
+            if (e->rec_mode)
+                real_st.st_mode = (real_st.st_mode & S_IFMT) |
+                                  (e->rec_mode & 07777);
+            real_st.st_uid = st.st_uid;
+            real_st.st_gid = st.st_gid;
+            st = real_st;
+        }
+        filler(buf, e->name, &st, 0, FUSE_FILL_DIR_PLUS);
+    }
+
+    /* Also scan real drive directories for subdirs no record accounts for
+     * (e.g. empty directories created on a drive).  Files are the
+     * records'. */
+    for (unsigned i = 0; i < drive_count && !l.oom; i++) {
         char real[PATH_MAX];
         if (state_drive_absent(s, i))
             continue;       /* what is there is not the drive's */
@@ -847,55 +840,41 @@ static int lr_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
         if (!dp)
             continue;
         struct dirent *de;
-        while ((de = readdir(dp)) != NULL) {
+        while ((de = readdir(dp)) != NULL && !l.oom) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                 continue;
-            /* Only emit directories from this pass; files are owned by file_table */
-            if (de->d_type == DT_DIR || de->d_type == DT_UNKNOWN) {
-                char sub[PATH_MAX + 256];
-                snprintf(sub, sizeof(sub), "%s/%s", real, de->d_name);
-                struct stat st;
-                int have_stat = 0;
-                if (de->d_type == DT_UNKNOWN || use_plus) {
-                    have_stat = (lstat(sub, &st) == 0);
-                    if (de->d_type == DT_UNKNOWN &&
-                        (!have_stat || !S_ISDIR(st.st_mode)))
-                        continue;
-                }
-                if (!SEEN_ADD(de->d_name)) {
-                    /* For PLUS, prefer dir_table metadata if available */
-                    if (use_plus && have_stat) {
-                        char subvpath[PATH_MAX];
-                        snprintf(subvpath, sizeof(subvpath), "%s/%s",
-                                 strcmp(path, "/") == 0 ? "" : path,
-                                 de->d_name);
-                        pthread_rwlock_rdlock(&s->state_lock);
-                        lr_dir *dd = state_find_dir(s, subvpath);
-                        if (dd) {
-                            st.st_mode        = S_IFDIR | (dd->mode & 07777);
-                            st.st_uid         = dd->uid;
-                            st.st_gid         = dd->gid;
-                            st.st_mtim.tv_sec  = dd->mtime_sec;
-                            st.st_mtim.tv_nsec = dd->mtime_nsec;
-                            st.st_nlink       = 2;
-                        }
-                        pthread_rwlock_unlock(&s->state_lock);
-                    }
-                    filler(buf, de->d_name,
-                           (use_plus && have_stat) ? &st : NULL, 0,
-                           (use_plus && have_stat) ? FUSE_FILL_DIR_PLUS : 0);
-                }
+            if (de->d_type != DT_DIR && de->d_type != DT_UNKNOWN)
+                continue;
+            if (lr_hash_search(&l.names, lr_hash_string(de->d_name),
+                               rd_name_cmp, de->d_name))
+                continue;
+            char sub[PATH_MAX + 256];
+            snprintf(sub, sizeof(sub), "%s/%s", real, de->d_name);
+            struct stat st;
+            int have_stat = 0;
+            if (de->d_type == DT_UNKNOWN || l.plus) {
+                have_stat = (lstat(sub, &st) == 0);
+                if (de->d_type == DT_UNKNOWN &&
+                    (!have_stat || !S_ISDIR(st.st_mode)))
+                    continue;
             }
+            if (!rd_add_name(&l, de->d_name))
+                continue;
+            if (l.plus && have_stat)
+                filler(buf, de->d_name, &st, 0, FUSE_FILL_DIR_PLUS);
+            else
+                filler(buf, de->d_name, NULL, 0, 0);
         }
         closedir(dp);
     }
 
-    for (size_t i = 0; i < seen_cnt; i++)
-        free(seen[i]);
-    free(seen);
-#undef SEEN_ADD
-
-    return oom ? -ENOMEM : 0;
+    for (size_t i = 0; i < l.n; i++) {
+        free(l.v[i]->real);
+        free(l.v[i]);
+    }
+    free(l.v);
+    lr_hash_done(&l.names);
+    return l.oom ? -ENOMEM : 0;
 }
 
 /*--------------------------------------------------------------------
@@ -1235,7 +1214,7 @@ static int lr_create(const char *path, mode_t mode,
             fd = open(real, backing_flags(fi->flags) | O_CREAT | O_EXCL,
                       real_file_mode(mode));
             if (fd >= 0) {
-                f = calloc(1, sizeof(lr_file));
+                f = lr_file_new(s, d, path);
                 if (!f) {
                     close(fd);
                     unlink(real);
@@ -1243,9 +1222,6 @@ static int lr_create(const char *path, mode_t mode,
                     free(fh);
                     return -ENOMEM;
                 }
-                snprintf(f->vpath,     sizeof(f->vpath),     "%s", path);
-                snprintf(f->real_path, sizeof(f->real_path), "%s", real);
-                f->drive_idx        = d;
                 f->parity_pos_start = 0;     /* no blocks yet */
                 f->mode = S_IFREG | (mode & 07777);
                 f->uid  = getuid();
@@ -1355,13 +1331,11 @@ static int lr_do_symlink(const char *target, const char *link_path)
         return -EEXIST;
     }
 
-    lr_symlink *sl = calloc(1, sizeof(lr_symlink));
+    lr_symlink *sl = lr_symlink_new(link_path, target);
     if (!sl) {
         pthread_rwlock_unlock(&s->state_lock);
         return -ENOMEM;
     }
-    snprintf(sl->vpath,  PATH_MAX, "%s", link_path);
-    snprintf(sl->target, PATH_MAX, "%s", target);
     sl->mtime_sec = time(NULL);
     sl->uid       = (uid_t)fuse_get_context()->uid;
     sl->gid       = (gid_t)fuse_get_context()->gid;
@@ -1409,7 +1383,7 @@ static int lr_unlink(const char *path)
             intent_log_unlink(s, path);
             touch_parent(s, path);
             pthread_rwlock_unlock(&s->state_lock);
-            free(sl);
+            lr_symlink_free(sl);
             return 0;
         }
         pthread_rwlock_unlock(&s->state_lock);
@@ -1492,33 +1466,37 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
                 pthread_rwlock_unlock(&s->state_lock);
                 return -EISDIR;
             }
+            /* The new path is made before anything is removed. */
+            char *new_vpath = strdup(to);
+            if (!new_vpath) {
+                pthread_rwlock_unlock(&s->state_lock);
+                return -ENOMEM;
+            }
             /* Remove whatever the rename overwrites: a symlink or a file.
              * A file's real file goes first; one that cannot go (or is on a
              * missing drive) stops the rename. */
             lr_file *old_file = state_find_file(s, to);
             if (old_file) {
-                if (state_drive_absent(s, old_file->drive_idx)) {
+                int refuse = 0;
+                if (state_drive_absent(s, old_file->drive_idx))
+                    refuse = -EROFS;
+                else if (unlink(old_file->real_path) != 0 && errno != ENOENT)
+                    refuse = -errno;
+                if (refuse) {
                     pthread_rwlock_unlock(&s->state_lock);
-                    return -EROFS;
-                }
-                if (unlink(old_file->real_path) != 0 && errno != ENOENT) {
-                    int saved = errno;
-                    pthread_rwlock_unlock(&s->state_lock);
-                    return -saved;
+                    free(new_vpath);
+                    return refuse;
                 }
                 file_drop(s, old_file);
             }
             lr_symlink *old_dest = state_remove_symlink(s, to);
             /* Re-key the symlink under the new path */
-            lr_hash_remove(&s->symlink_table, &sl->vpath_node);
-            snprintf(sl->vpath, PATH_MAX, "%s", to);
-            uint32_t h = lr_hash_string(sl->vpath);
-            lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl, h);
+            state_move_symlink(s, sl, new_vpath);
             intent_log_rename(s, from, to);
             touch_parent(s, from);
             touch_parent(s, to);
             pthread_rwlock_unlock(&s->state_lock);
-            free(old_dest);
+            lr_symlink_free(old_dest);
             return 0;
         }
 
@@ -1617,7 +1595,9 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
         /* Rename the real backing directory on each drive that has it.  The
          * destination's parent may not exist on that drive yet (it does on
          * whichever drives hold files in it): create it as a file create
-         * would.  If any drive fails, the ones already done are put back. */
+         * would.  If any drive fails, the ones already done are put back.
+         * Files below move with it: path_seq first (see lr_state). */
+        __atomic_fetch_add(&s->path_seq, 1, __ATOMIC_SEQ_CST);
         int rc = 0;
         unsigned char moved[LR_DRIVE_MAX] = { 0 };
         for (unsigned i = 0; i < s->drive_count && rc == 0; i++) {
@@ -1631,6 +1611,22 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
                     rc = -errno;
                 else
                     moved[i] = 1;
+            }
+        }
+
+        /* The directory that was at the destination is gone, and with it
+         * its record: the one that arrives brings its own.  Then every
+         * record at or below the directory is re-keyed; if memory runs out
+         * for that, nothing has changed in the tables, and the backing
+         * directories go back as for a failed drive. */
+        lr_dir *dest_rec = NULL;
+        if (rc == 0) {
+            dest_rec = state_remove_dir(s, to);
+            if (state_rename_tree(s, from, to) != 0) {
+                if (dest_rec)
+                    state_insert_dir(s, dest_rec);
+                dest_rec = NULL;
+                rc = -ENOMEM;
             }
         }
         if (rc != 0) {
@@ -1650,12 +1646,7 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
             return rc;
         }
 
-        /* The directory that was at the destination is gone, and with it
-         * its record: the one that arrives brings its own. */
-        free(state_remove_dir(s, to));
-
-        /* Re-key every record at or below the directory. */
-        state_rename_tree(s, from, to);
+        lr_dir_free(dest_rec);
         intent_log_rename(s, from, to);
         touch_parent(s, from);
         touch_parent(s, to);
@@ -1700,24 +1691,39 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
     snprintf(new_real, sizeof(new_real), "%s%s",
              s->drives[f->drive_idx].dir, rel);
 
-    lr_hash_remove(&s->file_table, &f->vpath_node);
-    lr_list_remove(&s->file_list, &f->list_node);
+    /* The new paths are made before anything changes; the old ones are
+     * kept until the rename has been done. */
+    char *new_vpath = strdup(to);
+    char *new_rpath = strdup(new_real);
+    if (!new_vpath || !new_rpath) {
+        free(new_vpath);
+        free(new_rpath);
+        pthread_rwlock_unlock(&s->state_lock);
+        return -ENOMEM;
+    }
+    char *old_vpath = f->vpath, *old_rpath = f->real_path;
 
-    snprintf(f->vpath,     sizeof(f->vpath),    "%s", to);
-    snprintf(f->real_path, sizeof(f->real_path), "%s", new_real);
+    state_unlink_file(s, f);
+    f->vpath     = new_vpath;
+    f->real_path = new_rpath;
 
     /* Create parent directories for new path, inheriting modes */
     mkdirs_p(s, f->drive_idx, new_real);
 
+    __atomic_fetch_add(&s->path_seq, 1, __ATOMIC_SEQ_CST);  /* see lr_state */
     if (rename(old_real, new_real) != 0) {
         int saved = errno;
         /* Rollback: restore f to its original path */
-        snprintf(f->vpath,     sizeof(f->vpath),    "%s", from);
-        snprintf(f->real_path, sizeof(f->real_path), "%s", old_real);
+        f->vpath     = old_vpath;
+        f->real_path = old_rpath;
+        free(new_vpath);
+        free(new_rpath);
         state_insert_file(s, f);
         pthread_rwlock_unlock(&s->state_lock);
         return -saved;
     }
+    free(old_vpath);
+    free(old_rpath);
 
     /* rename() succeeded: discard whatever was at the destination.  A file
      * on the same drive was replaced by rename(2) itself; one on another
@@ -1731,7 +1737,7 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
                     existing->real_path, strerror(errno));
         file_drop(s, existing);
     }
-    free(state_remove_symlink(s, to));
+    lr_symlink_free(state_remove_symlink(s, to));
 
     /* f was out of file_list while the destination was dropped: an index
      * rebuilt in between (only after a failed update) is missing it. */
@@ -1760,7 +1766,7 @@ static int lr_mkdir(const char *path, mode_t mode)
 
     /* Pre-allocate the dir record before taking the lock to avoid
      * holding wrlock during malloc (which may block). */
-    lr_dir *d = calloc(1, sizeof(lr_dir));
+    lr_dir *d = lr_dir_new(path);
     if (!d)
         return -ENOMEM;
 
@@ -1768,7 +1774,7 @@ static int lr_mkdir(const char *path, mode_t mode)
 
     if (drive_is_reserved(s, path)) {
         pthread_rwlock_unlock(&s->state_lock);
-        free(d);
+        lr_dir_free(d);
         return -EPERM;
     }
     /* One record per directory: a directory that exists only as a record
@@ -1776,7 +1782,7 @@ static int lr_mkdir(const char *path, mode_t mode)
     if (state_find_file(s, path) || state_find_symlink(s, path) ||
         is_any_dir(s, path)) {
         pthread_rwlock_unlock(&s->state_lock);
-        free(d);
+        lr_dir_free(d);
         return -EEXIST;
     }
 
@@ -1787,7 +1793,7 @@ static int lr_mkdir(const char *path, mode_t mode)
         unsigned drive_idx = state_pick_drive_except(s, tried);
         if (drive_idx == UINT32_MAX) {
             pthread_rwlock_unlock(&s->state_lock);
-            free(d);
+            lr_dir_free(d);
             return first_err ? -first_err : -ENOSPC;
         }
         tried[drive_idx] = 1;
@@ -1804,7 +1810,7 @@ static int lr_mkdir(const char *path, mode_t mode)
         if (err != EROFS && err != ENOSPC && err != EDQUOT && err != EACCES &&
             err != EPERM && err != ENOENT && err != EIO) {
             pthread_rwlock_unlock(&s->state_lock);
-            free(d);
+            lr_dir_free(d);
             return -err;
         }
         if (!first_err)
@@ -1813,7 +1819,6 @@ static int lr_mkdir(const char *path, mode_t mode)
 
     /* Record directory metadata in dir_table: the mode asked for, the
      * owner the directory got (the caller's, see give_to_caller). */
-    snprintf(d->vpath, PATH_MAX, "%s", path);
     d->mode = S_IFDIR | (mode & 07777);
     d->uid  = getuid();
     d->gid  = getgid();
@@ -1907,7 +1912,7 @@ static int lr_rmdir(const char *path)
     intent_log_rmdir(s, path);
     touch_parent(s, path);
     pthread_rwlock_unlock(&s->state_lock);
-    free(d);
+    lr_dir_free(d);
     return 0;
 }
 
@@ -2233,9 +2238,10 @@ static int lr_chmod(const char *path, mode_t mode,
         return 0;
     }
 
-    /* Directory: apply to every drive that has it, update dir_table */
+    /* Directory: apply to every drive that has it, update dir_table.  The
+     * record is made (or changed) only once the change has been made: a
+     * refused one leaves no trace. */
     if (is_any_dir(s, path)) {
-        lr_dir *d = dir_get_or_create(s, path);
         unsigned count = s->drive_count;
         int ret = -ENOENT;
         for (unsigned i = 0; i < count; i++) {
@@ -2253,7 +2259,8 @@ static int lr_chmod(const char *path, mode_t mode,
         }
         if (ret == -ENOENT)     /* no backing directory: the record is it */
             ret = 0;
-        if (d && ret == 0) {
+        lr_dir *d = ret == 0 ? dir_get_or_create(s, path) : NULL;
+        if (d) {
             d->mode = (d->mode & ~(mode_t)07777) | (mode & 07777);
             intent_log_dir(s, d);
         }
@@ -2313,9 +2320,9 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
         }
     }
 
-    /* Directory: apply to every drive that has it, update dir_table */
+    /* Directory: apply to every drive that has it, update dir_table (only
+     * once the change has been made, as for chmod). */
     if (is_any_dir(s, path)) {
-        lr_dir *d = dir_get_or_create(s, path);
         unsigned count = s->drive_count;
         int ret = -ENOENT;
         for (unsigned i = 0; i < count; i++) {
@@ -2333,7 +2340,8 @@ static int lr_chown(const char *path, uid_t uid, gid_t gid,
         }
         if (ret == -ENOENT)     /* no backing directory: the record is it */
             ret = 0;
-        if (d && ret == 0) {
+        lr_dir *d = ret == 0 ? dir_get_or_create(s, path) : NULL;
+        if (d) {
             if (uid != (uid_t)-1) d->uid = uid;
             if (gid != (gid_t)-1) d->gid = gid;
             intent_log_dir(s, d);
@@ -2808,52 +2816,81 @@ static int dir_removexattr(lr_state *s, const char *path, const char *name)
     return ret;
 }
 
+/*
+ * What path names, for the xattr getters: the records are read under
+ * state_lock, and the drives are asked only after it is released.  For a
+ * file, *real is its real path (heap), or NULL when its drive is missing.
+ * Returns PK_* or -ENOMEM.
+ */
+enum { PK_NONE, PK_FILE, PK_SYMLINK, PK_DIR };
+static int path_kind(lr_state *s, const char *path, char **real)
+{
+    *real = NULL;
+    pthread_rwlock_rdlock(&s->state_lock);
+    lr_file *f = state_find_file(s, path);
+    if (f) {
+        int oom = 0;
+        if (!state_drive_absent(s, f->drive_idx))
+            oom = !(*real = strdup(f->real_path));
+        pthread_rwlock_unlock(&s->state_lock);
+        return oom ? -ENOMEM : PK_FILE;
+    }
+    if (state_find_symlink(s, path)) {
+        pthread_rwlock_unlock(&s->state_lock);
+        return PK_SYMLINK;
+    }
+    int dir = strcmp(path, "/") == 0 || state_find_dir(s, path) ||
+              dir_has_entries(s, path);
+    pthread_rwlock_unlock(&s->state_lock);
+    return dir || backing_dir_stat(s, path, NULL) ? PK_DIR : PK_NONE;
+}
+
 static int lr_getxattr(const char *path, const char *name,
                        char *value, size_t size)
 {
     lr_state *s = g_state;
-    int ret;
+    char *real;
+    int   ret;
 
-    pthread_rwlock_rdlock(&s->state_lock);
-    lr_file *f = state_find_file(s, path);
-    if (f) {
-        ssize_t res = lgetxattr(f->real_path, name, value, size);
+    switch (path_kind(s, path, &real)) {
+    case PK_FILE: {
+        ssize_t res = real ? lgetxattr(real, name, value, size) : -1;
         if (res >= 0)
             ret = (int)res;
         else
-            ret = backing_unavailable(errno) ? -ENODATA : -errno;
-    } else if (state_find_symlink(s, path)) {
-        ret = -ENODATA;
-    } else if (is_any_dir(s, path)) {
-        ret = dir_getxattr(s, path, name, value, size);
-    } else {
-        ret = -ENOENT;
+            ret = !real || backing_unavailable(errno) ? -ENODATA : -errno;
+        break;
     }
-    pthread_rwlock_unlock(&s->state_lock);
+    case PK_SYMLINK: ret = -ENODATA;                                  break;
+    case PK_DIR:     ret = dir_getxattr(s, path, name, value, size);  break;
+    case PK_NONE:    ret = -ENOENT;                                   break;
+    default:         ret = -ENOMEM;                                   break;
+    }
+    free(real);
     return ret;
 }
 
 static int lr_listxattr(const char *path, char *list, size_t size)
 {
     lr_state *s = g_state;
-    int ret;
+    char *real;
+    int   ret;
 
-    pthread_rwlock_rdlock(&s->state_lock);
-    lr_file *f = state_find_file(s, path);
-    if (f) {
-        ssize_t res = llistxattr(f->real_path, list, size);
+    switch (path_kind(s, path, &real)) {
+    case PK_FILE: {
+        ssize_t res = real ? llistxattr(real, list, size) : -1;
         if (res >= 0)
             ret = (int)res;
         else
-            ret = backing_unavailable(errno) ? 0 : -errno;
-    } else if (state_find_symlink(s, path)) {
-        ret = 0;
-    } else if (is_any_dir(s, path)) {
-        ret = dir_listxattr(s, path, list, size);
-    } else {
-        ret = -ENOENT;
+            ret = !real || backing_unavailable(errno) ? 0 : -errno;
+        break;
     }
-    pthread_rwlock_unlock(&s->state_lock);
+    case PK_SYMLINK: ret = 0;                                    break;
+    case PK_DIR:     ret = dir_listxattr(s, path, list, size);   break;
+    case PK_NONE:    ret = -ENOENT;                              break;
+    default:         ret = -ENOMEM;                              break;
+    }
+    free(real);
     return ret;
 }
 

@@ -197,8 +197,9 @@ If `parity_threads` is greater than 1, the dirty positions are collected into
 an array and divided into contiguous chunks whose sizes differ by at most one
 (`journal_chunk`; never more chunks than positions); each chunk is handled by
 a separate thread, each with its own scratch vector. For each position
-`drain_position` takes `parity_lock` shared and `state_lock` for reading, and
-calls `parity_update_position`. If there is no memory for the scratch blocks
+`drain_position` takes `parity_lock` shared and calls
+`parity_update_position`, which takes `state_lock` itself, only to find the
+blocks (below). If there is no memory for the scratch blocks
 the batch is not dropped: its positions become stale (below).
 
 The worker thread and the control-socket thread are created in the FUSE
@@ -217,18 +218,37 @@ position (zero-filling when no file covers that position), calls
 precomputed Cauchy GF tables, and writes the resulting parity blocks to every
 parity file that is open, whether or not the level is currently in use.
 
-`read_data_block` reads only the bytes the record says the block holds (the
-last block of a file stops at its recorded size, the rest is zeros), so
-parity describes what a rebuild writes back even when the real file has
-more. A block that `lseek(SEEK_DATA)` shows to be all hole is zeros without
-being read. `parity_write_block` keeps a block of zeros as a hole: it punches
-the first `block_size - 1` bytes (`FALLOC_FL_PUNCH_HOLE | KEEP_SIZE`) and
-writes the last byte, which keeps the block inside the file (a block past the
-end reads as never written); where punching is not supported the zeros are
-written. The
-caller must hold `state_lock` for reading. It returns -1 only when the data
-could not be read (nothing is written then); parity files whose write failed
-are reported per level through `failed_levels`.
+A data block is read (`block_src_read`) only as far as the record says it
+holds (the last block of a file stops at its recorded size, the rest is
+zeros), so parity describes what a rebuild writes back even when the real
+file has more. A block that `lseek(SEEK_DATA)` shows to be all hole is zeros
+without being read. `parity_write_block` keeps a block of zeros as a hole:
+it punches the first `block_size - 1` bytes (`FALLOC_FL_PUNCH_HOLE |
+KEEP_SIZE`) and writes the last byte, which keeps the block inside the file
+(a block past the end reads as never written); where punching is not
+supported the zeros are written. `parity_update_position` returns -1 only
+when the data could not be read (nothing is written then); parity files
+whose write failed are reported per level through `failed_levels`.
+
+**Reads without the lock.** The drain, the resync and the scrub read the
+data drives with `state_lock` let go, so that a drive that hangs holds up
+the thread reading it and nothing else (before, the reader held the lock,
+the next writer queued behind it, and with writer preference so did every
+lookup: the whole mount stopped). `read_position` takes the lock (shared)
+to find each drive's block (`block_src_find`: a copy of the real path, the
+offset and the bytes the record covers), lets go, and reads them
+(`block_src_read`). What a position holds can change in between. A write,
+a truncate, an unlink and a move of a file's positions each mark the
+position dirty when they are made, so parity computed from the older bytes
+is redone at the next drain. A rename does not, and a new file could then
+be at the old path: every rename bumps `s->path_seq` before it moves
+anything on a drive, and the reads count only if it has not changed by the
+time they are done (a file opened before the bump is the one that was
+found). A read that fails is looked up again: if the block has moved
+(rename, truncate, unlink) all are read again, if not it is unreadable.
+After three tries the blocks are read under the lock, which cannot be
+raced. Recovery (`parity_recover_block`, for reads from a missing drive and
+the live rebuild) still reads under the lock.
 
 On unmount `journal_flush` kicks the worker and blocks until the batch that
 holds the last dirty positions has been written and synced. Parity is
@@ -323,7 +343,7 @@ falls further behind while it waits.
 **Resync.** `resync_step` runs in the journal worker between drains while any
 open level is not valid. It walks positions 0…`max(next_free)` in chunks of
 `LR_RESYNC_CHUNK` (32), calling `parity_update_position` on each (under
-`parity_lock` shared and `state_lock` for reading), which writes all levels.
+`parity_lock` shared), which writes all levels.
 Positions dirtied behind the cursor are handled by the normal drain. When the
 walk ends, the levels that were being written are set in `parity_valid`,
 logged (`parity level(s) N written in full and in use`), and the content file
@@ -360,7 +380,24 @@ wait out a whole parallel drain. With writer preference a thread that takes
 one of them shared a second time deadlocks behind a waiting writer, so none
 is ever taken recursively: functions that take `state_lock` themselves
 (`metadata_save`, `journal_checkpoint`, `drive_mkdirs`, `drive_restore_dirs`,
-`import_untracked`, `parity_scrub`) are called with it not held.
+`import_untracked`, `parity_scrub`, `parity_update_position`) are called
+with it not held.
+
+**Drive calls and `state_lock`.** A call into a drive made while holding
+`state_lock` stops the whole mount if the drive hangs. The drain, resync
+and scrub read without it (above); `getattr` copies what the record says,
+lets go, then `fstat`s, `lstat`s or probes the drives for a backing
+directory (`backing_dir_stat`, which needs no lock: the drives' directories
+do not change while mounted); the xattr getters resolve the name under the
+lock (`path_kind`) and ask the drive after; `readdir` `lstat`s and opens the
+backing directories after it. What still calls a drive under the lock: the
+operations that change something (create, mkdir, rmdir, rename, truncate,
+chmod, chown, utimens, setxattr, removexattr, and open with `O_TRUNC`) do
+their drive call under the write lock so that the table change and the disk
+change stay together; `open` and `release` take the write lock (for
+`open_count`) and `open` opens the real file under it; a write takes it
+after its `pwrite` to record the new size; and recovery reads under the read
+lock.
 
 What each excludes:
 
@@ -537,7 +574,7 @@ still hold up step 4 indefinitely.
 **Scrub** (`SIGUSR1`) verifies parity without modifying anything:
 
 ```sh
-kill -USR1 $(pidof liveraid)
+kill -USR1 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 ```
 
 The background worker picks up the request at its next wake-up and hands it
@@ -562,7 +599,7 @@ signal's request at its next wake-up, up to 5 s later.
 blocks with the correct values:
 
 ```sh
-kill -USR2 $(pidof liveraid)
+kill -USR2 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 ```
 
 ```
@@ -598,15 +635,29 @@ echo "scrub repair" | nc -U /var/lib/liveraid/liveraid.content.ctrl
 Socket response: `done CHECKED MISMATCHES errors=N` (scrub) or
 `done CHECKED MISMATCHES fixed=N errors=N` (repair).
 
-Other socket commands: `rebuild DRIVE` and `rebuild-overwrite DRIVE` (what
-`liveraid rebuild -d DRIVE` and `… -o` send), `import [DIR]` (see
+Other socket commands: `rebuild DRIVE [init] [dir=PATH]` and
+`rebuild-overwrite …` (what `liveraid rebuild -d DRIVE`, `-i` and `-o`
+send; `dir=` carries the drive's directory from the client's config, and
+the rebuild is refused when it is not the one the process has: same path but
+for trailing slashes, or the same `realpath`), `import [DIR]` (see
 [Adoption](#adoption)), which answers `done FILES SYMLINKS skipped=N`, and
 `status`, which answers one line of `KEY=VALUE` pairs from `journal_status`,
 `parity_valid` and the drive table (`levels valid parked resync dirty stale
-retry_in absent parity_full`; see the README). One command per connection,
-one connection at a time. A connection that sends nothing is dropped after
-10 s, and one whose reader stops reading after 30 s; a client that goes away
-ends the command it started.
+retry_in absent parity_full`; see the README).
+
+One command per connection. Each connection is served on a thread of its
+own, up to `LR_CTRL_CONNS` (4) at once; the accept thread answers one more
+`error busy: too many connections` and joins the threads that have
+finished. One long command runs at a time (`ctrl_claim` takes `busy` under
+`conn_lock`): another rebuild, scrub or import is answered `error busy: …
+is running`; `status` is always answered. A connection that sends nothing is
+dropped after 10 s, and one whose reader stops reading after 30 s. A client
+that goes away ends the command it started: a failed reply says so, and so
+does `POLLHUP` on its socket, which `ctrl_cancelled` checks before each
+file and each block (a socket only shut for writing is not taken as gone).
+At unmount `ctrl_stop` shuts the listening socket down, joins the accept
+thread, shuts down every connection (each command sees `stop`) and joins
+their threads.
 
 ### Messages
 
@@ -689,8 +740,8 @@ with one `lstat` per drive per placement); `lr_open` does not open its real
 files (a read-only open goes to parity, any other fails with `EROFS`);
 unlink, rename, truncate, chmod, chown and utimens of its files, and the
 rename of a directory holding any, fail with `EROFS`;
-`lr_getattr` reports the stored attributes; `read_data_block` fails for it,
-so parity treats its blocks as missing; `readdir` and the directory branches
+`lr_getattr` reports the stored attributes; its blocks cannot be read
+(`block_src_find` marks them absent), so parity treats them as missing; `readdir` and the directory branches
 of `lr_getattr` skip it; and `mkdirs_p` never creates a drive root. Every
 `LR_STALE_RETRY_S` (60 s) the worker calls `drive_recheck_absent`, which
 takes back each absent drive whose marker is right again, and retries the
@@ -909,9 +960,52 @@ Symlink fields: `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID`
   `default_permissions`).
 - Symlink records carry no drive or parity fields; `getattr` always reports
   `S_IFLNK | 0777` with `st_size` equal to `strlen(target)`.
+
+**Directory index** (`state.c`). Whether a name is a directory, and what a
+directory holds, come from the records, not from walking them: for every
+directory that has records (file, symlink or directory) strictly below it,
+`dnode_table` holds an `lr_dnode` with the count (`below`) and a hash of
+its children's names, each with the number of records at or below it.
+`state_insert_*`, `state_remove_*`, `state_unlink_file`,
+`state_move_symlink` and `state_rename_tree` keep it, one hash step per
+path component. `state_dir_below` answers `dir_has_entries` (and so
+`is_any_dir`, rmdir's emptiness check and rename onto a directory), and
+`state_dir_children` gives `readdir` its names. A directory with no records
+below it is still found through its backing directories (`lstat` per drive
+that is present). If memory runs out keeping the index it is emptied
+(`dindex_bad`) and those callers walk the record lists, as all of them did
+before.
+
+**Record paths.** A record's vpath, a file's real path and a symlink's
+target are heap strings at their own length (`lr_file_new`,
+`lr_file_set_path`, `lr_dir_new`, `lr_symlink_new` and the matching
+`_free`), so a file record is 128 bytes and its two paths (it was 8.3 KiB).
+A rename frees the strings it replaces, so they are read only under
+`state_lock` (intent replay at startup and the offline rebuild run alone).
+Renames allocate before they change anything: `state_rename_tree` makes
+every new path first and returns -1, having changed nothing, when memory
+runs out (the directory branch of rename then moves the backing directories
+back, as for a drive that refuses), and the file and symlink branches make
+their new strings before they unlink anything.
+
+**readdir** gathers the names under `state_lock` for reading, with what the
+records say about each (readdir-plus), then releases it before it `lstat`s
+the real files and hands the names to the kernel; a hash set of the names
+gathered keeps each name to one entry. Directories that only exist on a
+drive (no record at or below them) are added from `opendir` of each
+present drive's backing directory.
 - A record with missing fields is skipped on load. A file record that names a
   drive the config does not have refuses the mount: dropping it would free
-  its positions and, at the next save, erase it.
+  its positions and, at the next save, erase it. So does one whose path in
+  its drive's directory would not fit in `PATH_MAX` (`LR_REC_REAL`; the
+  drive was moved to a longer directory): a path cut short names another
+  file. Replay of such an intent-log record is skipped with a warning.
+
+Paths are checked for length where they are made. Create, mkdir, symlink and
+rename refuse (`ENAMETOOLONG`) a name whose path would not fit in `PATH_MAX`
+on some drive, a directory rename checking the longest path below it.
+`real_path_on_drive` turns a path that would be cut short into an empty
+string, which names nothing (`ENOENT`), as a drive without the entry.
 
 The `# crc32:` footer is the IEEE 802.3 CRC32 of everything before that line.
 
@@ -980,8 +1074,9 @@ liveraid/
     ├── config.h/c      # INI-style config parser
     ├── state.h/c       # In-memory state, file table (lr_hash),
     │                   # file list (lr_list), dir table/list,
-    │                   # symlink table/list, drive selection,
-    │                   # per-drive position index
+    │                   # symlink table/list, directory index (dnode_table:
+    │                   # records below each directory, its children),
+    │                   # drive selection, per-drive position index
     │                   # lr_file: vpath, real_path, size, parity positions,
     │                   # mtime, mode, uid, gid, change_seq
     │                   # state_rename_tree, state_rebuild_allocators,
@@ -1021,8 +1116,10 @@ liveraid/
     │                   # under the instance lock; -o to replace present files;
     │                   # -i to write into an unmarked plain directory)
     └── ctrl.h/c        # Unix domain socket control server
-                        # (live rebuild with re-check before rename, scrub,
-                        # repair, import, status; timeouts; stops at unmount)
+                        # (a thread per connection, one long command at a
+                        # time; live rebuild with re-check before rename and
+                        # drive-directory check, scrub, repair, import,
+                        # status; timeouts; cancels on hang-up and unmount)
 ```
 
 Runtime dependencies: `libfuse3`, `libisal`. No external source trees required.

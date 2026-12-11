@@ -76,9 +76,14 @@
 #  46. Journal: an in-place write just before a crash is found in the intent
 #      log and its parity recomputed; the status command; the exit status
 #      after a clean unmount and after one that leaves parity stale
+#  47. Rebuild: status during a rebuild and a second long command refused; a
+#      client that goes away stops its rebuild; a config with the drive
+#      elsewhere is refused; 250-byte names; no content file
+#  48. A drive that hangs (a FIFO in place of a real file): create, write,
+#      rename, stat and readdir go on while the drain waits on it
 #
 # Tests 1-9 use 4 drives + 2 parity levels + parity_threads=4.
-# Tests 10-46 use various configs as noted inline.
+# Tests 10-48 use various configs as noted inline.
 # Drives and parity are created under /tmp/lrt/ and wiped before each test.
 
 set -euo pipefail
@@ -110,6 +115,11 @@ CONFEOF
 pass() { echo "  PASS  $1"; PASS=$((PASS+1)); }
 fail() { echo "  FAIL  $1: ${2:-}"; FAIL=$((FAIL+1)); }
 
+# The daemons this suite started: its own binary with a config under
+# /tmp/lrt, one PID per line.  Never `pidof liveraid` or `pkill liveraid`:
+# they would signal (or kill) any other array running on the machine.
+lr_pids() { pgrep -f -- "^$BIN -c /tmp/lrt/" || true; }
+
 # Check a repair/scrub result line for zero mismatches and zero errors.
 # Handles both signal format ("0 mismatches, 0 fixed, 0 read errors")
 # and socket format ("0 mismatches, fixed=0 errors=0").
@@ -135,7 +145,7 @@ mount_fs() {
 unmount_fs() {
     fusermount3 -u $MNT 2>/dev/null || true
     for _ in $(seq 1 100); do
-        pidof liveraid >/dev/null 2>&1 || break
+        [ -n "$(lr_pids)" ] || break
         sleep 0.1
     done
     sleep 0.1
@@ -168,7 +178,7 @@ for i in $(seq 1 20); do
 done
 sleep 11   # two drain cycles
 
-kill -USR2 $(pidof liveraid)
+kill -USR2 $(lr_pids)
 sleep 4
 unmount_fs
 
@@ -361,7 +371,7 @@ bitmap_dirty "$bitmap_path" \
     || fail "crash recovery" "bitmap not present after 4s"
 
 # kill -9 while bitmap is on disk (before next 3s cycle overwrites with empty bitmap)
-kill -9 $(pidof liveraid) 2>/dev/null || true
+kill -9 $(lr_pids) 2>/dev/null || true
 exec 7>&- 2>/dev/null || true   # close fd (daemon already dead, ignore errors)
 sleep 0.5
 fusermount3 -u $MNT 2>/dev/null || true   # detach orphaned FUSE endpoint
@@ -376,7 +386,7 @@ bitmap_dirty "$bitmap_path" \
 mount_fs
 sleep 11   # drain dirty blocks loaded from bitmap
 
-kill -USR2 $(pidof liveraid)
+kill -USR2 $(lr_pids)
 sleep 4
 unmount_fs
 
@@ -833,7 +843,7 @@ EOF
                          || fail "placement $placement" "file content mismatch"
 
     sleep 11  # drain parity
-    kill -USR2 $(pidof liveraid) 2>/dev/null || true
+    kill -USR2 $(lr_pids) 2>/dev/null || true
     sleep 4
     unmount_fs
 
@@ -1431,7 +1441,7 @@ for _ in $(seq 1 100); do
 done
 if kill -0 $fpid 2>/dev/null; then
     fail "background mount" "fsync still blocked after 10 s (no journal worker?)"
-    pkill -9 -x liveraid || true
+    kill -9 $(lr_pids) 2>/dev/null || true
     wait $fpid 2>/dev/null || true
     unmount_fs
 else
@@ -1458,9 +1468,9 @@ else
 
     unmount_fs
     sleep 1
-    if pidof liveraid >/dev/null; then
+    if [ -n "$(lr_pids)" ]; then
         fail "background mount" "daemon still running after unmount"
-        pkill -9 -x liveraid || true
+        kill -9 $(lr_pids) 2>/dev/null || true
     elif [ "$(content_size /bg.bin)" = "$((65536 * 5))" ] \
          && bitmap_clean /tmp/lrt/content/liveraid.content.bitmap; then
         pass "background mount: clean shutdown saves the content file"
@@ -1483,7 +1493,7 @@ alive=1
 for n in $(seq 1 12); do
     dd if=/dev/urandom of=$MNT/split$n.bin bs=65536 count=$n 2>/dev/null || true
     flush_parity $MNT/split$n.bin 2>/dev/null || true
-    if ! pidof liveraid >/dev/null; then
+    if [ -z "$(lr_pids)" ]; then
         alive=0
         fail "parallel drain" "daemon died draining $n dirty positions"
         break
@@ -1715,7 +1725,7 @@ wait_log() {
 
 # kill -9 the daemon and detach the dead mount.
 crash_fs() {
-    kill -9 $(pidof liveraid) 2>/dev/null || true
+    kill -9 $(lr_pids) 2>/dev/null || true
     sleep 0.3
     fusermount3 -u $MNT 2>/dev/null || true
     sleep 0.3
@@ -1801,12 +1811,12 @@ echo "=== One process per array ==="
 wipe_data
 mount_two
 echo one > $MNT/one.txt
-first_pid=$(pidof liveraid)
+first_pid=$(lr_pids)
 
 mkdir -p /tmp/lrt/mount2
 out=$(timeout 10 $BIN -c /tmp/lrt/two.conf -f /tmp/lrt/mount2 2>&1) && rc=0 || rc=$?
 [ "$rc" != "0" ] && echo "$out" | grep -q "already in use" \
-    && ! grep -q mount2 /proc/mounts && [ "$(pidof liveraid)" = "$first_pid" ] \
+    && ! grep -q mount2 /proc/mounts && [ "$(lr_pids)" = "$first_pid" ] \
     && pass "single instance: a second mount of the same array is refused" \
     || fail "single instance" "rc=$rc out: $(echo "$out" | tr '\n' ';')"
 rmdir /tmp/lrt/mount2 2>/dev/null || true
@@ -1830,9 +1840,9 @@ $BIN -c /tmp/lrt/two.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 for i in $(seq 1 50); do grep -q lrt /proc/mounts && break; sleep 0.1; done
 sleep 0.3
 [ "$(cat $MNT/one.txt 2>/dev/null)" = "one" ] && [ "$(cat $MNT/two.txt 2>/dev/null)" = "two" ] \
-    && [ "$(pidof liveraid | wc -w)" = "1" ] \
+    && [ "$(lr_pids | wc -l)" = "1" ] \
     && pass "single instance: immediate remount sees everything the last session wrote" \
-    || fail "single instance" "after immediate remount: $(ls $MNT 2>&1 | tr '\n' ' '), pids $(pidof liveraid)"
+    || fail "single instance" "after immediate remount: $(ls $MNT 2>&1 | tr '\n' ' '), pids $(lr_pids)"
 ! grep -q "not clean" /tmp/lrt/liveraid.log \
     && pass "single instance: the handover is a clean shutdown" \
     || fail "single instance" "log says the shutdown was not clean"
@@ -1842,7 +1852,7 @@ echo ""
 echo "=== Control socket clients cannot stop or kill the daemon ==="
 dd if=/dev/urandom of=$MNT/s.bin bs=65536 count=8 2>/dev/null
 flush_parity $MNT/s.bin
-pid=$(pidof liveraid)
+pid=$(lr_pids)
 
 # Clients that send a command and hang up without reading the answer.
 python3 -c "
@@ -1855,9 +1865,9 @@ for i in range(30):
 "
 sleep 0.5
 scrub_result=$(ctrl_cmd scrub)
-[ "$(pidof liveraid)" = "$pid" ] && echo "$scrub_result" | grep -q "^done [1-9][0-9]* 0 errors=0$" \
+[ "$(lr_pids)" = "$pid" ] && echo "$scrub_result" | grep -q "^done [1-9][0-9]* 0 errors=0$" \
     && pass "ctrl: clients that hang up do not kill the daemon" \
-    || fail "ctrl" "after clients hung up: pid $(pidof liveraid) (was $pid), scrub said '$scrub_result'"
+    || fail "ctrl" "after clients hung up: pid $(lr_pids) (was $pid), scrub said '$scrub_result'"
 
 # A client that connects and says nothing, still connected at unmount.
 python3 -c "
@@ -1871,7 +1881,7 @@ sleep 0.3
 echo three > $MNT/three.txt
 fusermount3 -u $MNT
 gone=0
-for i in $(seq 1 50); do pidof liveraid >/dev/null || { gone=1; break; }; sleep 0.1; done
+for i in $(seq 1 50); do [ -n "$(lr_pids)" ] || { gone=1; break; }; sleep 0.1; done
 [ "$gone" = "1" ] \
     && pass "ctrl: an idle client does not hold up the unmount" \
     || fail "ctrl" "daemon still running 5 s after unmount"
@@ -1889,9 +1899,9 @@ echo ""
 echo "=== Signals: SIGTERM shuts down cleanly, and cannot cut the save short ==="
 mount_two
 echo four > $MNT/four.txt
-kill -TERM $(pidof liveraid)
+kill -TERM $(lr_pids)
 gone=0
-for i in $(seq 1 50); do pidof liveraid >/dev/null || { gone=1; break; }; sleep 0.1; done
+for i in $(seq 1 50); do [ -n "$(lr_pids)" ] || { gone=1; break; }; sleep 0.1; done
 [ "$gone" = "1" ] && ! grep -q lrt /proc/mounts \
     && grep -q "^file|[^|]*|/four.txt|" $CONTENT && [ ! -e $CONTENT.log ] \
     && pass "signals: SIGTERM unmounts and saves" \
@@ -1899,11 +1909,11 @@ for i in $(seq 1 50); do pidof liveraid >/dev/null || { gone=1; break; }; sleep 
 
 mount_two
 echo five > $MNT/five.txt
-pid=$(pidof liveraid)
+pid=$(lr_pids)
 fusermount3 -u $MNT
 kill -TERM $pid 2>/dev/null || true          # what a service manager does next
 kill -INT  $pid 2>/dev/null || true
-for i in $(seq 1 50); do pidof liveraid >/dev/null || break; sleep 0.1; done
+for i in $(seq 1 50); do [ -n "$(lr_pids)" ] || break; sleep 0.1; done
 grep -q "^file|[^|]*|/five.txt|" $CONTENT && [ ! -e $CONTENT.log ] \
     && pass "signals: a signal right after unmount does not lose the save" \
     || fail "signals" "five.txt missing from the content file"
@@ -2844,6 +2854,170 @@ unmount_jrn
     || fail "exit status" "$jrn_rc; $(grep 'exiting' /tmp/lrt/liveraid.log || true)"
 mv /tmp/lrt/A.gone $realA
 rm -f /tmp/lrt/jrn.conf /tmp/lrt/A.orig
+
+# ===================================================================
+echo ""
+echo "=== Rebuild: a second client, a client that goes, another config, long names ==="
+wipe_data
+cat > /tmp/lrt/rb.conf << 'CONFEOF'
+data d1 /tmp/lrt/d1
+data d2 /tmp/lrt/d2
+parity 1 /tmp/lrt/parity1/liveraid.parity
+content /tmp/lrt/content/liveraid.content
+mountpoint /tmp/lrt/mount
+blocksize 64
+placement roundrobin
+CONFEOF
+$BIN -c /tmp/lrt/rb.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
+rb_pid=$!
+sleep 1.5
+grep -q lrt /proc/mounts || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
+
+# Many files with long names (each reply line is long, so a client that
+# does not read soon holds up the rebuild), and one whose name is 250 bytes.
+long=$(printf 'L%.0s' $(seq 1 250))
+pad=$(printf 'p%.0s' $(seq 1 180))
+for i in $(seq 1 600); do head -c 1000 /dev/urandom > $MNT/${pad}_$i; done
+head -c 70000 /dev/urandom > $MNT/$long
+flush_parity $MNT/$long
+mkdir -p /tmp/lrt/rb.save
+ls /tmp/lrt/d1 | grep -v '^\.' > /tmp/lrt/rb.list
+n_d1=$(wc -l < /tmp/lrt/rb.list)
+longdrv=d1; [ -f /tmp/lrt/d2/$long ] && longdrv=d2
+while read -r f; do mv "/tmp/lrt/d1/$f" /tmp/lrt/rb.save/; done < /tmp/lrt/rb.list
+
+# Client A asks for a rebuild of d1 and reads nothing: the rebuild stalls
+# on its replies and keeps the server's long-command slot.
+python3 -c "
+import socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+s.connect('/tmp/lrt/content/liveraid.content.ctrl')
+s.sendall(b'rebuild d1\n')
+time.sleep(60)
+" &
+client_a=$!
+sleep 2
+st=$(ctrl_cmd status)
+busy=$(ctrl_cmd scrub)
+echo "$st" | grep -q '^status levels=1 ' \
+    && [ "$busy" = "error busy: a rebuild of drive d1 is running" ] \
+    && pass "rebuild: status answers during a rebuild, a second long command is refused" \
+    || fail "busy" "status '$st', scrub '$busy'"
+
+# A goes away: its rebuild stops, leaves no temporary file, and the slot is
+# free again.  A second rebuild finishes the job.
+kill $client_a; wait $client_a 2>/dev/null || true
+sleep 1
+first=$(ls /tmp/lrt/d1 | grep -vc '^\.' || true)
+out=$(ctrl_cmd "rebuild d1")
+done_n=$(echo "$out" | sed -n 's/^done \([0-9]*\) 0 skipped=\([0-9]*\)$/\1 \2/p')
+read -r got skipped <<< "${done_n:-x x}"
+ok=1
+while read -r f; do cmp -s "/tmp/lrt/d1/$f" "/tmp/lrt/rb.save/$f" || ok=0; done < /tmp/lrt/rb.list
+[ -n "$done_n" ] && [ "$first" -gt 0 ] && [ "$first" -lt "$n_d1" ] \
+    && [ "$skipped" = "$first" ] && [ $(( got + skipped )) = "$n_d1" ] && [ "$ok" = 1 ] \
+    && ! ls -A /tmp/lrt/d1 | grep -q '^\.lr-rebuild\.' \
+    && pass "rebuild: a client that goes away stops its rebuild; the next one finishes it ($first of $n_d1, then $got)" \
+    || fail "cancel" "first pass left $first of $n_d1; second said '$out'; files match: $ok"
+
+# A config that has the drive elsewhere: refused, nothing written there.
+mkdir -p /tmp/lrt/d3
+sed 's|^data d1 /tmp/lrt/d1$|data d1 /tmp/lrt/d3|' /tmp/lrt/rb.conf > /tmp/lrt/rb2.conf
+rb_rc=0
+out=$($BIN rebuild -c /tmp/lrt/rb2.conf -d d1 2>&1) || rb_rc=$?
+[ "$rb_rc" = 1 ] && echo "$out" | grep -q "^error drive 'd1' is at /tmp/lrt/d1/\? in the mounted array, not at /tmp/lrt/d3" \
+    && [ -z "$(ls -A /tmp/lrt/d3)" ] \
+    && pass "rebuild: refused when the config has the drive at another directory" \
+    || fail "moved drive" "rc $rb_rc: $out"
+
+# A 250-byte name is rebuilt, live and offline.
+cp /tmp/lrt/$longdrv/$long /tmp/lrt/long.orig
+rm /tmp/lrt/$longdrv/$long
+$BIN rebuild -c /tmp/lrt/rb.conf -d $longdrv >/dev/null 2>&1 && cmp -s /tmp/lrt/$longdrv/$long /tmp/lrt/long.orig \
+    && pass "rebuild: a file with a 250-byte name (live)" \
+    || fail "long name live" "$(tail -3 /tmp/lrt/liveraid.log)"
+fusermount3 -u $MNT; wait $rb_pid || true
+rm /tmp/lrt/$longdrv/$long
+out=$($BIN rebuild -c /tmp/lrt/rb.conf -d $longdrv 2>&1) && cmp -s /tmp/lrt/$longdrv/$long /tmp/lrt/long.orig \
+    && pass "rebuild: a file with a 250-byte name (offline)" \
+    || fail "long name offline" "$out"
+
+# An offline rebuild of an array that has no content file does nothing.
+sed 's|liveraid.content$|none.content|' /tmp/lrt/rb.conf > /tmp/lrt/rb3.conf
+rb_rc=0
+out=$($BIN rebuild -c /tmp/lrt/rb3.conf -d d1 2>&1) || rb_rc=$?
+[ "$rb_rc" = 1 ] && echo "$out" | grep -q "has no array ID" \
+    && pass "rebuild: refused when there is no content file" \
+    || fail "no content" "rc $rb_rc: $out"
+rm -rf /tmp/lrt/rb.conf /tmp/lrt/rb2.conf /tmp/lrt/rb3.conf /tmp/lrt/rb.list /tmp/lrt/rb.save \
+       /tmp/lrt/long.orig /tmp/lrt/d3 /tmp/lrt/content/none.content*
+
+# ===================================================================
+echo ""
+echo "=== A drive that hangs: the mount goes on while the drain waits ==="
+wipe_data
+mount_fs
+
+# Round robin puts hang.a and hang.b on two drives, each at its drive's
+# position 0, so parity for that position reads both.
+dd if=/dev/urandom of=$MNT/hang.a bs=65536 count=1 2>/dev/null
+dd if=/dev/urandom of=$MNT/hang.b bs=65536 count=1 2>/dev/null
+flush_parity $MNT/hang.b
+a_real=$(ls /tmp/lrt/d[1-4]/hang.a)
+cp "$a_real" /tmp/lrt/hang.a.orig
+
+# hang.a's real file becomes a FIFO behind liveraid's back: opening it to
+# read waits for a writer, as a read from a hung drive waits.  A second
+# name for the FIFO lets the test release the reader later.
+rm "$a_real"; mkfifo "$a_real"; ln "$a_real" /tmp/lrt/hang.fifo
+
+# A write to hang.b: the next drain needs hang.a's block as well.
+dd if=/dev/urandom of=$MNT/hang.b bs=65536 count=1 conv=notrunc 2>/dev/null
+pid=$(lr_pids)
+stuck=0
+for _ in $(seq 1 100); do
+    if grep -qs wait_for_partner /proc/$pid/task/*/wchan; then stuck=1; break; fi
+    sleep 0.1
+done
+
+# Each of these needs state_lock, for writing or for reading; none may wait
+# for the drain.  They run in the background with 5 s each: a request the
+# daemon never answers cannot be killed.
+waiters=()
+finishes() {
+    "$@" & local p=$!
+    for _ in $(seq 1 50); do
+        if ! kill -0 $p 2>/dev/null; then wait $p; return $?; fi
+        sleep 0.1
+    done
+    waiters+=($p)
+    return 124
+}
+ok=1; what=""
+finishes touch $MNT/hang.new                                  || { ok=0; what="$what create"; }
+finishes dd if=/dev/zero of=$MNT/hang.c bs=65536 count=2 status=none || { ok=0; what="$what write"; }
+finishes mv $MNT/hang.new $MNT/hang.moved                     || { ok=0; what="$what rename"; }
+finishes stat -c %s $MNT/hang.b                    >/dev/null || { ok=0; what="$what stat"; }
+finishes ls $MNT                                   >/dev/null || { ok=0; what="$what readdir"; }
+[ "$stuck" = 1 ] && [ "$ok" = 1 ] \
+    && pass "hung drive: create, write, rename, stat and readdir go on while the drain waits on it" \
+    || fail "hung drive" "drain stuck: $stuck; had to wait:$what"
+
+# The real file back, then the reader released: that read fails (it was a
+# FIFO) and the position is left for later.  A write to hang.a makes it
+# dirty again, and the drain brings parity up to date.
+mv /tmp/lrt/hang.a.orig "$a_real"
+timeout 3 sh -c ': > /tmp/lrt/hang.fifo' || true
+for p in "${waiters[@]}"; do wait $p || true; done
+rm -f /tmp/lrt/hang.fifo
+dd if=/dev/urandom of=$MNT/hang.a bs=65536 count=1 conv=notrunc 2>/dev/null
+flush_parity $MNT/hang.a
+out=$(ctrl_cmd scrub)
+echo "$out" | grep -q '^done [0-9]* 0 errors=0$' \
+    && pass "hung drive: once it answers, parity is brought up to date" \
+    || fail "hung drive recovery" "$out"
+unmount_fs
 
 # ===================================================================
 echo ""

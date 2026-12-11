@@ -142,18 +142,21 @@ lr_file *metadata_parse_file(lr_state *s, char *fields, int *err,
         *err = LR_REC_LONG;
         return NULL;
     }
+    /* The real path would be cut short, and name some other file. */
+    const char *rel = vpath[0] == '/' ? vpath + 1 : vpath;
+    if (strlen(s->drives[drive_idx].dir) + strlen(rel) >= PATH_MAX) {
+        *err = LR_REC_REAL;
+        if (drive_name_out)
+            snprintf(drive_name_out, 64, "%s", drive_name);
+        return NULL;
+    }
 
-    lr_file *file = calloc(1, sizeof(lr_file));
+    lr_file *file = lr_file_new(s, drive_idx, vpath);
     if (!file) {
         *err = LR_REC_NOMEM;
         return NULL;
     }
 
-    snprintf(file->vpath, PATH_MAX, "%s", vpath);
-    snprintf(file->real_path, PATH_MAX, "%s%s",
-             s->drives[drive_idx].dir,
-             vpath[0] == '/' ? vpath + 1 : vpath);
-    file->drive_idx        = drive_idx;
     file->size             = (int64_t)strtoll(size_s, NULL, 10);
     file->parity_pos_start = (uint32_t)strtoul(pos_s, NULL, 10);
     file->block_count      = (uint32_t)strtoul(cnt_s, NULL, 10);
@@ -185,12 +188,11 @@ lr_dir *metadata_parse_dir(char *fields, int *err)
         return NULL;
     }
 
-    lr_dir *dir = calloc(1, sizeof(lr_dir));
+    lr_dir *dir = lr_dir_new(vpath);
     if (!dir) {
         *err = LR_REC_NOMEM;
         return NULL;
     }
-    snprintf(dir->vpath, PATH_MAX, "%s", vpath);
     dir->mode       = (mode_t)strtoul(mode_s,    NULL, 8);
     dir->uid        = (uid_t) strtoul(uid_s,     NULL, 10);
     dir->gid        = (gid_t) strtoul(gid_s,     NULL, 10);
@@ -222,13 +224,11 @@ lr_symlink *metadata_parse_symlink(char *fields, int *err)
         return NULL;
     }
 
-    lr_symlink *sl = calloc(1, sizeof(lr_symlink));
+    lr_symlink *sl = lr_symlink_new(vpath, target);
     if (!sl) {
         *err = LR_REC_NOMEM;
         return NULL;
     }
-    snprintf(sl->vpath,  PATH_MAX, "%s", vpath);
-    snprintf(sl->target, PATH_MAX, "%s", target);
     sl->mtime_sec  = (time_t)strtoll(mtime_s,    NULL, 10);
     sl->mtime_nsec = strtol(mtime_ns_s,           NULL, 10);
     sl->uid        = (uid_t)strtoul(uid_s,        NULL, 10);
@@ -478,6 +478,8 @@ int metadata_load(lr_state *s)
     unsigned saved_drive_idx = 0;       /* ordinal of the next drive_next_free line */
     unsigned unknown_files = 0;
     char     unknown_name[64] = "";
+    unsigned long_files = 0;
+    char     long_name[64] = "";
     /* Files whose stored positions cannot be trusted (see below). */
     struct load_fix { lr_file *f; uint32_t start, count, want; } *fix = NULL;
     size_t   nfix = 0, capfix = 0;
@@ -640,6 +642,11 @@ int metadata_load(lr_state *s)
                  * here and refused below. */
                 if (unknown_files++ == 0)
                     snprintf(unknown_name, sizeof(unknown_name), "%s", drive_name);
+            } else if (err == LR_REC_REAL) {
+                /* The same, for a file that cannot be reached where its
+                 * drive now is. */
+                if (long_files++ == 0)
+                    snprintf(long_name, sizeof(long_name), "%s", drive_name);
             } else if (err == LR_REC_LONG) {
                 fprintf(stderr, "metadata: file vpath too long at line %d, skipping\n",
                         lineno);
@@ -666,7 +673,7 @@ int metadata_load(lr_state *s)
                 size_t nc = capfix ? capfix * 2 : 16;
                 struct load_fix *g = realloc(fix, nc * sizeof(*g));
                 if (!g) {
-                    free(file);
+                    lr_file_free(file);
                     rc = -1;
                     break;
                 }
@@ -711,9 +718,20 @@ int metadata_load(lr_state *s)
                 unknown_files, unknown_name, unknown_name);
         rc = -1;
     }
+    if (rc == 0 && long_files > 0) {
+        unsigned li = 0;
+        while (li + 1 < s->drive_count && strcmp(s->drives[li].name, long_name))
+            li++;
+        fprintf(stderr,
+                "metadata: %u file(s) on drive '%s' would have a path longer "
+                "than %d bytes in its directory %s.  Refusing to start: they "
+                "could not be reached.  Give the drive a shorter directory.\n",
+                long_files, long_name, PATH_MAX, s->drives[li].dir);
+        rc = -1;
+    }
     if (rc != 0) {
         free(fix);
-        if (lineno > 0 && unknown_files == 0)
+        if (lineno > 0 && unknown_files == 0 && long_files == 0)
             fprintf(stderr, "metadata: failed to load '%s'\n",
                     s->cfg.content_paths[content_idx]);
         return -1;

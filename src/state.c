@@ -10,6 +10,8 @@
 #include <time.h>
 #include <sys/statvfs.h>
 
+static void dindex_clear(lr_state *s);
+
 lr_state *g_state = NULL;
 
 static pthread_once_t s_rng_once = PTHREAD_ONCE_INIT;
@@ -46,6 +48,9 @@ int state_init(lr_state *s, const lr_config *cfg)
 
     lr_hash_init(&s->symlink_table);
     lr_list_init(&s->symlink_list);
+
+    lr_hash_init(&s->dnode_table);
+    s->dindex_bad = s->dnode_table.buckets == NULL;
 
     s->lock_fd = -1;
 
@@ -91,7 +96,7 @@ void state_done(lr_state *s)
     lr_list_node *node = lr_list_head(&s->file_list);
     while (node) {
         lr_list_node *next = node->next;
-        free(node->data);
+        lr_file_free(node->data);
         node = next;
     }
     lr_hash_done(&s->file_table);
@@ -100,7 +105,7 @@ void state_done(lr_state *s)
     node = lr_list_head(&s->dir_list);
     while (node) {
         lr_list_node *next = node->next;
-        free(node->data);
+        lr_dir_free(node->data);
         node = next;
     }
     lr_hash_done(&s->dir_table);
@@ -109,10 +114,13 @@ void state_done(lr_state *s)
     node = lr_list_head(&s->symlink_list);
     while (node) {
         lr_list_node *next = node->next;
-        free(node->data);
+        lr_symlink_free(node->data);
         node = next;
     }
     lr_hash_done(&s->symlink_table);
+
+    dindex_clear(s);
+    lr_hash_done(&s->dnode_table);
 
     for (i = 0; i < s->drive_count; i++)
         alloc_done(&s->drives[i].pos_alloc);
@@ -132,11 +140,296 @@ void state_done(lr_state *s)
     memset(s, 0, sizeof(*s));
 }
 
+/* ------------------------------------------------------------------ */
+/* Records and their paths                                              */
+/* ------------------------------------------------------------------ */
+
+/* a + b, on the heap; NULL when memory ran out. */
+static char *path_cat(const char *a, const char *b)
+{
+    size_t al = strlen(a), bl = strlen(b);
+    char *p = malloc(al + bl + 1);
+    if (p) {
+        memcpy(p, a, al);
+        memcpy(p + al, b, bl + 1);
+    }
+    return p;
+}
+
+/* The real path of vpath on drive d: its directory and the vpath without
+ * the leading slash. */
+static char *make_real_path(lr_state *s, unsigned d, const char *vpath)
+{
+    return path_cat(s->drives[d].dir, vpath[0] == '/' ? vpath + 1 : vpath);
+}
+
+lr_file *lr_file_new(lr_state *s, unsigned drive_idx, const char *vpath)
+{
+    lr_file *f = calloc(1, sizeof(*f));
+    if (!f)
+        return NULL;
+    f->drive_idx = drive_idx;
+    if (lr_file_set_path(s, f, vpath) != 0) {
+        free(f);
+        return NULL;
+    }
+    return f;
+}
+
+int lr_file_set_path(lr_state *s, lr_file *f, const char *vpath)
+{
+    char *v = strdup(vpath);
+    char *r = v ? make_real_path(s, f->drive_idx, vpath) : NULL;
+    if (!r) {
+        free(v);
+        return -1;
+    }
+    free(f->vpath);
+    free(f->real_path);
+    f->vpath     = v;
+    f->real_path = r;
+    return 0;
+}
+
+void lr_file_free(lr_file *f)
+{
+    if (!f)
+        return;
+    free(f->vpath);
+    free(f->real_path);
+    free(f);
+}
+
+lr_dir *lr_dir_new(const char *vpath)
+{
+    lr_dir *d = calloc(1, sizeof(*d));
+    if (d && !(d->vpath = strdup(vpath))) {
+        free(d);
+        d = NULL;
+    }
+    return d;
+}
+
+void lr_dir_free(lr_dir *d)
+{
+    if (!d)
+        return;
+    free(d->vpath);
+    free(d);
+}
+
+lr_symlink *lr_symlink_new(const char *vpath, const char *target)
+{
+    lr_symlink *sl = calloc(1, sizeof(*sl));
+    if (!sl)
+        return NULL;
+    sl->vpath  = strdup(vpath);
+    sl->target = strdup(target);
+    if (!sl->vpath || !sl->target) {
+        lr_symlink_free(sl);
+        return NULL;
+    }
+    return sl;
+}
+
+void lr_symlink_free(lr_symlink *sl)
+{
+    if (!sl)
+        return;
+    free(sl->vpath);
+    free(sl->target);
+    free(sl);
+}
+
+/* ------------------------------------------------------------------ */
+/* Directory index                                                      */
+/* ------------------------------------------------------------------ */
+
+static int dnode_compare(const void *arg, const void *obj)
+{
+    return strcmp((const char *)arg, ((const lr_dnode *)obj)->vpath) != 0;
+}
+
+static int dchild_compare(const void *arg, const void *obj)
+{
+    return strcmp((const char *)arg, ((const lr_dchild *)obj)->name) != 0;
+}
+
+static lr_dnode *dnode_find(lr_state *s, const char *vpath)
+{
+    return (lr_dnode *)lr_hash_search(&s->dnode_table, lr_hash_string(vpath),
+                                      dnode_compare, vpath);
+}
+
+static void dnode_free(lr_dnode *n)
+{
+    for (uint32_t b = 0; b < n->children.nbuckets; b++) {
+        lr_hash_node *c = n->children.buckets[b];
+        while (c) {
+            lr_hash_node *next = c->next;
+            free(c->data);
+            c = next;
+        }
+    }
+    lr_hash_done(&n->children);
+    free(n);
+}
+
+/* Empty the index (state_done, or memory ran out keeping it). */
+static void dindex_clear(lr_state *s)
+{
+    lr_hash *t = &s->dnode_table;
+    for (uint32_t b = 0; b < t->nbuckets; b++) {
+        lr_hash_node *c = t->buckets[b];
+        while (c) {
+            lr_hash_node *next = c->next;
+            dnode_free((lr_dnode *)c->data);
+            c = next;
+        }
+        t->buckets[b] = NULL;
+    }
+    t->count = 0;
+}
+
+static void dindex_give_up(lr_state *s)
+{
+    if (!s->dindex_bad)
+        fprintf(stderr, "state: out of memory for the directory index; "
+                        "directory lookups scan every record from now on\n");
+    s->dindex_bad = 1;
+    dindex_clear(s);
+}
+
+/* The proper ancestors of vpath, each with the name of its child on the way
+ * to vpath: "/a/b/c" gives ("/", "a"), ("/a", "b"), ("/a/b", "c").  fn
+ * returns nonzero to stop.  anc and name are NUL-terminated scratch copies. */
+static int for_each_ancestor(const char *vpath,
+                             int (*fn)(lr_state *, const char *anc,
+                                       const char *name),
+                             lr_state *s)
+{
+    char   anc[PATH_MAX], name[PATH_MAX];
+    size_t len = strlen(vpath);
+    if (vpath[0] != '/' || len >= sizeof(anc))
+        return 0;
+    const char *p = vpath + 1;
+    size_t anc_len = 1;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+        if (clen == 0)
+            return 0;               /* "//" or a trailing slash: not a vpath */
+        memcpy(anc, vpath, anc_len);
+        anc[anc_len] = '\0';
+        memcpy(name, p, clen);
+        name[clen] = '\0';
+        int rc = fn(s, anc, name);
+        if (rc)
+            return rc;
+        if (!slash)
+            break;
+        anc_len = (size_t)(slash - vpath);
+        p = slash + 1;
+    }
+    return 0;
+}
+
+static int dindex_ref(lr_state *s, const char *anc, const char *name)
+{
+    lr_dnode *n = dnode_find(s, anc);
+    if (!n) {
+        size_t al = strlen(anc);
+        n = calloc(1, sizeof(*n) + al + 1);
+        if (!n)
+            return -1;
+        memcpy(n->vpath, anc, al + 1);
+        lr_hash_init(&n->children);
+        if (!n->children.buckets) {
+            free(n);
+            return -1;
+        }
+        lr_hash_insert(&s->dnode_table, &n->node, n, lr_hash_string(anc));
+    }
+    uint32_t h = lr_hash_string(name);
+    lr_dchild *c = (lr_dchild *)lr_hash_search(&n->children, h,
+                                               dchild_compare, name);
+    if (!c) {
+        size_t nl = strlen(name);
+        c = calloc(1, sizeof(*c) + nl + 1);
+        if (!c)
+            return -1;      /* n stays, with below as it was: still right */
+        memcpy(c->name, name, nl + 1);
+        lr_hash_insert(&n->children, &c->node, c, h);
+    }
+    n->below++;
+    c->refs++;
+    return 0;
+}
+
+static int dindex_unref(lr_state *s, const char *anc, const char *name)
+{
+    lr_dnode *n = dnode_find(s, anc);
+    lr_dchild *c = n ? (lr_dchild *)lr_hash_search(&n->children,
+                                                   lr_hash_string(name),
+                                                   dchild_compare, name)
+                     : NULL;
+    if (!c || c->refs == 0 || n->below == 0)
+        return -1;          /* the index does not match the records */
+    if (--c->refs == 0) {
+        lr_hash_remove(&n->children, &c->node);
+        free(c);
+    }
+    if (--n->below == 0) {
+        lr_hash_remove(&s->dnode_table, &n->node);
+        dnode_free(n);
+    }
+    return 0;
+}
+
+/* A record at vpath came or went.  Caller holds state_lock for writing. */
+static void dindex_add(lr_state *s, const char *vpath)
+{
+    if (!s->dindex_bad && for_each_ancestor(vpath, dindex_ref, s) != 0)
+        dindex_give_up(s);
+}
+
+static void dindex_remove(lr_state *s, const char *vpath)
+{
+    if (!s->dindex_bad && for_each_ancestor(vpath, dindex_unref, s) != 0)
+        dindex_give_up(s);
+}
+
+int state_dir_below(lr_state *s, const char *vpath)
+{
+    if (s->dindex_bad)
+        return -1;
+    lr_dnode *n = dnode_find(s, vpath);
+    return n && n->below > 0;
+}
+
+int state_dir_children(lr_state *s, const char *vpath,
+                       int (*fn)(const char *name, void *arg), void *arg)
+{
+    if (s->dindex_bad)
+        return -1;
+    lr_dnode *n = dnode_find(s, vpath);
+    if (!n)
+        return 0;
+    for (uint32_t b = 0; b < n->children.nbuckets; b++)
+        for (lr_hash_node *c = n->children.buckets[b]; c; c = c->next) {
+            int rc = fn(((lr_dchild *)c->data)->name, arg);
+            if (rc)
+                return rc;
+        }
+    return 0;
+}
+
 void state_insert_file(lr_state *s, lr_file *f)
 {
     uint32_t h = lr_hash_string(f->vpath);
     lr_hash_insert(&s->file_table, &f->vpath_node, f, h);
     lr_list_insert_tail(&s->file_list, &f->list_node, f);
+    dindex_add(s, f->vpath);
 }
 
 static int find_compare(const void *arg, const void *obj)
@@ -152,13 +445,18 @@ lr_file *state_find_file(lr_state *s, const char *vpath)
     return (lr_file *)lr_hash_search(&s->file_table, h, find_compare, vpath);
 }
 
+void state_unlink_file(lr_state *s, lr_file *f)
+{
+    lr_hash_remove(&s->file_table, &f->vpath_node);
+    lr_list_remove(&s->file_list, &f->list_node);
+    dindex_remove(s, f->vpath);
+}
+
 lr_file *state_remove_file(lr_state *s, const char *vpath)
 {
     lr_file *f = state_find_file(s, vpath);
-    if (!f)
-        return NULL;
-    lr_hash_remove(&s->file_table, &f->vpath_node);
-    lr_list_remove(&s->file_list, &f->list_node);
+    if (f)
+        state_unlink_file(s, f);
     return f;
 }
 
@@ -178,6 +476,7 @@ void state_insert_dir(lr_state *s, lr_dir *d)
     uint32_t h = lr_hash_string(d->vpath);
     lr_hash_insert(&s->dir_table, &d->vpath_node, d, h);
     lr_list_insert_tail(&s->dir_list, &d->list_node, d);
+    dindex_add(s, d->vpath);
 }
 
 lr_dir *state_find_dir(lr_state *s, const char *vpath)
@@ -193,6 +492,7 @@ lr_dir *state_remove_dir(lr_state *s, const char *vpath)
         return NULL;
     lr_hash_remove(&s->dir_table, &d->vpath_node);
     lr_list_remove(&s->dir_list, &d->list_node);
+    dindex_remove(s, d->vpath);
     return d;
 }
 
@@ -212,6 +512,7 @@ void state_insert_symlink(lr_state *s, lr_symlink *sl)
     uint32_t h = lr_hash_string(sl->vpath);
     lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl, h);
     lr_list_insert_tail(&s->symlink_list, &sl->list_node, sl);
+    dindex_add(s, sl->vpath);
 }
 
 lr_symlink *state_find_symlink(lr_state *s, const char *vpath)
@@ -228,7 +529,19 @@ lr_symlink *state_remove_symlink(lr_state *s, const char *vpath)
         return NULL;
     lr_hash_remove(&s->symlink_table, &sl->vpath_node);
     lr_list_remove(&s->symlink_list, &sl->list_node);
+    dindex_remove(s, sl->vpath);
     return sl;
+}
+
+void state_move_symlink(lr_state *s, lr_symlink *sl, char *to)
+{
+    lr_hash_remove(&s->symlink_table, &sl->vpath_node);
+    dindex_remove(s, sl->vpath);
+    free(sl->vpath);
+    sl->vpath = to;
+    lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl,
+                   lr_hash_string(sl->vpath));
+    dindex_add(s, sl->vpath);
 }
 
 unsigned state_pick_drive(lr_state *s)
@@ -567,53 +880,102 @@ static int in_tree(const char *vpath, const char *from, size_t from_len)
            (vpath[from_len] == '/' || vpath[from_len] == '\0');
 }
 
-void state_rename_tree(lr_state *s, const char *from, const char *to)
+int state_rename_tree(lr_state *s, const char *from, const char *to)
 {
     size_t from_len = strlen(from);
-    char   new_vpath[PATH_MAX];
     lr_list_node *node;
 
-    node = lr_list_head(&s->file_list);
-    while (node) {
-        lr_file *file = (lr_file *)node->data;
-        node = node->next;
-        if (!in_tree(file->vpath, from, from_len))
-            continue;
-        lr_hash_remove(&s->file_table, &file->vpath_node);
-        snprintf(new_vpath, sizeof(new_vpath), "%s%s", to, file->vpath + from_len);
-        snprintf(file->vpath, sizeof(file->vpath), "%s", new_vpath);
-        const char *rel = file->vpath[0] == '/' ? file->vpath + 1 : file->vpath;
-        snprintf(file->real_path, sizeof(file->real_path), "%s%s",
-                 s->drives[file->drive_idx].dir, rel);
-        lr_hash_insert(&s->file_table, &file->vpath_node, file,
-                       lr_hash_string(file->vpath));
-    }
+    /* Every new path is made before anything changes: running out of
+     * memory part way must leave the tree as it was.  The second pass
+     * meets the records in the same order as the first. */
+    size_t n = 0;
+    for (node = lr_list_head(&s->file_list); node; node = node->next)
+        n += in_tree(((lr_file *)node->data)->vpath, from, from_len);
+    for (node = lr_list_head(&s->dir_list); node; node = node->next)
+        n += in_tree(((lr_dir *)node->data)->vpath, from, from_len);
+    for (node = lr_list_head(&s->symlink_list); node; node = node->next)
+        n += in_tree(((lr_symlink *)node->data)->vpath, from, from_len);
+    if (n == 0)
+        return 0;
 
-    node = lr_list_head(&s->dir_list);
-    while (node) {
-        lr_dir *dir = (lr_dir *)node->data;
-        node = node->next;
-        if (!in_tree(dir->vpath, from, from_len))
+    char **nv = calloc(n, sizeof(*nv));     /* new vpaths */
+    char **nr = calloc(n, sizeof(*nr));     /* new real paths (files) */
+    size_t i = 0;
+    if (!nv || !nr)
+        goto oom;
+    for (node = lr_list_head(&s->file_list); node; node = node->next) {
+        lr_file *f = (lr_file *)node->data;
+        if (!in_tree(f->vpath, from, from_len))
             continue;
-        lr_hash_remove(&s->dir_table, &dir->vpath_node);
-        snprintf(new_vpath, sizeof(new_vpath), "%s%s", to, dir->vpath + from_len);
-        snprintf(dir->vpath, sizeof(dir->vpath), "%s", new_vpath);
-        lr_hash_insert(&s->dir_table, &dir->vpath_node, dir,
-                       lr_hash_string(dir->vpath));
+        nv[i] = path_cat(to, f->vpath + from_len);
+        nr[i] = nv[i] ? make_real_path(s, f->drive_idx, nv[i]) : NULL;
+        if (!nr[i++])
+            goto oom;
     }
-
-    node = lr_list_head(&s->symlink_list);
-    while (node) {
+    for (node = lr_list_head(&s->dir_list); node; node = node->next) {
+        lr_dir *d = (lr_dir *)node->data;
+        if (in_tree(d->vpath, from, from_len) &&
+            !(nv[i++] = path_cat(to, d->vpath + from_len)))
+            goto oom;
+    }
+    for (node = lr_list_head(&s->symlink_list); node; node = node->next) {
         lr_symlink *sl = (lr_symlink *)node->data;
-        node = node->next;
+        if (in_tree(sl->vpath, from, from_len) &&
+            !(nv[i++] = path_cat(to, sl->vpath + from_len)))
+            goto oom;
+    }
+
+    i = 0;
+    for (node = lr_list_head(&s->file_list); node; node = node->next) {
+        lr_file *f = (lr_file *)node->data;
+        if (!in_tree(f->vpath, from, from_len))
+            continue;
+        lr_hash_remove(&s->file_table, &f->vpath_node);
+        dindex_remove(s, f->vpath);
+        free(f->vpath);
+        free(f->real_path);
+        f->vpath     = nv[i];
+        f->real_path = nr[i++];
+        dindex_add(s, f->vpath);
+        lr_hash_insert(&s->file_table, &f->vpath_node, f,
+                       lr_hash_string(f->vpath));
+    }
+    for (node = lr_list_head(&s->dir_list); node; node = node->next) {
+        lr_dir *d = (lr_dir *)node->data;
+        if (!in_tree(d->vpath, from, from_len))
+            continue;
+        lr_hash_remove(&s->dir_table, &d->vpath_node);
+        dindex_remove(s, d->vpath);
+        free(d->vpath);
+        d->vpath = nv[i++];
+        dindex_add(s, d->vpath);
+        lr_hash_insert(&s->dir_table, &d->vpath_node, d,
+                       lr_hash_string(d->vpath));
+    }
+    for (node = lr_list_head(&s->symlink_list); node; node = node->next) {
+        lr_symlink *sl = (lr_symlink *)node->data;
         if (!in_tree(sl->vpath, from, from_len))
             continue;
         lr_hash_remove(&s->symlink_table, &sl->vpath_node);
-        snprintf(new_vpath, sizeof(new_vpath), "%s%s", to, sl->vpath + from_len);
-        snprintf(sl->vpath, sizeof(sl->vpath), "%s", new_vpath);
+        dindex_remove(s, sl->vpath);
+        free(sl->vpath);
+        sl->vpath = nv[i++];
+        dindex_add(s, sl->vpath);
         lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl,
                        lr_hash_string(sl->vpath));
     }
+    free(nv);
+    free(nr);
+    return 0;
+
+oom:
+    for (size_t k = 0; nv && nr && k < n; k++) {
+        free(nv[k]);
+        free(nr[k]);
+    }
+    free(nv);
+    free(nr);
+    return -1;
 }
 
 void state_rebuild_allocators(lr_state *s)

@@ -462,9 +462,7 @@ static void drain_position(lr_journal *j, uint64_t *batch, uint32_t pos, void **
     uint32_t  failed = 0;
 
     pthread_rwlock_rdlock(&s->parity_lock);
-    pthread_rwlock_rdlock(&s->state_lock);
-    int rc = parity_update_position(s, pos, v, &failed);
-    pthread_rwlock_unlock(&s->state_lock);
+    int rc = parity_update_position(s, pos, v, &failed);    /* takes state_lock */
     pthread_rwlock_unlock(&s->parity_lock);
 
     if (rc != 0)
@@ -665,9 +663,7 @@ static void resync_step(lr_journal *j, void **v, int *more)
         uint32_t failed = 0;
 
         pthread_rwlock_rdlock(&s->parity_lock);
-        pthread_rwlock_rdlock(&s->state_lock);
         int rc = parity_update_position(s, j->resync_pos, v, &failed);
-        pthread_rwlock_unlock(&s->state_lock);
         pthread_rwlock_unlock(&s->parity_lock);
 
         if (rc != 0) {

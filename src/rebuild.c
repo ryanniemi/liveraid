@@ -224,7 +224,8 @@ static int do_rebuild(lr_state *s, unsigned drive_idx, int overwrite,
  *  -2  — no live process listening (fall through to offline rebuild)
  *------------------------------------------------------------------*/
 static int try_live_rebuild(const char *sock_path, const char *drive_name,
-                            int overwrite, int force_init)
+                            const char *drive_dir, int overwrite,
+                            int force_init)
 {
     struct sockaddr_un sa;
     if (strlen(sock_path) >= sizeof(sa.sun_path))
@@ -243,11 +244,12 @@ static int try_live_rebuild(const char *sock_path, const char *drive_name,
         return -2;
     }
 
-    /* Send command */
-    char cmd[256];
-    int  n = snprintf(cmd, sizeof(cmd), "%s %s%s\n",
+    /* Send command.  The drive's directory goes along: the daemon writes to
+     * the one it was mounted with, and refuses if this config differs. */
+    char cmd[PATH_MAX + 128];
+    int  n = snprintf(cmd, sizeof(cmd), "%s %s%s dir=%s\n",
                       overwrite ? "rebuild-overwrite" : "rebuild", drive_name,
-                      force_init ? " init" : "");
+                      force_init ? " init" : "", drive_dir);
     if (n >= (int)sizeof(cmd) ||
         send(fd, cmd, (size_t)n, MSG_NOSIGNAL) != n) {
         close(fd);
@@ -347,12 +349,24 @@ int cmd_rebuild(int argc, char *argv[])
         return 1;
     }
 
+    const char *drive_dir = NULL;
+    for (unsigned i = 0; i < cfg->drive_count; i++)
+        if (strcmp(cfg->drives[i].name, drive_name) == 0)
+            drive_dir = cfg->drives[i].dir;
+    if (!drive_dir) {
+        fprintf(stderr, "rebuild: drive '%s' not found in config\n",
+                drive_name);
+        free(cfg);
+        return 1;
+    }
+
     /* Try live rebuild if a running liveraid process is listening */
     if (cfg->content_count > 0) {
         char sock_path[PATH_MAX + 8];
         snprintf(sock_path, sizeof(sock_path), "%s.ctrl",
                  cfg->content_paths[0]);
-        int lr = try_live_rebuild(sock_path, drive_name, overwrite, force_init);
+        int lr = try_live_rebuild(sock_path, drive_name, drive_dir, overwrite,
+                                  force_init);
         if (lr >= 0) {
             free(cfg);
             return lr;

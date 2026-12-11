@@ -30,25 +30,22 @@ int import_path_free(lr_state *s, const char *vpath)
 lr_file *import_adopt_file(lr_state *s, unsigned d, const char *vpath,
                            const char *real, const struct stat *st)
 {
-    lr_file *f = calloc(1, sizeof(lr_file));
+    lr_file *f = lr_file_new(s, d, vpath);     /* real path: d's dir + vpath */
     if (!f)
         return NULL;
 
     uint64_t blocks64 = blocks_for_size64((uint64_t)st->st_size, s->cfg.block_size);
     if (blocks64 > LR_MAX_FILE_BLOCKS) {
-        free(f);
+        lr_file_free(f);
         return NULL;
     }
     uint32_t blocks = (uint32_t)blocks64;
     uint32_t pos    = blocks ? alloc_positions(&s->drives[d].pos_alloc, blocks) : 0;
     if (blocks > 0 && pos == UINT32_MAX) {
-        free(f);
+        lr_file_free(f);
         return NULL;
     }
 
-    snprintf(f->vpath,     sizeof(f->vpath),     "%s", vpath);
-    snprintf(f->real_path, sizeof(f->real_path), "%s", real);
-    f->drive_idx        = d;
     f->size             = st->st_size;
     f->block_count      = blocks;
     f->parity_pos_start = pos;
@@ -91,13 +88,11 @@ static void adopt_symlink(walk_ctx *w, const char *vpath, const char *real,
     }
     target[n] = '\0';
 
-    lr_symlink *sl = calloc(1, sizeof(lr_symlink));
+    lr_symlink *sl = lr_symlink_new(vpath, target);
     if (!sl) {
         w->oom = 1;
         return;
     }
-    snprintf(sl->vpath,  PATH_MAX, "%s", vpath);
-    snprintf(sl->target, PATH_MAX, "%s", target);
     sl->mtime_sec  = st->st_mtim.tv_sec;
     sl->mtime_nsec = st->st_mtim.tv_nsec;
     sl->uid        = st->st_uid;
@@ -106,7 +101,7 @@ static void adopt_symlink(walk_ctx *w, const char *vpath, const char *real,
     /* The record replaces the real symlink: left in place, it would be
      * adopted again after the record is renamed or removed. */
     if (unlink(real) != 0) {
-        free(sl);
+        lr_symlink_free(sl);
         w->r->skipped++;
         return;
     }

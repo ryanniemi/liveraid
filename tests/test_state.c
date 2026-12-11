@@ -28,8 +28,10 @@ static lr_file *make_file(const char *vpath, unsigned drive_idx,
                            uint32_t pos_start, uint32_t block_count)
 {
     lr_file *f = calloc(1, sizeof(lr_file));
-    snprintf(f->vpath,     sizeof(f->vpath),    "%s", vpath);
-    snprintf(f->real_path, sizeof(f->real_path), "/tmp/real%s", vpath);
+    char real[PATH_MAX + 16];
+    snprintf(real, sizeof(real), "/tmp/real%s", vpath);
+    f->vpath     = strdup(vpath);
+    f->real_path = strdup(real);
     f->drive_idx        = drive_idx;
     f->parity_pos_start = pos_start;
     f->block_count      = block_count;
@@ -84,7 +86,7 @@ static void test_file_remove(void)
     ASSERT(removed == f);
     ASSERT_INT_EQ(s.file_list.count, 0);
     ASSERT(state_find_file(&s, "/bar.txt") == NULL);
-    free(removed);
+    lr_file_free(removed);
     state_done(&s);
 }
 
@@ -109,8 +111,7 @@ static void test_dir_insert_find_remove(void)
 {
     lr_config cfg; make_config(&cfg, 1);
     lr_state s;    state_init(&s, &cfg);
-    lr_dir *d = calloc(1, sizeof(lr_dir));
-    snprintf(d->vpath, sizeof(d->vpath), "/movies");
+    lr_dir *d = lr_dir_new("/movies");
     d->mode = S_IFDIR | 0755;
     state_insert_dir(&s, d);
     lr_dir *found = state_find_dir(&s, "/movies");
@@ -118,7 +119,7 @@ static void test_dir_insert_find_remove(void)
     lr_dir *removed = state_remove_dir(&s, "/movies");
     ASSERT(removed == d);
     ASSERT(state_find_dir(&s, "/movies") == NULL);
-    free(removed);
+    lr_dir_free(removed);
     state_done(&s);
 }
 
@@ -193,7 +194,7 @@ static void test_pos_index_ignores_empty_files(void)
     ASSERT_INT_EQ(s.pos_index_count[0], 0);
     ASSERT(state_find_file_at_pos(&s, 0, 3) == NULL);
 
-    free(big); free(last);
+    lr_file_free(big); lr_file_free(last);
     state_done(&s);
 }
 
@@ -248,6 +249,181 @@ static void test_pick_drive_except(void)
 
 /* The position index follows files as their ranges change, without a
  * rebuild; with the index marked bad, lookups scan the file list. */
+/* The directory index against a walk of every record, through random
+ * inserts, removes and subtree renames of files, directory records and
+ * symlinks. */
+static const char *dpaths[] = {
+    "/a", "/b", "/a/x", "/a/y", "/a/x/1", "/a/x/2", "/b/z", "/b/z/q",
+    "/c/d/e/f", "/c/d/g", "/c", "/a/x/1/deep",
+};
+#define NDP (sizeof(dpaths) / sizeof(dpaths[0]))
+
+static int below_scan(lr_state *s, const char *dir)
+{
+    size_t n = strlen(dir);
+    int root = strcmp(dir, "/") == 0;
+    for (int w = 0; w < 3; w++) {
+        lr_list_node *node = lr_list_head(w == 0 ? &s->file_list :
+                                          w == 1 ? &s->dir_list :
+                                                   &s->symlink_list);
+        for (; node; node = node->next) {
+            const char *v = w == 0 ? ((lr_file *)node->data)->vpath :
+                            w == 1 ? ((lr_dir *)node->data)->vpath :
+                                     ((lr_symlink *)node->data)->vpath;
+            if (root ? v[1] != '\0'
+                     : strncmp(v, dir, n) == 0 && v[n] == '/')
+                return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct { char names[64][32]; int n; } child_set;
+
+static int collect_child(const char *name, void *arg)
+{
+    child_set *c = (child_set *)arg;
+    for (int i = 0; i < c->n; i++)
+        if (strcmp(c->names[i], name) == 0)
+            return 1;               /* a duplicate: the test fails below */
+    if (c->n < 64)
+        snprintf(c->names[c->n++], 32, "%s", name);
+    return 0;
+}
+
+/* Does some record lie at or below dir/name? */
+static int child_scan(lr_state *s, const char *dir, const char *name)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/%s", strcmp(dir, "/") ? dir : "", name);
+    if (state_find_file(s, p) || state_find_dir(s, p) || state_find_symlink(s, p))
+        return 1;
+    return below_scan(s, p);
+}
+
+static void check_index(lr_state *s)
+{
+    const char *dirs[NDP + 1];
+    dirs[0] = "/";
+    for (unsigned i = 0; i < NDP; i++)
+        dirs[i + 1] = dpaths[i];
+    for (unsigned i = 0; i <= NDP; i++) {
+        ASSERT_INT_EQ(state_dir_below(s, dirs[i]), below_scan(s, dirs[i]));
+        child_set c;
+        c.n = 0;
+        ASSERT_INT_EQ(state_dir_children(s, dirs[i], collect_child, &c), 0);
+        for (int k = 0; k < c.n; k++)
+            ASSERT(child_scan(s, dirs[i], c.names[k]));
+        /* and every child that has records is listed */
+        static const char *cand[] = { "a", "b", "c", "d", "e", "f", "g", "q",
+                                      "x", "y", "z", "1", "2", "deep" };
+        int want = 0;
+        for (unsigned k = 0; k < sizeof(cand) / sizeof(cand[0]); k++)
+            want += child_scan(s, dirs[i], cand[k]);
+        ASSERT_INT_EQ(c.n, want);
+    }
+}
+
+static void test_dir_index(void)
+{
+    lr_config cfg; make_config(&cfg, 1);
+    lr_state s;    state_init(&s, &cfg);
+    srand(7);
+    for (int step = 0; step < 3000; step++) {
+        const char *p = dpaths[rand() % NDP];
+        int kind = rand() % 3;
+        int op   = rand() % 5;
+        int there = state_find_file(&s, p) || state_find_dir(&s, p) ||
+                    state_find_symlink(&s, p);
+        if (op <= 1 && !there) {
+            if (kind == 0) {
+                state_insert_file(&s, make_file(p, 0, 0, 0));
+            } else if (kind == 1) {
+                state_insert_dir(&s, lr_dir_new(p));
+            } else {
+                state_insert_symlink(&s, lr_symlink_new(p, "t"));
+            }
+        } else if (op <= 3 && there) {
+            lr_file_free(state_remove_file(&s, p));
+            lr_dir_free(state_remove_dir(&s, p));
+            lr_symlink_free(state_remove_symlink(&s, p));
+        } else if (op == 4) {
+            /* rename a subtree to a name nothing is at or below */
+            const char *to = dpaths[rand() % NDP];
+            if (strcmp(p, to) != 0 && !state_find_file(&s, to) &&
+                !state_find_dir(&s, to) && !state_find_symlink(&s, to) &&
+                !below_scan(&s, to) &&
+                strncmp(to, p, strlen(p)) != 0 && strncmp(p, to, strlen(to)) != 0) {
+                lr_file *f = state_find_file(&s, p);
+                lr_symlink *sl = state_find_symlink(&s, p);
+                if (f) {
+                    state_unlink_file(&s, f);
+                    ASSERT_INT_EQ(lr_file_set_path(&s, f, to), 0);
+                    state_insert_file(&s, f);
+                } else if (sl) {
+                    state_move_symlink(&s, sl, strdup(to));
+                } else {
+                    ASSERT_INT_EQ(state_rename_tree(&s, p, to), 0);
+                }
+            }
+        }
+        if (step % 10 == 0)
+            check_index(&s);
+    }
+    check_index(&s);
+    ASSERT_INT_EQ(s.dindex_bad, 0);
+    state_done(&s);
+}
+
+/* Records own their paths: the constructors make a file's real path from
+ * its drive and vpath, and a subtree rename gives every record below the
+ * source a new vpath (and files a new real path) without touching names
+ * that only share a prefix. */
+static void test_record_paths(void)
+{
+    lr_config cfg; make_config(&cfg, 2);
+    lr_state s;    state_init(&s, &cfg);
+
+    lr_file *a = lr_file_new(&s, 1, "/a/x.bin");
+    ASSERT(a != NULL);
+    ASSERT_STR_EQ(a->vpath, "/a/x.bin");
+    ASSERT_STR_EQ(a->real_path, "/tmp/lr_test_drive1/a/x.bin");
+    state_insert_file(&s, a);
+
+    char longname[3000];
+    memset(longname, 'n', sizeof(longname));
+    longname[0] = '/'; longname[1] = 'a'; longname[2] = '/';
+    longname[sizeof(longname) - 1] = '\0';
+    lr_file *b = lr_file_new(&s, 0, longname);
+    ASSERT(b != NULL && strlen(b->vpath) == sizeof(longname) - 1);
+    state_insert_file(&s, b);
+    state_insert_file(&s, lr_file_new(&s, 0, "/ab"));
+    state_insert_dir(&s, lr_dir_new("/a/sub"));
+    state_insert_symlink(&s, lr_symlink_new("/a/l", "x.bin"));
+
+    ASSERT_INT_EQ(state_rename_tree(&s, "/a", "/zz/top"), 0);
+    ASSERT(state_find_file(&s, "/a/x.bin") == NULL);
+    ASSERT(state_find_file(&s, "/zz/top/x.bin") == a);
+    ASSERT_STR_EQ(a->real_path, "/tmp/lr_test_drive1/zz/top/x.bin");
+    ASSERT(state_find_dir(&s, "/zz/top/sub") != NULL);
+    ASSERT(state_find_symlink(&s, "/zz/top/l") != NULL);
+    ASSERT(state_find_file(&s, "/ab") != NULL);         /* not under /a */
+    ASSERT_INT_EQ((int)strlen(b->vpath), (int)sizeof(longname) - 1 + 5);   /* "/a" -> "/zz/top" */
+    ASSERT(strncmp(b->real_path, "/tmp/lr_test_drive0/zz/top/nnn", 30) == 0);
+
+    /* Nothing below the source: nothing changes. */
+    ASSERT_INT_EQ(state_rename_tree(&s, "/none", "/other"), 0);
+    ASSERT_INT_EQ(s.file_list.count, 3);
+
+    /* lr_file_set_path on a record out of the tables. */
+    state_unlink_file(&s, a);
+    ASSERT_INT_EQ(lr_file_set_path(&s, a, "/moved"), 0);
+    ASSERT_STR_EQ(a->real_path, "/tmp/lr_test_drive1/moved");
+    state_insert_file(&s, a);
+    ASSERT(state_find_file(&s, "/moved") == a);
+    state_done(&s);
+}
+
 static void test_index_incremental(void)
 {
     lr_config cfg; make_config(&cfg, 1);
@@ -281,7 +457,7 @@ static void test_index_incremental(void)
     state_index_remove(&s, a);
     ASSERT(state_find_file_at_pos(&s, 0, 1) == NULL);
     ASSERT_INT_EQ(s.pos_index_count[0], 2);
-    free(a);
+    lr_file_free(a);
 
     s.pos_index_bad[0] = 1;                             /* as after OOM */
     ASSERT(state_find_file_at_pos(&s, 0, 6) == c);
@@ -308,5 +484,7 @@ int main(void)
     RUN(test_pick_drive_roundrobin);
     RUN(test_pick_drive_except);
     RUN(test_index_incremental);
+    RUN(test_dir_index);
+    RUN(test_record_paths);
     REPORT();
 }

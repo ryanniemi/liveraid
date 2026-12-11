@@ -90,8 +90,11 @@ static lr_file *add_file(unsigned d, const char *name, uint32_t pos,
                          uint32_t blocks, int fill, unsigned seed)
 {
     lr_file *f = calloc(1, sizeof(lr_file));
-    snprintf(f->vpath, sizeof(f->vpath), "/%s", name);
-    real_path(f->real_path, sizeof(f->real_path), d, name);
+    char vpath[PATH_MAX + 2], real[PATH_MAX + 64];
+    snprintf(vpath, sizeof(vpath), "/%s", name);
+    real_path(real, sizeof(real), d, name);
+    f->vpath     = strdup(vpath);
+    f->real_path = strdup(real);
     f->drive_idx        = d;
     f->parity_pos_start = pos;
     f->block_count      = blocks;

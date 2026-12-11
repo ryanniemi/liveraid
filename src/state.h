@@ -41,8 +41,10 @@ typedef struct lr_drive {
  * Per-file record
  *------------------------------------------------------------------*/
 typedef struct lr_file {
-    char     vpath[PATH_MAX];       /* virtual path, e.g. "/movies/foo.mkv" */
-    char     real_path[PATH_MAX];   /* absolute path on the data drive */
+    /* Heap strings, each at its own length (lr_file_new, lr_file_set_path,
+     * lr_file_free).  Read them under state_lock: a rename replaces them. */
+    char    *vpath;                 /* virtual path, e.g. "/movies/foo.mkv" */
+    char    *real_path;             /* drives[drive_idx].dir + vpath */
     unsigned drive_idx;             /* index in state.drives[] */
     int64_t  size;                  /* bytes */
     uint32_t block_count;
@@ -68,7 +70,7 @@ typedef struct lr_file {
  * Per-directory record (explicitly mkdir'd or had metadata changed)
  *------------------------------------------------------------------*/
 typedef struct lr_dir {
-    char     vpath[PATH_MAX];
+    char    *vpath;                 /* heap (lr_dir_new, lr_dir_free) */
     mode_t   mode;              /* full st_mode including S_IFDIR */
     uid_t    uid;
     gid_t    gid;
@@ -83,8 +85,8 @@ typedef struct lr_dir {
  * Per-symlink record (metadata-only; no drive storage, no parity)
  *------------------------------------------------------------------*/
 typedef struct lr_symlink {
-    char     vpath[PATH_MAX];
-    char     target[PATH_MAX];
+    char    *vpath;                 /* heap (lr_symlink_new, lr_symlink_free) */
+    char    *target;                /* heap */
     time_t   mtime_sec;
     long     mtime_nsec;
     uid_t    uid;
@@ -104,6 +106,25 @@ typedef struct {
 } lr_pos_entry;
 
 /*--------------------------------------------------------------------
+ * Directory index: every directory that has records (file, symlink or
+ * directory) below it, how many, and the names of its children that lead to
+ * them.  Answers "is this a directory?" and "what is in it?" from the
+ * records without walking all of them (state_dir_below, state_dir_children).
+ *------------------------------------------------------------------*/
+typedef struct lr_dchild {
+    lr_hash_node node;          /* in lr_dnode.children */
+    uint32_t     refs;          /* records at or below parent/name */
+    char         name[];
+} lr_dchild;
+
+typedef struct lr_dnode {
+    lr_hash_node node;          /* in lr_state.dnode_table */
+    uint32_t     below;         /* records strictly below this directory */
+    lr_hash      children;      /* name -> lr_dchild */
+    char         vpath[];
+} lr_dnode;
+
+/*--------------------------------------------------------------------
  * Central state singleton
  *------------------------------------------------------------------*/
 typedef struct lr_state {
@@ -119,6 +140,19 @@ typedef struct lr_state {
 
     lr_hash           symlink_table; /* vpath → lr_symlink* */
     lr_list           symlink_list;  /* all lr_symlink* for iteration/save */
+
+    /* Directory index, kept by the insert, remove and rename functions
+     * below.  dindex_bad: memory ran out keeping it; it is emptied and the
+     * callers scan the record lists instead. */
+    lr_hash           dnode_table;   /* vpath → lr_dnode* */
+    int               dindex_bad;
+
+    /* Bumped (atomically, under state_lock for writing) before a rename
+     * moves anything on a drive.  A reader that found a real path under
+     * state_lock and opened it after letting go checks it has not moved:
+     * a rename changes where a file is without marking its positions
+     * dirty, and a new file could be at the old path (parity.c). */
+    uint64_t          path_seq;
 
     struct lr_parity_handle *parity;
     struct lr_journal        *journal;
@@ -227,6 +261,8 @@ void state_done(lr_state *s);
 void state_insert_file(lr_state *s, lr_file *f);
 
 /* Remove and return file from table/list (caller frees). */
+/* Take f (in the tables) out of them. */
+void     state_unlink_file(lr_state *s, lr_file *f);
 lr_file *state_remove_file(lr_state *s, const char *vpath);
 
 /* Lookup by vpath. Returns NULL if not found. */
@@ -247,6 +283,9 @@ lr_dir  *state_remove_dir(lr_state *s, const char *vpath);
 void        state_insert_symlink(lr_state *s, lr_symlink *sl);
 lr_symlink *state_find_symlink(lr_state *s, const char *vpath);
 lr_symlink *state_remove_symlink(lr_state *s, const char *vpath);
+/* Give a symlink record (in the tables) a new vpath: `to`, a heap string
+ * that the record takes over (made first, so that the move cannot fail). */
+void        state_move_symlink(lr_state *s, lr_symlink *sl, char *to);
 
 /*--------------------------------------------------------------------
  * Drive selection for new files
@@ -326,9 +365,41 @@ int lr_thread_create(pthread_t *t, void *(*fn)(void *), void *arg);
  * Move the record at `from` (a file, symlink or directory) and every record
  * below it to `to`: vpaths are rewritten, files get their new real path, and
  * the tables are re-keyed.  Records already at the destination are the
- * caller's to remove first.  Caller holds state_lock for writing.
+ * caller's to remove first.  Returns 0, or -1 when memory ran out, having
+ * changed nothing.  Caller holds state_lock for writing.
  */
-void state_rename_tree(lr_state *s, const char *from, const char *to);
+int state_rename_tree(lr_state *s, const char *from, const char *to);
+
+/*
+ * Records and their paths.  The constructors return NULL when memory runs
+ * out; the path setters return -1 then and leave the record as it was.  A
+ * record in the tables is renamed with state_unlink_file + lr_file_set_path
+ * + state_insert_file, state_move_symlink or state_rename_tree, never by
+ * writing its path.
+ */
+lr_file    *lr_file_new(lr_state *s, unsigned drive_idx, const char *vpath);
+int         lr_file_set_path(lr_state *s, lr_file *f, const char *vpath);
+void        lr_file_free(lr_file *f);
+lr_dir     *lr_dir_new(const char *vpath);
+void        lr_dir_free(lr_dir *d);
+lr_symlink *lr_symlink_new(const char *vpath, const char *target);
+void        lr_symlink_free(lr_symlink *sl);
+
+/*
+ * Records (files, symlinks, directory records) strictly below vpath: 1 if
+ * any, 0 if none, -1 if the directory index is not in use (dindex_bad: the
+ * caller must look at the record lists).  Caller holds state_lock.
+ */
+int state_dir_below(lr_state *s, const char *vpath);
+
+/*
+ * Call fn(name, arg) for each child of vpath that a record lies at or
+ * below, in no particular order; stops when fn returns nonzero, and returns
+ * that.  Returns -1 when the directory index is not in use.  Caller holds
+ * state_lock.
+ */
+int state_dir_children(lr_state *s, const char *vpath,
+                       int (*fn)(const char *name, void *arg), void *arg);
 
 /*
  * Rebuild every drive's position allocator from the file records: the

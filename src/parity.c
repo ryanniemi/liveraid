@@ -482,44 +482,73 @@ int parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
 /* ------------------------------------------------------------------ */
 
 /*
- * Read drive d's block at parity position pos into buf (block_size bytes).
+ * Drive d's block at parity position pos, in two steps: block_src_find,
+ * under state_lock, says where it is (a copy of the real path, the offset
+ * and the bytes the record covers); block_src_read reads it, needing no
+ * lock, so that a drive that hangs holds up only the thread reading it.
  *
- * Returns 0 with the block's contents: zeros where no file covers the
- * position, and zero padding after the end of the file's recorded size.
- * Returns -1 when the position index says data is there but it cannot be
- * read in full (the drive is missing, the read failed, or the real file is
- * shorter than its recorded size, as while it is being rebuilt).  Callers
- * must not stand zeros in for such a block: parity computed that way no
- * longer describes the data that is supposed to be there.
- *
- * Caller holds state_lock.
+ * A block reads as zeros where no file covers the position, and with zero
+ * padding after the end of the file's recorded size.  It cannot be read
+ * when the position index says data is there but it cannot be had in full
+ * (the drive is missing, the read failed, or the real file is shorter than
+ * its recorded size, as while it is being rebuilt).  Callers must not stand
+ * zeros in for such a block: parity computed that way no longer describes
+ * the data that is supposed to be there.
  */
-static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
+typedef struct {
+    char   *path;       /* heap; NULL: zeros, or unreadable if absent */
+    off_t   offset;
+    size_t  want;       /* bytes the record covers, 1..block_size */
+    int     absent;     /* the drive is missing */
+} block_src;
+
+/* Caller holds state_lock.  -1 if memory ran out. */
+static int block_src_find(lr_state *s, unsigned d, uint32_t pos, block_src *b)
 {
     uint32_t bs = s->cfg.block_size;
     lr_file *f  = state_find_file_at_pos(s, d, pos);
 
-    if (!f) {
-        memset(buf, 0, bs);
+    memset(b, 0, sizeof(*b));
+    if (!f)
+        return 0;
+    off_t offset = (off_t)(pos - f->parity_pos_start) * bs;
+    if ((off_t)f->size <= offset)
+        return 0;
+    off_t left = (off_t)f->size - offset;
+    b->offset = offset;
+    b->want   = left < (off_t)bs ? (size_t)left : bs;
+    if (state_drive_absent(s, d)) {
+        b->absent = 1;
         return 0;
     }
+    return (b->path = strdup(f->real_path)) ? 0 : -1;
+}
 
-    off_t  offset = (off_t)(pos - f->parity_pos_start) * bs;
-    size_t want   = 0;
-    if ((off_t)f->size > offset) {
-        off_t left = (off_t)f->size - offset;
-        want = left < (off_t)bs ? (size_t)left : bs;
-    }
-    if (want == 0) {
-        memset(buf, 0, bs);
+static int block_src_same(const block_src *a, const block_src *b)
+{
+    if (a->absent != b->absent || a->offset != b->offset || a->want != b->want)
         return 0;
-    }
-    if (state_drive_absent(s, d))
+    if (!a->path || !b->path)
+        return a->path == b->path;
+    return strcmp(a->path, b->path) == 0;
+}
+
+/* 0 with the block in buf (block_size bytes), or -1. */
+static int block_src_read(const block_src *b, uint32_t bs, void *buf)
+{
+    if (b->absent)
         return -1;
+    if (!b->path) {
+        memset(buf, 0, bs);
+        return 0;
+    }
 
-    int fd = open(f->real_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(b->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
+
+    off_t  offset = b->offset;
+    size_t want   = b->want;
 
     /* A block that is all hole is zeros: no need to read it. */
     struct stat st;
@@ -556,6 +585,88 @@ static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
     return 0;
 }
 
+/* Both steps at once.  Caller holds state_lock. */
+static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
+{
+    block_src b;
+    if (block_src_find(s, d, pos, &b) != 0)
+        return -1;
+    int rc = block_src_read(&b, s->cfg.block_size, buf);
+    free(b.path);
+    return rc;
+}
+
+#define READ_POSITION_TRIES 3
+
+/*
+ * Read position pos of every drive into v[0..nd-1].  Caller holds neither
+ * state_lock nor anything ordered after it; the function takes it (shared)
+ * only to find the blocks.
+ *
+ * Between finding a block and reading it, what the position holds can
+ * change.  A change to its contents or to which file covers it (a write,
+ * truncate, unlink, or positions moving) marks the position dirty when it
+ * is made, so parity computed from the older bytes is redone at the next
+ * drain.  A rename does not: the file still covers the position, but at a
+ * new path, and a new file could be at the old one.  So the reads count
+ * only if s->path_seq has not moved by the time they are done (every file
+ * opened before then is the one that was found).  A read that fails is
+ * looked up again: if the block has moved (a rename, truncate or unlink in
+ * between), all are read again; if not, the block is unreadable.  After
+ * READ_POSITION_TRIES the blocks are read under the lock, as a last resort
+ * that cannot be raced.
+ *
+ * Returns 0, or -1 when a block that should be there cannot be read (or
+ * memory ran out).
+ */
+static int read_position(lr_state *s, uint32_t pos, void **v)
+{
+    unsigned  nd = s->drive_count;
+    uint32_t  bs = s->cfg.block_size;
+    block_src src[LR_DRIVE_MAX];
+
+    for (int tries = 0; tries < READ_POSITION_TRIES; tries++) {
+        int oom = 0;
+        pthread_rwlock_rdlock(&s->state_lock);
+        uint64_t seq = __atomic_load_n(&s->path_seq, __ATOMIC_SEQ_CST);
+        for (unsigned d = 0; d < nd; d++)
+            if (!oom && block_src_find(s, d, pos, &src[d]) != 0)
+                oom = 1;
+            else if (oom)
+                memset(&src[d], 0, sizeof(src[d]));
+        pthread_rwlock_unlock(&s->state_lock);
+
+        unsigned bad = nd;
+        for (unsigned d = 0; d < nd && !oom && bad == nd; d++)
+            if (block_src_read(&src[d], bs, v[d]) != 0)
+                bad = d;
+        int moved = __atomic_load_n(&s->path_seq, __ATOMIC_SEQ_CST) != seq;
+
+        int again = moved;
+        if (!oom && !moved && bad < nd) {
+            block_src now;
+            pthread_rwlock_rdlock(&s->state_lock);
+            int found = block_src_find(s, bad, pos, &now) == 0;
+            pthread_rwlock_unlock(&s->state_lock);
+            again = found && !block_src_same(&src[bad], &now);
+            free(now.path);
+        }
+        for (unsigned d = 0; d < nd; d++)
+            free(src[d].path);
+        if (oom)
+            return -1;
+        if (!again)
+            return bad < nd ? -1 : 0;
+    }
+
+    int rc = 0;
+    pthread_rwlock_rdlock(&s->state_lock);
+    for (unsigned d = 0; d < nd && rc == 0; d++)
+        rc = read_data_block(s, d, pos, v[d]);
+    pthread_rwlock_unlock(&s->state_lock);
+    return rc;
+}
+
 /* ------------------------------------------------------------------ */
 /* Parity update                                                        */
 /* ------------------------------------------------------------------ */
@@ -563,7 +674,6 @@ static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
 int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
                            uint32_t *failed_levels)
 {
-    unsigned d;
     unsigned nd         = s->drive_count;
     unsigned np         = s->parity ? s->parity->levels : 0;
     uint32_t block_size = s->cfg.block_size;
@@ -577,10 +687,8 @@ int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
     /* Fill data slots scratch_v[0..nd-1].  If any block is unreadable the
      * stored parity is left alone: it is the only description of that block
      * there is, and the caller keeps the position marked stale. */
-    for (d = 0; d < nd; d++) {
-        if (read_data_block(s, d, pos, scratch_v[d]) != 0)
-            return -1;
-    }
+    if (read_position(s, pos, scratch_v) != 0)
+        return -1;
 
     /* Compute parity into scratch_v[nd..nd+np-1] */
     ec_encode_data((int)block_size, (int)nd, (int)np,
@@ -807,15 +915,8 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
          * parity back over it with nothing left to say the position is
          * stale. */
         pthread_rwlock_wrlock(&s->parity_lock);
-        pthread_rwlock_rdlock(&s->state_lock);
 
-        int read_err = 0;
-        for (unsigned d = 0; d < nd && !read_err; d++) {
-            if (read_data_block(s, d, pos, v[d]) != 0)
-                read_err = 1;
-        }
-
-        pthread_rwlock_unlock(&s->state_lock);
+        int read_err = read_position(s, pos, v) != 0;
 
         result->positions_checked++;
 

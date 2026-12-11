@@ -276,11 +276,12 @@ rebuilding the array from scratch.
 fusermount3 -u /srv/array
 
 # Verify parity (read-only, reports mismatches in the log: stderr, or
-# syslog for a background mount; see "Messages" below)
-kill -USR1 $(pidof liveraid)
+# syslog for a background mount; see "Messages" below).  Signal this array's
+# process: `pidof liveraid` would signal every array on the machine.
+kill -USR1 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 
-# Repair parity (rewrite any mismatched blocks — use after a crash)
-kill -USR2 $(pidof liveraid)
+# Repair parity (rewrite any mismatched blocks — use after a machine crash)
+kill -USR2 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 
 # Rebuild a replaced drive from parity.
 # Automatically runs live (via socket) if mounted, offline otherwise.
@@ -319,8 +320,11 @@ status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- 
 | `absent` | drives treated as missing |
 | `parity_full` | 1 while a parity volume is out of space (files cannot grow) |
 
-The socket serves one command at a time, so `status` is answered once a
-running `rebuild`, `scrub` or `import` on the socket has finished.
+The socket serves up to four connections at once, one command each. One
+long command (`rebuild`, `scrub` or `import`) runs at a time: another one
+asked for meanwhile is answered `error busy: a rebuild of drive 1 is
+running` (or whichever is running), and `liveraid rebuild` exits 1 on it.
+`status` is always answered.
 
 ### Messages
 
@@ -506,8 +510,19 @@ the drive are skipped with `skip PATH present` (see below). Both are counted
 in the `skipped=N` summary. Busy files can be rebuilt in a subsequent run once
 they are closed.
 
-Exit status is 0 if no files failed, 1 if any failed or the run was cut short
-(the filesystem was unmounted, or the connection was lost).
+The files go to the directory the running process has for the drive. The
+client sends the directory its own config names, and if that differs (a
+replacement disk mounted somewhere else and the `data` line edited, say) the
+rebuild is refused: unmount, mount with the new config, then rebuild. A
+changed `data` line takes effect only at the next mount.
+
+Interrupting the client (Ctrl-C) stops the rebuild at the block it is on:
+files finished so far stay, the one in progress is discarded, and the next
+run carries on from there (the finished files are present and skipped).
+
+Exit status is 0 if no files failed, 1 if any failed, the run was refused
+(another long command was running, or the drive's directory differs), or it
+was cut short (the filesystem was unmounted, or the connection was lost).
 
 ### Offline rebuild (filesystem unmounted)
 
@@ -702,13 +717,21 @@ review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
   are parity levels *in use*. A level that is being written in full (new,
   replaced, back after being away, or after the drive order changed) does not
   count until that is done, and the pass starts over at each mount.
-- A drive that hangs (rather than fails) can hold up `fsync`, and at unmount
-  the final parity drain. The content file and bitmap are saved before that
-  drain, so killing the process then loses no metadata.
+- A drive that hangs (rather than fails) holds up the parity drain, so
+  `fsync` and the final drain at unmount wait for it. Lookups, listings and
+  writes elsewhere go on while the drain waits, but an operation that changes
+  a file or directory on the hung drive (or creates, renames or truncates
+  one there) waits too, and while it does, everything else that needs the
+  file table does as well. The content file and bitmap are saved before the
+  final drain, so killing the process then loses no metadata.
 
 **Filesystem**
 - No hard links. FIFOs, sockets and device nodes cannot be created either
   (`mknod` is not implemented).
+- A path, joined to a drive's directory, must fit in 4095 bytes on every
+  drive: creates and renames past that fail with `ENAMETOOLONG`. A drive
+  moved to a longer directory so that some of its files no longer fit is
+  refused at mount.
 - For a directory that was created with `mkdir` through the mount, or has had
   its mode, owner or time changed, liveraid stores mode, owner and mtime; the
   stored mtime moves when entries are created, removed or renamed in it

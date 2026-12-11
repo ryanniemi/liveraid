@@ -62,12 +62,15 @@ int  metadata_write(lr_state *s, const char *buf, size_t len);
 #define LR_REC_DRIVE 2   /* names a drive that is not in the config */
 #define LR_REC_LONG  3   /* a path longer than PATH_MAX */
 #define LR_REC_NOMEM 4
+#define LR_REC_REAL  5   /* a file whose path on its drive (drive directory
+                            and vpath) would be longer than PATH_MAX */
 
 /*
  * Parse the fields of one record: the text after "file|", "dir|" or
  * "symlink|", up to but not including the newline.  The text is modified.
  * Returns a new record that is in no table yet, or NULL with *err set.
- * For LR_REC_DRIVE, drive_name_out (64 bytes, may be NULL) gets the name.
+ * For LR_REC_DRIVE and LR_REC_REAL, drive_name_out (64 bytes, may be NULL)
+ * gets the drive's name.
  */
 lr_file    *metadata_parse_file(lr_state *s, char *fields, int *err,
                                 char *drive_name_out);

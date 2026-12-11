@@ -76,8 +76,10 @@ static void spit(const char *path, const char *buf, size_t len)
 static lr_file *mkfile(const char *vpath, uint32_t pos, uint32_t blocks)
 {
     lr_file *f = calloc(1, sizeof(lr_file));
-    snprintf(f->vpath,     PATH_MAX, "%s", vpath);
-    snprintf(f->real_path, PATH_MAX, "/tmp%s", vpath);
+    char real[PATH_MAX + 8];
+    snprintf(real, sizeof(real), "/tmp%s", vpath);
+    f->vpath     = strdup(vpath);
+    f->real_path = strdup(real);
     f->size             = (int64_t)blocks * 65536;
     f->parity_pos_start = pos;
     f->block_count      = blocks;
@@ -109,8 +111,8 @@ static void test_roundtrip_file(void)
     {
         lr_state s; state_init(&s, &cfg);
         lr_file *f = calloc(1, sizeof(lr_file));
-        snprintf(f->vpath,     PATH_MAX, "/foo.mkv");
-        snprintf(f->real_path, PATH_MAX, "/tmp/foo.mkv");
+        f->vpath     = strdup("/foo.mkv");
+        f->real_path = strdup("/tmp/foo.mkv");
         f->drive_idx        = 0;
         f->size             = 65536;
         f->parity_pos_start = 0;
@@ -155,8 +157,7 @@ static void test_roundtrip_dir(void)
     /* --- save --- */
     {
         lr_state s; state_init(&s, &cfg);
-        lr_dir *d = calloc(1, sizeof(lr_dir));
-        snprintf(d->vpath, PATH_MAX, "/movies");
+        lr_dir *d = lr_dir_new("/movies");
         d->mode       = S_IFDIR | 0755;
         d->uid        = 500;
         d->gid        = 501;
@@ -246,9 +247,7 @@ static void test_roundtrip_symlink(void)
     /* --- save --- */
     {
         lr_state s; state_init(&s, &cfg);
-        lr_symlink *sl = calloc(1, sizeof(lr_symlink));
-        snprintf(sl->vpath,  PATH_MAX, "/link.txt");
-        snprintf(sl->target, PATH_MAX, "/real.txt");
+        lr_symlink *sl = lr_symlink_new("/link.txt", "/real.txt");
         sl->mtime_sec  = 1700000000;
         sl->mtime_nsec = 999999999;
         sl->uid        = 42;
@@ -294,22 +293,21 @@ static void test_roundtrip_special_names(void)
         lr_state s; state_init(&s, &cfg);
         for (int i = 0; i < n; i++) {
             lr_file *f = calloc(1, sizeof(lr_file));
-            snprintf(f->vpath,     PATH_MAX, "%s", names[i]);
-            snprintf(f->real_path, PATH_MAX, "/tmp%s", names[i]);
+            char real[PATH_MAX + 8];
+            snprintf(real, sizeof(real), "/tmp%s", names[i]);
+            f->vpath     = strdup(names[i]);
+            f->real_path = strdup(real);
             f->size             = 65536;
             f->parity_pos_start = (uint32_t)i;
             f->block_count      = 1;
             f->mode             = S_IFREG | 0600;
             state_insert_file(&s, f);
         }
-        lr_dir *d = calloc(1, sizeof(lr_dir));
-        snprintf(d->vpath, PATH_MAX, "/dir|one\ntwo");
+        lr_dir *d = lr_dir_new("/dir|one\ntwo");
         d->mode = S_IFDIR | 0750;
         state_insert_dir(&s, d);
 
-        lr_symlink *sl = calloc(1, sizeof(lr_symlink));
-        snprintf(sl->vpath,  PATH_MAX, "/l|nk");
-        snprintf(sl->target, PATH_MAX, "tar|get\\x\ny");
+        lr_symlink *sl = lr_symlink_new("/l|nk", "tar|get\\x\ny");
         sl->uid = 7;
         state_insert_symlink(&s, sl);
 
@@ -376,9 +374,7 @@ static void test_long_symlink_record(void)
 
     {
         lr_state s; state_init(&s, &cfg);
-        lr_symlink *sl = calloc(1, sizeof(lr_symlink));
-        memcpy(sl->vpath,  vpath,  PATH_MAX);
-        memcpy(sl->target, target, PATH_MAX);
+        lr_symlink *sl = lr_symlink_new(vpath, target);
         sl->gid = 9;
         state_insert_symlink(&s, sl);
         ASSERT_INT_EQ(metadata_save(&s), 0);
@@ -614,6 +610,40 @@ static void test_unknown_drive_refused(void)
     cleanup();
 }
 
+/* A file whose path in its drive's directory would not fit in PATH_MAX
+ * cannot be reached there (a cut-short path names another file): the mount
+ * is refused.  One that just fits loads. */
+static void test_unreachable_real_path_refused(void)
+{
+    cleanup();
+    lr_config cfg; make_config(&cfg);           /* drive d0 at "/tmp/" */
+    char *body = malloc(2 * PATH_MAX);
+    for (int fits = 0; fits <= 1; fits++) {
+        /* "/tmp/" + name: PATH_MAX bytes with its NUL, or one fewer */
+        size_t name_len = PATH_MAX - 5 - (fits ? 1 : 0);
+        char  *name = malloc(name_len + 1);
+        memset(name, 'n', name_len);
+        name[name_len] = '\0';
+        snprintf(body, 2 * PATH_MAX,
+                 "# blocksize: 65536\nfile|d0|/%s|65536|0|1|1|0|100644|0|0\n",
+                 name);
+        write_content(CONTENT_PATH, body);
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), fits ? 0 : -1);
+        if (fits) {
+            char *vpath = malloc(name_len + 2);
+            vpath[0] = '/';
+            memcpy(vpath + 1, name, name_len + 1);
+            ASSERT(state_find_file(&s, vpath) != NULL);
+            free(vpath);
+        }
+        state_done(&s);
+        free(name);
+    }
+    free(body);
+    cleanup();
+}
+
 /* A drive's place among the data lines fixes its weight in parity: the
  * loader notices when a drive that holds data has moved. */
 static void test_drive_order_change_detected(void)
@@ -790,6 +820,7 @@ int main(void)
     RUN(test_save_failure_reported);
     RUN(test_blocksize_mismatch_refused);
     RUN(test_unknown_drive_refused);
+    RUN(test_unreachable_real_path_refused);
     RUN(test_drive_order_change_detected);
     RUN(test_parity_levels_persisted);
     RUN(test_empty_file_start_ignored);

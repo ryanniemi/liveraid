@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -27,7 +28,7 @@
  * MSG_NOSIGNAL: a client that disconnects must not raise SIGPIPE, whose
  * default action would kill the daemon with nothing saved.
  *------------------------------------------------------------------*/
-static int ctrl_send(lr_ctrl *c, int conn, const char *fmt, ...)
+static int ctrl_send(lr_ctrl_conn *k, const char *fmt, ...)
 {
     char buf[4096];
     va_list ap;
@@ -41,15 +42,15 @@ static int ctrl_send(lr_ctrl *c, int conn, const char *fmt, ...)
         n = (int)sizeof(buf) - 1;
         buf[n - 1] = '\n';
     }
-    if (c->conn_dead)
+    if (k->dead)
         return -1;
 
     for (int done = 0; done < n; ) {
-        ssize_t w = send(conn, buf + done, (size_t)(n - done), MSG_NOSIGNAL);
+        ssize_t w = send(k->fd, buf + done, (size_t)(n - done), MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR)
                 continue;
-            c->conn_dead = 1;
+            k->dead = 1;
             return -1;
         }
         done += (int)w;
@@ -57,10 +58,58 @@ static int ctrl_send(lr_ctrl *c, int conn, const char *fmt, ...)
     return 0;
 }
 
-/* Should the command in progress give up? */
-static int ctrl_cancelled(const lr_ctrl *c)
+/* Should the command in progress give up?  Yes at unmount, and when its
+ * client has gone: a failed reply says so, and so does the socket being
+ * hung up (POLLHUP: closed for good, not just shut for writing, which a
+ * client may do once it has sent its command). */
+static int ctrl_cancelled(lr_ctrl_conn *k)
 {
-    return c->stop || c->conn_dead;
+    if (k->ctrl->stop || k->dead)
+        return 1;
+    struct pollfd pfd = { .fd = k->fd, .events = 0, .revents = 0 };
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR)))
+        k->dead = 1;
+    return k->dead;
+}
+
+/* Take the server's one slot for a long command (what: "a scrub", ...).
+ * Refuses, with "error busy: ...", while another connection holds it. */
+static int ctrl_claim(lr_ctrl_conn *k, const char *what)
+{
+    lr_ctrl *c = k->ctrl;
+    char cur[sizeof(c->busy)];
+    pthread_mutex_lock(&c->conn_lock);
+    int taken = c->busy[0] != '\0';
+    if (taken)
+        memcpy(cur, c->busy, sizeof(cur));
+    else
+        snprintf(c->busy, sizeof(c->busy), "%s", what);
+    pthread_mutex_unlock(&c->conn_lock);
+    if (taken) {
+        ctrl_send(k, "error busy: %s is running\n", cur);
+        return -1;
+    }
+    return 0;
+}
+
+static void ctrl_release(lr_ctrl *c)
+{
+    pthread_mutex_lock(&c->conn_lock);
+    c->busy[0] = '\0';
+    pthread_mutex_unlock(&c->conn_lock);
+}
+
+/* Are a and b the same directory?  The same path but for trailing slashes,
+ * or two paths that resolve to the same place. */
+static int same_dir(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    while (la > 1 && a[la - 1] == '/') la--;
+    while (lb > 1 && b[lb - 1] == '/') lb--;
+    if (la == lb && memcmp(a, b, la) == 0)
+        return 1;
+    char ra[PATH_MAX], rb[PATH_MAX];
+    return realpath(a, ra) && realpath(b, rb) && strcmp(ra, rb) == 0;
 }
 
 /*--------------------------------------------------------------------
@@ -79,11 +128,11 @@ static int ctrl_cancelled(const lr_ctrl *c)
  *   2   — gave up: the client went away or the filesystem is unmounting
  *  -1   — rebuild failed (error sent to conn)
  *------------------------------------------------------------------*/
-static int live_rebuild_one_file(lr_ctrl *c, int conn,
+static int live_rebuild_one_file(lr_ctrl_conn *k,
                                   unsigned drive_idx, const char *vpath,
                                   int overwrite)
 {
-    lr_state *s = c->state;
+    lr_state *s = k->ctrl->state;
     uint32_t bs = s->cfg.block_size;
 
     /* --- Snapshot metadata under rdlock; check open_count --- */
@@ -95,7 +144,7 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     }
     if (f->open_count > 0) {
         pthread_rwlock_unlock(&s->state_lock);
-        ctrl_send(c, conn, "skip %s busy\n", vpath);
+        ctrl_send(k, "skip %s busy\n", vpath);
         return 1;
     }
 
@@ -115,13 +164,13 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     /* A file that is there is left alone unless asked otherwise. */
     struct stat st;
     if (!overwrite && lstat(real_path, &st) == 0) {
-        ctrl_send(c, conn, "skip %s present\n", vpath);
+        ctrl_send(k, "skip %s present\n", vpath);
         return 1;
     }
 
     /* --- Create parent dirs --- */
     if (drive_mkdirs(s, drive_idx, real_path) != 0) {
-        ctrl_send(c, conn, "fail %s cannot create its directory: %s\n",
+        ctrl_send(k, "fail %s cannot create its directory: %s\n",
                   vpath, strerror(errno));
         return -1;
     }
@@ -133,7 +182,7 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     char tmp_path[PATH_MAX + 32];
     int fd = drive_open_temp(real_path, tmp_path, sizeof(tmp_path));
     if (fd < 0) {
-        ctrl_send(c, conn, "fail %s cannot create: %s\n", vpath, strerror(errno));
+        ctrl_send(k, "fail %s cannot create: %s\n", vpath, strerror(errno));
         return -1;
     }
     fchmod(fd, ((mode & 07777) ? (mode & 07777) : 0644) | 0600);
@@ -142,7 +191,7 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     if (!block_buf) {
         close(fd);
         unlink(tmp_path);
-        ctrl_send(c, conn, "fail %s out of memory\n", vpath);
+        ctrl_send(k, "fail %s out of memory\n", vpath);
         return -1;
     }
 
@@ -152,7 +201,7 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     for (uint32_t blk = 0; blk < block_count; blk++) {
         uint32_t pos = pos_start + blk;
 
-        if (ctrl_cancelled(c)) {
+        if (ctrl_cancelled(k)) {
             gave_up = 1;
             ok = 0;
             break;
@@ -167,7 +216,7 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
         pthread_rwlock_unlock(&s->write_lock);
 
         if (rc != 0) {
-            ctrl_send(c, conn, rc == LR_RECOVER_STALE
+            ctrl_send(k, rc == LR_RECOVER_STALE
                                 ? "fail %s parity not current at block %u\n"
                                 : "fail %s parity error at block %u\n",
                       vpath, blk);
@@ -184,7 +233,7 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
 
         ssize_t n = pwrite(fd, block_buf, write_len, (off_t)blk * bs);
         if (n != (ssize_t)write_len) {
-            ctrl_send(c, conn, "fail %s write error at block %u: %s\n",
+            ctrl_send(k, "fail %s write error at block %u: %s\n",
                       vpath, blk, strerror(errno));
             ok = 0;
             break;
@@ -196,11 +245,11 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
     /* The data must be on disk before the file takes the place of whatever
      * is there now. */
     if (ok && fsync(fd) != 0) {
-        ctrl_send(c, conn, "fail %s fsync: %s\n", vpath, strerror(errno));
+        ctrl_send(k, "fail %s fsync: %s\n", vpath, strerror(errno));
         ok = 0;
     }
     if (close(fd) != 0 && ok) {
-        ctrl_send(c, conn, "fail %s close: %s\n", vpath, strerror(errno));
+        ctrl_send(k, "fail %s close: %s\n", vpath, strerror(errno));
         ok = 0;
     }
 
@@ -241,34 +290,62 @@ static int live_rebuild_one_file(lr_ctrl *c, int conn,
 
     if (!same) {
         unlink(tmp_path);
-        ctrl_send(c, conn, "skip %s busy\n", vpath);
+        ctrl_send(k, "skip %s busy\n", vpath);
         return 1;
     }
     if (rename_errno) {
-        ctrl_send(c, conn, "fail %s cannot rename into place: %s\n",
+        ctrl_send(k, "fail %s cannot rename into place: %s\n",
                   vpath, strerror(rename_errno));
         unlink(tmp_path);
         return -1;
     }
 
-    ctrl_send(c, conn, "ok %s\n", vpath);
+    ctrl_send(k, "ok %s\n", vpath);
     return 0;
+}
+
+static void free_paths(char **v, unsigned n)
+{
+    for (unsigned i = 0; v && i < n; i++)
+        free(v[i]);
+    free(v);
 }
 
 /*--------------------------------------------------------------------
  * Rebuild all files on drive_name; stream progress to conn.
  *------------------------------------------------------------------*/
-static void live_do_rebuild(lr_ctrl *c, int conn, const char *args,
-                            int overwrite)
+static void live_do_rebuild(lr_ctrl_conn *k, const char *args, int overwrite)
 {
+    lr_ctrl  *c = k->ctrl;
     lr_state *s = c->state;
 
-    /* "DRIVE" or "DRIVE init" (drive names hold no spaces) */
-    char drive_name[64] = "", extra[16] = "";
-    int  nargs = sscanf(args, "%63s %15s", drive_name, extra);
-    int  force_init = nargs == 2 && strcmp(extra, "init") == 0;
-    if (nargs < 1 || (nargs == 2 && !force_init)) {
-        ctrl_send(c, conn, "error usage: rebuild DRIVE [init]\n");
+    /* "DRIVE [init] [dir=PATH]": drive names hold no spaces; PATH, the
+     * drive's directory in the client's config, is the rest of the line. */
+    char drive_name[64] = "";
+    const char *dir = NULL;
+    int  force_init = 0, bad = 0;
+    {
+        const char *p = args;
+        while (*p == ' ') p++;
+        size_t n = strcspn(p, " ");
+        if (n == 0 || n >= sizeof(drive_name))
+            bad = 1;
+        else
+            memcpy(drive_name, p, n);
+        p += n;
+        while (*p == ' ') p++;
+        if (strncmp(p, "init", 4) == 0 && (p[4] == ' ' || p[4] == '\0')) {
+            force_init = 1;
+            p += 4;
+            while (*p == ' ') p++;
+        }
+        if (strncmp(p, "dir=", 4) == 0 && p[4])
+            dir = p + 4;
+        else if (*p)
+            bad = 1;
+    }
+    if (bad) {
+        ctrl_send(k, "error usage: rebuild DRIVE [init] [dir=PATH]\n");
         return;
     }
 
@@ -283,7 +360,19 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *args,
     }
     if (drive_idx == (unsigned)-1) {
         pthread_rwlock_unlock(&s->state_lock);
-        ctrl_send(c, conn, "error drive '%s' not found\n", drive_name);
+        ctrl_send(k, "error drive '%s' not found\n", drive_name);
+        return;
+    }
+    /* The files go where this process has the drive, whatever the client's
+     * config says: a drive moved in the config is not moved here until the
+     * array is mounted again. */
+    if (dir && !same_dir(dir, s->drives[drive_idx].dir)) {
+        char here[PATH_MAX];
+        snprintf(here, sizeof(here), "%s", s->drives[drive_idx].dir);
+        pthread_rwlock_unlock(&s->state_lock);
+        ctrl_send(k, "error drive '%s' is at %s in the mounted array, not at "
+                     "%s as the config says: unmount, mount with the new "
+                     "config, then rebuild\n", drive_name, here, dir);
         return;
     }
 
@@ -297,31 +386,45 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *args,
         node = node->next;
     }
 
-    char (*vpaths)[PATH_MAX] = NULL;
+    /* Each path at its own length: a drive of a million files must not
+     * need gigabytes here. */
+    char **vpaths = NULL;
+    int    oom = 0;
     if (total > 0) {
-        vpaths = malloc((size_t)total * PATH_MAX);
-        if (!vpaths) {
-            pthread_rwlock_unlock(&s->state_lock);
-            ctrl_send(c, conn, "error out of memory\n");
-            return;
-        }
+        vpaths = calloc(total, sizeof(*vpaths));
         unsigned idx = 0;
         node = lr_list_head(&s->file_list);
-        while (node && idx < total) {
+        while (vpaths && node && idx < total) {
             lr_file *f = (lr_file *)node->data;
-            if (f->drive_idx == drive_idx)
-                snprintf(vpaths[idx++], PATH_MAX, "%s", f->vpath);
+            if (f->drive_idx == drive_idx && !(vpaths[idx++] = strdup(f->vpath))) {
+                oom = 1;
+                break;
+            }
             node = node->next;
         }
+        oom |= !vpaths;
         total = idx;
     }
     pthread_rwlock_unlock(&s->state_lock);
+    if (oom) {
+        free_paths(vpaths, total);
+        ctrl_send(k, "error out of memory\n");
+        return;
+    }
+
+    char what[96];
+    snprintf(what, sizeof(what), "a rebuild of drive %s", drive_name);
+    if (ctrl_claim(k, what) != 0) {
+        free_paths(vpaths, total);
+        return;
+    }
 
     /* Is the disk at the drive's directory this drive's (or a new one)? */
     char why[256];
     if (drive_prepare_rebuild(s, drive_idx, force_init, why) != 0) {
-        free(vpaths);
-        ctrl_send(c, conn, "error refusing to write to drive '%s': %s\n",
+        free_paths(vpaths, total);
+        ctrl_release(c);
+        ctrl_send(k, "error refusing to write to drive '%s': %s\n",
                   drive_name, why);
         return;
     }
@@ -334,18 +437,17 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *args,
     /* Directories whose only copy was on this drive. */
     drive_restore_dirs(s, drive_idx);
 
-    ctrl_send(c, conn, "progress 0 %u (starting)\n", total);
+    ctrl_send(k, "progress 0 %u (starting)\n", total);
 
     unsigned rebuilt = 0, failed = 0, skipped = 0;
     int stopped = 0;
     for (unsigned i = 0; i < total; i++) {
-        if (ctrl_cancelled(c)) {
+        if (ctrl_cancelled(k)) {
             stopped = 1;
             break;
         }
-        ctrl_send(c, conn, "progress %u %u %s\n", i + 1, total, vpaths[i]);
-        int rc = live_rebuild_one_file(c, conn, drive_idx, vpaths[i],
-                                       overwrite);
+        ctrl_send(k, "progress %u %u %s\n", i + 1, total, vpaths[i]);
+        int rc = live_rebuild_one_file(k, drive_idx, vpaths[i], overwrite);
         if (rc == 0)
             rebuilt++;
         else if (rc == 2) {
@@ -357,13 +459,14 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *args,
             failed++;
     }
 
-    free(vpaths);
+    free_paths(vpaths, total);
 
     if (stopped) {
         /* No "done" line: the client must not take a partial run for a
-         * complete one. */
-        ctrl_send(c, conn, "error rebuild stopped after %u of %u files: "
-                           "the filesystem is unmounting\n",
+         * complete one.  (A client that went away hears nothing.) */
+        ctrl_release(c);
+        ctrl_send(k, "error rebuild stopped after %u of %u files: "
+                     "the filesystem is unmounting\n",
                   rebuilt + failed + skipped, total);
         return;
     }
@@ -375,7 +478,8 @@ static void live_do_rebuild(lr_ctrl *c, int conn, const char *args,
     if (s->journal)
         journal_retry_stale(s->journal);
 
-    ctrl_send(c, conn, "done %u %u skipped=%u\n", rebuilt, failed, skipped);
+    ctrl_release(c);
+    ctrl_send(k, "done %u %u skipped=%u\n", rebuilt, failed, skipped);
 }
 
 /*--------------------------------------------------------------------
@@ -413,9 +517,9 @@ static const char *mask_list(uint32_t mask, char *buf, size_t sz)
  *   absent      drives treated as missing
  *   parity_full a parity volume ran out of space: files cannot grow
  */
-static void live_do_status(lr_ctrl *c, int conn)
+static void live_do_status(lr_ctrl_conn *k)
 {
-    lr_state *s = c->state;
+    lr_state *s = k->ctrl->state;
     lr_journal_status js;
     memset(&js, 0, sizeof(js));
     if (s->journal)
@@ -450,7 +554,7 @@ static void live_do_status(lr_ctrl *c, int conn)
     if (n == 0)
         snprintf(absent, sizeof(absent), "-");
 
-    ctrl_send(c, conn,
+    ctrl_send(k,
               "status levels=%u valid=%s parked=%s resync=%s dirty=%u "
               "stale=%u retry_in=%u absent=%s parity_full=%d\n",
               s->parity ? s->parity->levels : 0, vbuf, pbuf, rbuf,
@@ -459,18 +563,23 @@ static void live_do_status(lr_ctrl *c, int conn)
                                           __ATOMIC_RELAXED) : 0);
 }
 
-static void live_do_scrub(lr_ctrl *c, int conn, int repair)
+static void live_do_scrub(lr_ctrl_conn *k, int repair)
 {
+    lr_ctrl  *c = k->ctrl;
     lr_state *s = c->state;
 
     if (!s->parity || s->parity->levels == 0) {
-        ctrl_send(c, conn, "error no parity configured\n");
+        ctrl_send(k, "error no parity configured\n");
         return;
     }
+    if (ctrl_claim(k, repair ? "a repair" : "a scrub") != 0)
+        return;
 
-    /* One at a time: two passes would repair over each other. */
+    /* One at a time, with one started by signal too: two passes would
+     * repair over each other. */
     if (s->journal && journal_scrub_begin(s->journal) != 0) {
-        ctrl_send(c, conn, "error a scrub is already running\n");
+        ctrl_release(c);
+        ctrl_send(k, "error a scrub is already running\n");
         return;
     }
 
@@ -479,26 +588,27 @@ static void live_do_scrub(lr_ctrl *c, int conn, int repair)
 
     if (s->journal)
         journal_scrub_end(s->journal);
+    ctrl_release(c);
 
     if (rc < 0) {
-        ctrl_send(c, conn, "error out of memory\n");
+        ctrl_send(k, "error out of memory\n");
         return;
     }
     if (rc > 0) {
-        ctrl_send(c, conn, "error scrub stopped after %u positions: the "
+        ctrl_send(k, "error scrub stopped after %u positions: the "
                            "filesystem is unmounting\n",
                   result.positions_checked);
         return;
     }
 
     if (repair)
-        ctrl_send(c, conn, "done %u %u fixed=%u errors=%u\n",
+        ctrl_send(k, "done %u %u fixed=%u errors=%u\n",
                   result.positions_checked,
                   result.parity_mismatches,
                   result.parity_fixed,
                   result.read_errors);
     else
-        ctrl_send(c, conn, "done %u %u errors=%u\n",
+        ctrl_send(k, "done %u %u errors=%u\n",
                   result.positions_checked,
                   result.parity_mismatches,
                   result.read_errors);
@@ -508,15 +618,16 @@ static void live_do_scrub(lr_ctrl *c, int conn, int repair)
  * Adopt files on the drives that the content file does not know, under
  * the directory `subtree` ("" or "/" for everything).
  *------------------------------------------------------------------*/
-static void live_do_import(lr_ctrl *c, int conn, const char *subtree)
+static void live_do_import(lr_ctrl_conn *k, const char *subtree)
 {
+    lr_ctrl  *c = k->ctrl;
     lr_state *s = c->state;
     char dir[PATH_MAX];
     if (!subtree[0])
         subtree = "/";
     if (subtree[0] != '/' || strstr(subtree, "/../") || strstr(subtree, "/./") ||
         (strlen(subtree) >= 3 && strcmp(subtree + strlen(subtree) - 3, "/..") == 0)) {
-        ctrl_send(c, conn, "error the directory must be an absolute path in "
+        ctrl_send(k, "error the directory must be an absolute path in "
                            "the array\n");
         return;
     }
@@ -525,36 +636,40 @@ static void live_do_import(lr_ctrl *c, int conn, const char *subtree)
     while (n > 1 && dir[n - 1] == '/')
         dir[--n] = '\0';
 
+    if (ctrl_claim(k, "an import") != 0)
+        return;
     uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
     lr_import_result r;
-    if (import_untracked(s, all, dir, 1, &r) != 0) {
-        ctrl_send(c, conn, "error out of memory after adopting %u file(s)\n",
+    int rc = import_untracked(s, all, dir, 1, &r);
+    ctrl_release(c);
+    if (rc != 0) {
+        ctrl_send(k, "error out of memory after adopting %u file(s)\n",
                   r.files);
         return;
     }
-    ctrl_send(c, conn, "done %u %u skipped=%u\n", r.files, r.symlinks,
+    ctrl_send(k, "done %u %u skipped=%u\n", r.files, r.symlinks,
               r.skipped);
 }
 
 /*--------------------------------------------------------------------
  * Handle one connection: read command line, dispatch.
  *------------------------------------------------------------------*/
-static void handle_connection(lr_ctrl *c, int conn)
+static void handle_connection(lr_ctrl_conn *k)
 {
-    char line[512];
+    char line[PATH_MAX + 128];
     int  len = 0;
 
-    /* One connection is served at a time, so a client that connects and
-     * then says nothing, or stops reading its replies, must not be able to
-     * hold the server: give it a few seconds for either. */
+    /* Only a few connections are served at a time, so a client that
+     * connects and then says nothing, or stops reading its replies, must
+     * not be able to hold one: give it a few seconds for either. */
     struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-    setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(k->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     tv.tv_sec = 30;
-    setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(k->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     /* Read one line (up to newline or buffer full) */
     while (len < (int)sizeof(line) - 1) {
-        ssize_t n = read(conn, line + len, 1);
+        ssize_t n = read(k->fd, line + len, 1);
         if (n <= 0)
             break;
         if (line[len] == '\n') {
@@ -570,21 +685,47 @@ static void handle_connection(lr_ctrl *c, int conn)
         line[--len] = '\0';
 
     if (strncmp(line, "rebuild ", 8) == 0)
-        live_do_rebuild(c, conn, line + 8, 0);
+        live_do_rebuild(k, line + 8, 0);
     else if (strncmp(line, "rebuild-overwrite ", 18) == 0)
-        live_do_rebuild(c, conn, line + 18, 1);
+        live_do_rebuild(k, line + 18, 1);
     else if (strcmp(line, "scrub repair") == 0)
-        live_do_scrub(c, conn, 1);
+        live_do_scrub(k, 1);
     else if (strcmp(line, "scrub") == 0)
-        live_do_scrub(c, conn, 0);
+        live_do_scrub(k, 0);
     else if (strcmp(line, "status") == 0)
-        live_do_status(c, conn);
+        live_do_status(k);
     else if (strcmp(line, "import") == 0)
-        live_do_import(c, conn, "/");
+        live_do_import(k, "/");
     else if (strncmp(line, "import ", 7) == 0)
-        live_do_import(c, conn, line + 7);
+        live_do_import(k, line + 7);
     else
-        ctrl_send(c, conn, "error unknown command\n");
+        ctrl_send(k, "error unknown command\n");
+}
+
+/* Thread serving one connection. */
+static void *conn_thread(void *arg)
+{
+    lr_ctrl_conn *k = (lr_ctrl_conn *)arg;
+    lr_ctrl      *c = k->ctrl;
+
+    if (!c->stop)
+        handle_connection(k);
+
+    pthread_mutex_lock(&c->conn_lock);
+    int fd = k->fd;
+    k->fd       = -1;
+    k->finished = 1;
+    pthread_mutex_unlock(&c->conn_lock);
+    close(fd);
+    return NULL;
+}
+
+/* Answer a connection that will not be served, without waiting on it. */
+static void refuse(int conn, const char *msg)
+{
+    ssize_t w = send(conn, msg, strlen(msg), MSG_NOSIGNAL | MSG_DONTWAIT);
+    (void)w;
+    close(conn);
 }
 
 /*--------------------------------------------------------------------
@@ -607,18 +748,37 @@ static void *ctrl_thread(void *arg)
             nanosleep(&pause, NULL);
             continue;
         }
-        pthread_mutex_lock(&c->conn_lock);
-        c->conn_fd   = conn;
-        c->conn_dead = 0;
-        pthread_mutex_unlock(&c->conn_lock);
 
-        if (!c->stop)
-            handle_connection(c, conn);
-
+        /* A free slot; threads that have finished are joined first.  A
+         * finished thread no longer needs the lock, so joining under it
+         * cannot wait for long. */
         pthread_mutex_lock(&c->conn_lock);
-        c->conn_fd = -1;
+        lr_ctrl_conn *k = NULL;
+        for (unsigned i = 0; i < LR_CTRL_CONNS; i++) {
+            lr_ctrl_conn *x = &c->conns[i];
+            if (x->joinable && x->finished) {
+                pthread_join(x->thread, NULL);
+                x->joinable = 0;
+            }
+            if (!x->joinable && !k)
+                k = x;
+        }
+        if (!k || c->stop) {
+            pthread_mutex_unlock(&c->conn_lock);
+            refuse(conn, "error busy: too many connections\n");
+            continue;
+        }
+        k->fd       = conn;
+        k->dead     = 0;
+        k->finished = 0;
+        if (lr_thread_create(&k->thread, conn_thread, k) != 0) {
+            k->fd = -1;
+            pthread_mutex_unlock(&c->conn_lock);
+            refuse(conn, "error out of resources\n");
+            continue;
+        }
+        k->joinable = 1;
         pthread_mutex_unlock(&c->conn_lock);
-        close(conn);
     }
     return NULL;
 }
@@ -634,8 +794,14 @@ int ctrl_open(lr_ctrl *c, struct lr_state *s)
     c->started = 0;
     c->stop    = 0;
     c->sock_fd = -1;
-    c->conn_fd = -1;
-    c->conn_dead = 0;
+    c->busy[0] = '\0';
+    for (unsigned i = 0; i < LR_CTRL_CONNS; i++) {
+        c->conns[i].ctrl     = c;
+        c->conns[i].fd       = -1;
+        c->conns[i].dead     = 0;
+        c->conns[i].joinable = 0;
+        c->conns[i].finished = 0;
+    }
     pthread_mutex_init(&c->conn_lock, NULL);
 
     if (s->cfg.content_count == 0)
@@ -694,20 +860,30 @@ void ctrl_stop(lr_ctrl *c)
 
     c->running = 0;
     c->stop    = 1;
+
+    /* accept() returns once the socket is shut down; the descriptor is
+     * closed only after the thread is gone, so it cannot meet a reused one. */
     shutdown(c->sock_fd, SHUT_RDWR);
-    close(c->sock_fd);
-    c->sock_fd = -1;
-
-    /* Cut off the client being served: a read waiting for its command
-     * returns, and replies stop blocking.  The command itself sees c->stop. */
-    pthread_mutex_lock(&c->conn_lock);
-    if (c->conn_fd >= 0)
-        shutdown(c->conn_fd, SHUT_RDWR);
-    pthread_mutex_unlock(&c->conn_lock);
-
     if (c->started) {
         pthread_join(c->thread, NULL);
         c->started = 0;
+    }
+    close(c->sock_fd);
+    c->sock_fd = -1;
+
+    /* Cut off the clients being served: a read waiting for a command
+     * returns, and replies stop blocking.  The commands see c->stop. */
+    pthread_mutex_lock(&c->conn_lock);
+    for (unsigned i = 0; i < LR_CTRL_CONNS; i++)
+        if (c->conns[i].fd >= 0)
+            shutdown(c->conns[i].fd, SHUT_RDWR);
+    pthread_mutex_unlock(&c->conn_lock);
+
+    for (unsigned i = 0; i < LR_CTRL_CONNS; i++) {
+        if (c->conns[i].joinable) {
+            pthread_join(c->conns[i].thread, NULL);
+            c->conns[i].joinable = 0;
+        }
     }
     unlink(c->sock_path);
 }
