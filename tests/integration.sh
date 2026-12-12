@@ -107,9 +107,23 @@
 #      recovers; a data write across the limit is cut short and one past it
 #      fails, parity clean; once the limit is lifted the write works, and the
 #      next mount rewrites the parked level
+#  57. Inode numbers: unique, the same from stat and readdir, kept through
+#      renames, a remount and a crash; an imported tree's directories have
+#      numbers of their own, a directory only a drive holds one from its path
+#  58. Replace by rename while others open, read and write the name: no
+#      failure but a rare ESTALE, reads see one whole version, writes land in
+#      the file the name gives (parity clean)
+#  59. Directories removed or moved while a drive is missing: what the drive
+#      held of them goes when it is back (at mount, and after a crash from
+#      the intent log), unless the path is wanted again or holds files the
+#      array does not know of
+#  60. Block checksums: a damaged block named by a scrub and restored by a
+#      repair, restored by the drain when met beside a change, a read
+#      through parity from a damaged block failing, and blocks taken as
+#      written after the machine went down until a repair
 #
 # Tests 1-9 use 4 drives + 2 parity levels + parity_threads=4.
-# Tests 10-56 use various configs as noted inline.
+# Tests 10-60 use various configs as noted inline.
 # Drives and parity are created under /tmp/lrt/ and wiped before each test.
 
 set -euo pipefail
@@ -573,7 +587,7 @@ unmount_fs
 # The content file holds the record, and the record (not the backing
 # directories, changed here behind the array's back) answers after the
 # remount.
-grep -q "^dir|/mdtest|40750|[0-9]*|[0-9]*|1717200000|0$" /tmp/lrt/content/liveraid.content \
+grep -q "^dir|/mdtest|40750|[0-9]*|[0-9]*|1717200000|0|[0-9]*$" /tmp/lrt/content/liveraid.content \
     && pass "dir metadata: record saved in the content file" \
     || fail "dir metadata" "record: $(grep '^dir|/mdtest|' /tmp/lrt/content/liveraid.content)"
 for b in /tmp/lrt/d?/mdtest; do
@@ -716,7 +730,7 @@ got_gid=$(stat -c '%g' $MNT/chown_dir)
 
 # The records hold the new group; then remount and verify persistence.
 unmount_fs
-grep -q "^file|d1|/chown_file.txt|.*|${myuid}|${alt_gid}$" /tmp/lrt/content/liveraid.content \
+grep -q "^file|d1|/chown_file.txt|.*|${myuid}|${alt_gid}|[0-9]*$" /tmp/lrt/content/liveraid.content \
     && grep -q "^dir|/chown_dir|[0-7]*|${myuid}|${alt_gid}|" /tmp/lrt/content/liveraid.content \
     && pass "chown: file and dir records saved with the new group" \
     || fail "chown records" "$(grep 'chown_' /tmp/lrt/content/liveraid.content)"
@@ -2008,13 +2022,18 @@ dd if=/dev/urandom of=$MNT/s.bin bs=65536 count=8 2>/dev/null
 flush_parity $MNT/s.bin
 pid=$(lr_pids)
 
-# Clients that send a command and hang up without reading the answer.
+# Clients that send a command and hang up without reading the answer.  With
+# every connection slot taken the daemon answers "error busy" and closes at
+# once, so a client's send can fail (EPIPE): that is not what is tested.
 python3 -c "
 import socket
 for i in range(30):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect('$CONTENT.ctrl')
-    s.sendall(b'rebuild-overwrite d1\n' if i % 2 else b'scrub\n')
+    try:
+        s.connect('$CONTENT.ctrl')
+        s.sendall(b'rebuild-overwrite d1\n' if i % 2 else b'scrub\n')
+    except OSError:
+        pass
     s.close()
 "
 sleep 0.5
@@ -2961,7 +2980,7 @@ unmount_jrn() {
 
 mount_jrn
 out=$(ctrl_cmd status)
-[ "$out" = "status levels=1 valid=1 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- hung=- busy=- scrub=0 scrub_pos=- parity_full=0" ] \
+[ "$out" = "status levels=1 valid=1 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- hung=- busy=- scrub=0 scrub_pos=- parity_full=0 checksums=on" ] \
     && pass "status: an idle array with every level in use" \
     || fail "status" "said '$out'"
 
@@ -3418,7 +3437,7 @@ grep -q "^file|[^|]*|/k4.bin|262144|[0-9]*|4|1580601600|0|100640|" /tmp/lrt/cont
     && pass "file metadata: mode and mtime saved in the record" \
     || fail "file metadata" "$(grep '/k4.bin|' /tmp/lrt/content/liveraid.content)"
 if [ -n "$k_gid" ]; then
-    grep -q "^file|[^|]*|/k2.bin|.*|100755|[0-9]*|$k_gid$" /tmp/lrt/content/liveraid.content \
+    grep -q "^file|[^|]*|/k2.bin|.*|100755|[0-9]*|$k_gid|[0-9]*$" /tmp/lrt/content/liveraid.content \
         && pass "chown: the record drops setuid as the real file does" \
         || fail "chown setuid" "$(grep '/k2.bin|' /tmp/lrt/content/liveraid.content)"
 else
@@ -3702,8 +3721,8 @@ echo "$out" | grep -qP '^done [1-9]\d* 0 errors=0$' \
     || fail "refusing drive parity" "$out"
 unmount_fs
 
-grep -qP "^dir\|/vt\|[0-9]+\|[0-9]+\|[0-9]+\|$vt_now\|[0-9]+$" /tmp/lrt/content/liveraid.content \
-    && ! grep -qP '^dir\|/vt\|.*\|107374182[23]$' /tmp/lrt/content/liveraid.content \
+grep -qP "^dir\|/vt\|[0-9]+\|[0-9]+\|[0-9]+\|$vt_now\|[0-9]+\|[0-9]+$" /tmp/lrt/content/liveraid.content \
+    && ! grep -qP '^dir\|/vt\|.*\|107374182[23]\|[0-9]+$' /tmp/lrt/content/liveraid.content \
     && pass "directories: the record keeps the resolved time" \
     || fail "directory record" "$(grep '^dir|/vt|' /tmp/lrt/content/liveraid.content); stat said $vt_now"
 
@@ -3747,7 +3766,8 @@ EOF
 $BIN -c /tmp/lrt/hang.conf -f $MNT >>/tmp/lrt/liveraid.log 2>&1 &
 sleep 1.5
 is_mounted || { echo "ERROR: mount failed"; tail -5 /tmp/lrt/liveraid.log; exit 1; }
-mkdir $MNT/hd $MNT/hd/empty
+mkdir $MNT/hd $MNT/hd/empty $MNT/hd/rmd
+mkdir -p $IN/mnt/drv/hd/rmd             # on d2 too, whichever drive it went to
 for i in 1 2 3 4 5 6; do
     dd if=/dev/urandom of=$MNT/hd/h$i bs=65536 count=2 2>/dev/null
 done
@@ -3816,7 +3836,7 @@ done
 echo "  times:$times"
 under "$(slowest)" 4 && [ "$ok" = 1 ] \
     && [ "$(cat /tmp/lrt/hd.sum)" = "$want_sum" ] \
-    && [ "$(ls $MNT/hd | wc -l)" = "10" ] && [ "$(cat $MNT/hd/c2)" = "n2" ] \
+    && [ "$(ls $MNT/hd | wc -l)" = "11" ] && [ "$(cat $MNT/hd/c2)" = "n2" ] \
     && [ ! -s /tmp/lrt/hd.ls ] \
     && pass "FUSE drive stopped: stat, read, listing, statfs, fsync of a directory, xattrs and create each wait drive_timeout at most" \
     || fail "stopped drive" "times:$times; sum $(cat /tmp/lrt/hd.sum) want $want_sum; $(ls $MNT/hd | tr '\n' ' ')"
@@ -3838,6 +3858,7 @@ timed create sh -c "echo new > $MNT/hd/n1"
 timed fsync  flush_parity $MNT/hd/n1
 timed fsyncd hd_fsyncdir $MNT/hd
 timed xattr  hd_xattr $MNT/hd/$on_d2
+timed rmdir  rmdir $MNT/hd/rmd
 hd_status=$(ctrl_cmd status)
 echo "  times:$first |$times"
 under "$(slowest)" 1 && [ "$(cat /tmp/lrt/hd.sum)" = "$want_sum" ] \
@@ -3850,6 +3871,12 @@ hd_resume && [ "$(md5sum < $MNT/hd/$on_d2)" = "$want_sum" ] \
     && grep -q "drive 'd2' answers again and is used again" /tmp/lrt/liveraid.log \
     && pass "FUSE drive resumed: taken back once the call it hung on finishes" \
     || fail "resumed drive" "$(ctrl_cmd status)"
+# The directory removed while it was hung goes from it too, rather than
+# coming back with it.
+for _ in $(seq 1 100); do [ -e $IN/mnt/drv/hd/rmd ] || break; sleep 0.2; done
+[ ! -e $IN/mnt/drv/hd/rmd ] && [ ! -e $MNT/hd/rmd ] \
+    && pass "FUSE drive resumed: a directory removed while it was hung is removed from it" \
+    || fail "directory removed while hung" "$(ls -d $IN/mnt/drv/hd/rmd $MNT/hd/rmd 2>&1 | tr '\n' ' ')"
 
 # It dies: every call fails at once (ENOTCONN), then its mountpoint is empty.
 kill -9 $inner_pid
@@ -4087,6 +4114,374 @@ fsz_scrub=$(ctrl_cmd scrub)
 unmount_fs
 inner_stop
 rm -rf $IN
+
+# ===================================================================
+echo ""
+echo "=== Inode numbers: kept through renames, a remount and a crash ==="
+wipe_data
+mount_fs
+mkdir -p $MNT/in/a/b
+for i in 1 2 3 4 5 6; do echo $i > $MNT/in/f$i; done
+echo deep > $MNT/in/a/b/deep
+ln -s f1 $MNT/in/l1
+# A tree put on a drive and imported, and a directory that only a drive
+# holds (no record: its number comes from its path).
+mkdir -p /tmp/lrt/d3/imp/sub
+echo i > /tmp/lrt/d3/imp/sub/x
+ino_import=$(ctrl_cmd "import /imp")
+mkdir -p /tmp/lrt/d2/in/bare
+# Every path below in/ and imp/ with its st_ino; readdir's d_ino must agree.
+ino_dump() {
+    python3 - "$MNT" << 'PYEOF'
+import os, sys
+m = sys.argv[1]
+out, bad = [], []
+for top in ('in', 'imp'):
+    stack = [top]
+    out.append((top, os.lstat(m + '/' + top).st_ino))
+    while stack:
+        rel = stack.pop()
+        for e in os.scandir(m + '/' + rel):
+            r = rel + '/' + e.name
+            ino = os.lstat(m + '/' + r).st_ino
+            if e.inode() != ino:
+                bad.append(r)
+            out.append((r, ino))
+            if e.is_dir(follow_symlinks=False):
+                stack.append(r)
+print('root', os.lstat(m).st_ino)
+for r, i in sorted(out):
+    print(r, i)
+print('readdir-mismatch', ' '.join(bad) or '-')
+PYEOF
+}
+ino_of() { awk -v p="$2" '$1 == p { print $2 }' "$1"; }
+IMPLICIT=4611686018427387904        # 2^62: numbers made from a path
+ino_dump > /tmp/lrt/ino.1
+ino_n=$(grep -cv '^root\|^readdir' /tmp/lrt/ino.1)
+ino_dups=$(grep -v '^root\|^readdir' /tmp/lrt/ino.1 | awk '{print $2}' | sort | uniq -d | wc -l)
+ino_bare=$(ino_of /tmp/lrt/ino.1 in/bare)
+ino_imp=$(ino_of /tmp/lrt/ino.1 imp/sub)
+[ "$(ino_of /tmp/lrt/ino.1 root)" = 1 ] && [ "$ino_n" = 15 ] && [ "$ino_dups" = 0 ] \
+    && grep -q '^readdir-mismatch -$' /tmp/lrt/ino.1 \
+    && [ "$ino_bare" -ge "$IMPLICIT" ] && [ "$ino_imp" -lt "$IMPLICIT" ] \
+    && pass "inode numbers: unique, readdir agrees with stat; imported directories have records, a bare one a number from its path" \
+    || fail "inode numbers" "$ino_n paths, $ino_dups repeated, bare $ino_bare, imp/sub $ino_imp, import $ino_import; $(grep readdir /tmp/lrt/ino.1)"
+
+# Renames: a file into another directory, a directory with a file and a
+# subdirectory below it, an imported directory.  Each keeps its number.
+mv $MNT/in/f1 $MNT/in/a/f1moved
+mv $MNT/in/a $MNT/in/a2
+mv $MNT/imp/sub $MNT/imp/sub2
+ino_dump > /tmp/lrt/ino.2
+ino_moved=0
+for pair in "in/f1 in/a2/f1moved" "in/a in/a2" "in/a/b in/a2/b" "in/a/b/deep in/a2/b/deep" \
+            "imp/sub imp/sub2" "imp/sub/x imp/sub2/x" "in/f2 in/f2" "in/bare in/bare" "in/l1 in/l1"; do
+    set -- $pair
+    [ -n "$(ino_of /tmp/lrt/ino.1 $1)" ] && \
+        [ "$(ino_of /tmp/lrt/ino.1 $1)" = "$(ino_of /tmp/lrt/ino.2 $2)" ] && ino_moved=$((ino_moved+1))
+done
+[ "$ino_moved" = 9 ] && grep -q '^readdir-mismatch -$' /tmp/lrt/ino.2 \
+    && pass "inode numbers: renamed files and directories keep theirs" \
+    || fail "inode numbers after rename" "$ino_moved of 9 kept; $(grep readdir /tmp/lrt/ino.2)"
+
+# A remount, names looked up in another order: every number as it was
+# (libfuse's own would follow the lookup order).
+unmount_fs
+mount_fs
+python3 -c "import os,sys; [os.lstat(sys.argv[1]+'/'+p) for p in ('in/f6','in/f5','imp/sub2/x','in/a2/b/deep')]" $MNT
+ino_dump > /tmp/lrt/ino.3
+cmp -s /tmp/lrt/ino.2 /tmp/lrt/ino.3 \
+    && pass "inode numbers: the same after a remount" \
+    || fail "inode numbers after remount" "$(diff /tmp/lrt/ino.2 /tmp/lrt/ino.3 | head -4 | tr '\n' ';')"
+
+# A crash: what was made since the last save keeps its number, and a number
+# is not handed out again.  (The mount after an unclean shutdown adopts what
+# it finds on the drives: the bare directory gets a record, and with it a
+# number of the records' kind, its own from then on.)
+rm $MNT/in/f2
+echo n > $MNT/in/new1
+mkdir $MNT/in/newdir
+ln -s new1 $MNT/in/l2
+mv $MNT/in/f3 $MNT/in/newdir/f3
+flush_parity $MNT/in/new1
+ino_dump > /tmp/lrt/ino.4
+sleep 0.3
+kill -9 $(lr_pids) 2>/dev/null || true
+sleep 0.5
+fusermount3 -u $MNT 2>/dev/null || true
+sleep 0.3
+mount_fs
+echo n > $MNT/in/new2
+ino_dump > /tmp/lrt/ino.5
+ino_new2=$(ino_of /tmp/lrt/ino.5 in/new2)
+ino_bare5=$(ino_of /tmp/lrt/ino.5 in/bare)
+ino_seen=$(cat /tmp/lrt/ino.[1-4] | awk -v n="$ino_new2" '$2 == n' | wc -l)
+grep -q 'last shutdown was not clean' /tmp/lrt/liveraid.log \
+    && cmp -s <(grep -v '^in/bare ' /tmp/lrt/ino.4) <(grep -v '^in/bare \|^in/new2 ' /tmp/lrt/ino.5) \
+    && [ -n "$ino_new2" ] && [ "$ino_seen" = 0 ] && [ "$ino_bare5" -lt "$IMPLICIT" ] \
+    && pass "inode numbers: kept through a crash; a new file gets one never used" \
+    || fail "inode numbers after a crash" "new2 $ino_new2 (seen $ino_seen times), bare $ino_bare5; $(diff /tmp/lrt/ino.4 /tmp/lrt/ino.5 | head -6 | tr '\n' ';')"
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== Replace by rename while others open, read and write the name ==="
+wipe_data
+mount_fs
+mkdir $MNT/race
+# One process writes G and renames it over F, again and again (G lands on
+# each drive in turn, so F is replaced from its own drive and from others);
+# others open F at the same time.  A local filesystem never fails those
+# opens.  Here one can fail with ESTALE when two renames race it back to
+# back (the kernel retries an ESTALE once): a handful at most.  Nothing else
+# may fail, a read sees one whole version, and writes through handles land
+# in the file F names, so parity stays clean.
+race_run() {    # race_run SECONDS WRITERS READERS
+    python3 - "$MNT/race" "$@" << 'PYEOF'
+import os, sys, time, errno, multiprocessing as mp
+d, secs, nw, nr = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+F, BS = d + '/F', 65536
+def blob(n):
+    return (('v%08d|' % n) * (3 * BS // 10 + 1)).encode()[:3 * BS]
+with open(F, 'wb') as f:
+    f.write(blob(0))
+def count(errs, what, e):
+    k = what + ':' + errno.errorcode.get(e.errno, str(e.errno))
+    errs[k] = errs.get(k, 0) + 1
+def renamer(q):
+    errs, n, end = {}, 0, time.time() + secs
+    while time.time() < end:
+        n += 1
+        g = d + '/G%d' % (n % 4)
+        try:
+            with open(g, 'wb') as f:
+                f.write(blob(n))
+            os.rename(g, F)
+        except OSError as e:
+            count(errs, 'rename', e)
+    q.put((0, errs))
+def writer(q, k):
+    errs, n, end = {}, 0, time.time() + secs
+    while time.time() < end:
+        n += 1
+        try:
+            fd = os.open(F, os.O_RDWR)
+        except OSError as e:
+            count(errs, 'open', e); continue
+        try:
+            os.pwrite(fd, (b'w%d-%08d' % (k, n)) * 400, (n % 3) * BS + 100)
+        except OSError as e:
+            count(errs, 'write', e)
+        os.close(fd)
+    q.put((n, errs))
+def reader(q, k, check):
+    errs, n, end = {}, 0, time.time() + secs
+    while time.time() < end:
+        n += 1
+        try:
+            fd = os.open(F, os.O_RDONLY)
+        except OSError as e:
+            count(errs, 'open', e); continue
+        try:
+            b = os.pread(fd, 3 * BS + 1, 0)
+            if check and (len(b) != 3 * BS or b != blob(int(b[1:9]))):
+                errs['torn'] = errs.get('torn', 0) + 1
+        except (OSError, ValueError) as e:
+            errs['read'] = errs.get('read', 0) + 1
+        os.close(fd)
+    q.put((n, errs))
+q = mp.Queue()
+ps = [mp.Process(target=renamer, args=(q,))]
+ps += [mp.Process(target=writer, args=(q, k)) for k in range(nw)]
+ps += [mp.Process(target=reader, args=(q, k, nw == 0)) for k in range(nr)]
+for p in ps: p.start()
+res = [q.get() for _ in ps]
+for p in ps: p.join()
+opens = sum(r[0] for r in res)
+errs = {}
+for r in res:
+    for k, v in r[1].items():
+        errs[k] = errs.get(k, 0) + v
+estale = errs.pop('open:ESTALE', 0)
+ok = not errs and estale * 1000 <= opens
+print('%s opens=%d estale=%d %s' % ('ok' if ok else 'bad', opens, estale,
+      ' '.join('%s=%d' % kv for kv in sorted(errs.items()))))
+PYEOF
+}
+race_a=$(race_run 4 0 2)
+echo "$race_a" | grep -q '^ok ' \
+    && pass "replace by rename: opens and reads of the name never fail but for a rare ESTALE, and see one whole version ($race_a)" \
+    || fail "replace by rename, readers" "$race_a"
+race_b=$(race_run 4 2 1)
+flush_parity $MNT/race/F
+race_scrub=$(ctrl_cmd scrub)
+echo "$race_b" | grep -q '^ok ' \
+    && echo "$race_scrub" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "replace by rename: writes through handles land in the file the name gives; parity clean ($race_b)" \
+    || fail "replace by rename, writers" "$race_b; scrub $race_scrub"
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== Directories removed or moved while a drive is missing ==="
+wipe_data
+mount_fs
+mkdir $MNT/gd $MNT/gd/sub $MNT/gr $MNT/gr/in $MNT/gk $MNT/gu $MNT/gc
+for i in 1 2 3 4 5 6; do echo $i > $MNT/gd/f$i; done
+for f in $(ls /tmp/lrt/d1/gd 2>/dev/null); do
+    [ -f /tmp/lrt/d1/gd/$f ] && rm $MNT/gd/$f
+done
+# Each directory is on d1 too (as a file made there and removed leaves it),
+# and gu holds a file there that the array does not know of.
+mkdir -p /tmp/lrt/d1/gd/sub /tmp/lrt/d1/gr/in /tmp/lrt/d1/gk /tmp/lrt/d1/gu /tmp/lrt/d1/gc
+echo junk > /tmp/lrt/d1/gu/junk
+unmount_fs
+mv /tmp/lrt/d1 /tmp/lrt/d1.away
+mount_fs
+g_ops=ok
+rm -r $MNT/gd || g_ops="rm -r gd failed"
+rmdir $MNT/gu || g_ops="rmdir gu failed"
+mv $MNT/gr $MNT/gr2 || g_ops="mv gr failed"
+{ rmdir $MNT/gk && mkdir $MNT/gk; } || g_ops="rmdir and mkdir gk failed"
+[ "$g_ops" = ok ] && [ ! -e $MNT/gd ] && [ ! -e $MNT/gu ] && [ ! -e $MNT/gr ] \
+    && [ -d $MNT/gr2/in ] && [ -d $MNT/gk ] \
+    && pass "drive missing: rm -r, rmdir, a directory rename and a new mkdir work" \
+    || fail "drive missing" "$g_ops; $(ls $MNT | tr '\n' ' ')"
+unmount_fs
+g_lines=$(grep -c '^gone|d1|' /tmp/lrt/content/liveraid.content || true)
+mv /tmp/lrt/d1.away /tmp/lrt/d1
+mount_fs
+[ "$g_lines" = 4 ] \
+    && [ ! -e /tmp/lrt/d1/gd ] && [ ! -e /tmp/lrt/d1/gr ] && [ -d /tmp/lrt/d1/gk ] \
+    && [ -f /tmp/lrt/d1/gu/junk ] \
+    && [ ! -e $MNT/gd ] && [ ! -e $MNT/gr ] && [ -d $MNT/gr2/in ] && [ -d $MNT/gk ] \
+    && grep -q "removed .* director.* from drives that were missing" /tmp/lrt/liveraid.log \
+    && grep -q "/gu was removed while drive 'd1' was missing; on the drive it holds files" /tmp/lrt/liveraid.log \
+    && pass "drive back: what it held of removed or moved directories goes, unless wanted again or holding unknown files" \
+    || fail "drive back" "$g_lines gone lines; d1: $(cd /tmp/lrt/d1 && ls -d g* 2>/dev/null | tr '\n' ' '); mount: $(ls $MNT | tr '\n' ' ')"
+unmount_fs
+g_after=$(grep -c '^gone|' /tmp/lrt/content/liveraid.content || true)
+
+# A crash before the next save: the intent log carries the removal.
+mv /tmp/lrt/d1 /tmp/lrt/d1.away
+mount_fs
+rmdir $MNT/gc
+sleep 0.3
+kill -9 $(lr_pids) 2>/dev/null || true
+sleep 0.5
+fusermount3 -u $MNT 2>/dev/null || true
+sleep 0.3
+mv /tmp/lrt/d1.away /tmp/lrt/d1
+mount_fs
+[ "$g_after" = 0 ] && [ ! -e /tmp/lrt/d1/gc ] && [ ! -e $MNT/gc ] && [ -d $MNT/gr2/in ] \
+    && pass "drive back after a crash: the removal is replayed from the intent log" \
+    || fail "drive back after a crash" "$g_after gone lines after the sweep; d1/gc: $(ls -d /tmp/lrt/d1/gc 2>&1)"
+unmount_fs
+
+# ===================================================================
+echo ""
+echo "=== Block checksums: damaged blocks found, named and restored ==="
+# Round robin over four empty drives: k1..k4 land on four drives, each at
+# positions 0-3, so each position holds a block of every file.
+wipe_data
+mount_fs
+for i in 1 2 3 4; do
+    dd if=/dev/urandom of=$MNT/k$i bs=65536 count=4 2>/dev/null
+done
+flush_parity $MNT/k1
+real_of() { ls /tmp/lrt/d?/$1; }
+drv_of()  { real_of $1 | cut -d/ -f4; }
+declare -A ksum
+for i in 1 2 3 4; do ksum[$i]=$(md5sum < $MNT/k$i); done
+# Bytes a disk returns wrong without an error: written underneath.
+spoil() { printf 'not the data' | dd of=$(real_of $1) bs=1 seek=$(($2 * 65536 + 100)) conv=notrunc 2>/dev/null; }
+ok_drives=$(for i in 1 2 3 4; do drv_of k$i; done | sort -u | wc -l)
+ctrl_cmd status | grep -q " checksums=on$" && [ "$ok_drives" = 4 ] \
+    && pass "checksums: on for every drive of a new array" \
+    || fail "checksums on" "$(ctrl_cmd status); files on $ok_drives drive(s)"
+
+# A scrub names the damaged block and writes nothing; a repair puts it back.
+d_k1=$(drv_of k1)
+spoil k1 2
+s1=$(ctrl_cmd scrub)
+before=$(md5sum < $(real_of k1))
+r1=$(ctrl_cmd "scrub repair")
+s2=$(ctrl_cmd scrub)
+echo "$s1" | grep -qP '^done [1-9]\d* 1 errors=0$' && [ "$before" != "${ksum[1]}" ] \
+    && grep -q "scrub: drive '$d_k1': the block of /k1 at offset 131072 does not match its checksum; parity restores it" /tmp/lrt/liveraid.log \
+    && pass "scrub: a damaged block is named, with the file, offset and drive, and left alone" \
+    || fail "scrub of a damaged block" "$s1; $(grep 'checksum' /tmp/lrt/liveraid.log | tail -n 2)"
+echo "$r1" | grep -qP '^done [1-9]\d* 1 fixed=1 errors=0$' \
+    && echo "$s2" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && [ "$(md5sum < $(real_of k1))" = "${ksum[1]}" ] && [ "$(md5sum < $MNT/k1)" = "${ksum[1]}" ] \
+    && grep -q "repair: drive '$d_k1': the block of /k1 at offset 131072 does not match its checksum; restored from parity" /tmp/lrt/liveraid.log \
+    && pass "repair: the damaged block is restored from parity, on the drive and through the mount" \
+    || fail "repair of a damaged block" "$r1; then $s2"
+
+# The drain finds one too: a block of k2 goes bad, then k3 (another drive)
+# is written at the same position.  Parity there still describes k2's
+# block as it was, and with two levels gives it back along with k3's old
+# block.
+spoil k2 1
+dd if=/dev/urandom of=$MNT/k3 bs=65536 seek=1 count=1 conv=notrunc 2>/dev/null
+ksum[3]=$(md5sum < $MNT/k3)
+flush_parity $MNT/k3
+wait_log "drive '$(drv_of k2)': the block of /k2 at offset 65536 did not match its checksum; restored from parity" || true
+s3=$(ctrl_cmd scrub)
+grep -q "the block of /k2 at offset 65536 did not match its checksum; restored from parity" /tmp/lrt/liveraid.log \
+    && [ "$(md5sum < $(real_of k2))" = "${ksum[2]}" ] && [ "$(md5sum < $MNT/k3)" = "${ksum[3]}" ] \
+    && echo "$s3" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "drain: a damaged block met while another drive's block there changed is restored" \
+    || fail "drain-time damage" "$s3; k2 $(md5sum < $(real_of k2)) want ${ksum[2]}"
+
+# A file read through parity, with its drive missing, from a block that has
+# gone bad: the read fails rather than hand out what came out.
+spoil k1 3
+d_k4=$(drv_of k4)
+unmount_fs
+mv /tmp/lrt/$d_k4 /tmp/lrt/$d_k4.away     # missing: its directory is gone
+mount_fs
+md5sum < $MNT/k4 > /tmp/lrt/k4.sum 2>/tmp/lrt/k4.err && k4rc=0 || k4rc=$?
+dd if=$MNT/k4 bs=65536 count=3 2>/dev/null | cmp -s - <(dd if=/tmp/lrt/$d_k4.away/k4 bs=65536 count=3 2>/dev/null) \
+    && k4head=ok || k4head=bad
+unmount_fs
+mv /tmp/lrt/$d_k4.away /tmp/lrt/$d_k4
+[ "$k4rc" != 0 ] && grep -qi "input/output error" /tmp/lrt/k4.err && [ "$k4head" = ok ] \
+    && grep -q "/k4: the block at offset 196608, rebuilt from parity, does not match its checksum" /tmp/lrt/liveraid.log \
+    && pass "degraded read: a block rebuilt from a damaged one fails (EIO); the others read" \
+    || fail "degraded read through damage" "rc $k4rc, head $k4head, $(cat /tmp/lrt/k4.err)"
+mount_fs
+r2=$(ctrl_cmd "scrub repair")
+echo "$r2" | grep -qP '^done [1-9]\d* 1 fixed=1 errors=0$' && [ "$(md5sum < $(real_of k1))" = "${ksum[1]}" ] \
+    && pass "repair: and with the drive back the damaged block is put back" \
+    || fail "repair after the drive is back" "$r2"
+
+# The machine went down (the intent log is another boot's): a block that
+# does not match its checksum may have been written then, so it is taken as
+# it is, until a repair has checked everything.
+echo more >> $MNT/k4
+sleep 0.3
+crash_fs
+sed -i 's/^# boot: .*/# boot: 00000000-0000-0000-0000-000000000000/' $CONTENT.log
+mount_fs
+st1=$(ctrl_cmd status)
+spoil k2 2
+r3=$(ctrl_cmd "scrub repair")
+st2=$(ctrl_cmd status)
+grep -q "the intent log is from before the machine restarted" /tmp/lrt/liveraid.log \
+    && echo "$st1" | grep -q " checksums=suspect$" && grep -q "^# checksums: suspect$" $CONTENT \
+    && echo "$r3" | grep -qP '^done [1-9]\d* 1 fixed=1 errors=0$' \
+    && grep -q "/k2 at offset 131072 does not match its checksum; it may have been written just before the machine went down, so it is taken as it is" /tmp/lrt/liveraid.log \
+    && [ "$(md5sum < $(real_of k2))" != "${ksum[2]}" ] \
+    && echo "$st2" | grep -q " checksums=on$" \
+    && echo "$(ctrl_cmd scrub)" | grep -qP '^done [1-9]\d* 0 errors=0$' \
+    && pass "after the machine went down: blocks are taken as written until a repair has checked them all" \
+    || fail "suspect checksums" "$st1 / $r3 / $st2"
+unmount_fs
+! grep -q "^# checksums: suspect$" $CONTENT \
+    && pass "checksums trusted again at the next mount" \
+    || fail "suspect flag kept" "$(grep checksums $CONTENT)"
 
 # ===================================================================
 echo ""

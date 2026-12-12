@@ -152,9 +152,13 @@ recovery, a scrub's check of a mismatch) can see data that has changed without
 also seeing the dirty mark (see [Locks](#locks)).
 
 Dirty positions are recorded in a per-bit bitmap (one bit per position).
-`journal_mark_dirty_range` also appends a `dirty|START|COUNT` record to the
-intent log, under `bitmap_lock`, when the range sets a bit that was clear (a
-position already dirty is in the log since the last checkpoint, or in the
+`journal_mark_dirty_range(j, drive, start, count)` names the drive whose
+blocks changed (`LR_ALL_DRIVES` when it is not one drive's) and also records
+the positions in that drive's *touched* set (see
+[Block checksums](#block-checksums)). It appends a
+`dirty|START|COUNT|DRIVE` record to the intent log, under `bitmap_lock`, when
+the range sets a bit that was clear in the bitmap or in the drive's touched
+set (one already set is in the log since the last checkpoint, or in the
 bitmap file that checkpoint saved). A background worker thread wakes on a
 timer (default every 5 seconds, or sooner if `bitmap_interval` is shorter).
 On each wake-up it:
@@ -523,17 +527,27 @@ in the middle of a long drain (above), and first thing at unmount.
 appends a record to `<first_content_path>.log` while it still holds
 `state_lock` for writing, after the change has succeeded: `file|…`, `dir|…`
 and `symlink|…` records exactly as in the content file (add or replace),
-`unlink|VPATH`, `rmdir|VPATH`, and `rename|FROM|TO` (a file, a symlink, or a
-directory with everything below it). A file record is logged when its
+`unlink|VPATH`, `rmdir|VPATH`, `rename|FROM|TO` (a file, a symlink, or a
+directory with everything below it), and `gone|DRIVE|VPATH` (a directory to
+remove from a drive when it is back, as in the content file). A file record is logged when its
 positions, size or attributes change: on create, on a write that allocates or
 relocates, on truncate, chmod, chown, utimens, on `fsync`, and on release of
 a handle that was open for writing. Each line ends in the CRC-32 of the
 record. The header names the content-file generation the records follow.
 
 Two more kinds of record are not changes to the namespace:
-`dirty|START|COUNT` (parity at those positions may not match the data; see
-the journal above) and `gen|N` (the marker a checkpoint appends; records
-after it follow content generation N).
+`dirty|START|COUNT|DRIVE` (parity at those positions may not match the
+data, and the blocks of drive `DRIVE` changed; the field is left out when it
+is every drive's, and replay takes an unknown name as every drive; see the
+journal above) and `gen|N` (the marker a checkpoint appends; records after
+it follow content generation N).
+
+The header also carries `# boot: ID`, the kernel's
+`/proc/sys/kernel/random/boot_id` when the log was started. Recovery sets
+`other_boot` when it is not this boot's (or is missing): the machine went
+down, not just the process, and the last unsynced records may be lost. The
+mount then makes the block checksums suspect (see
+[Block checksums](#block-checksums)).
 
 Appends are not synced one at a time. `lr_fsync` syncs the log after
 `fdatasync` on the file, `lr_fsyncdir` syncs the backing directories and the
@@ -725,8 +739,9 @@ the rebuild is refused when it is not the one the process has: same path but
 for trailing slashes, or the same `realpath`), `import [DIR]` (see
 [Adoption](#adoption)), which answers `done FILES SYMLINKS skipped=N`, and
 `status`, which answers one line of `KEY=VALUE` pairs from `journal_status`,
-`parity_valid` and the drive table (`levels valid parked resync dirty stale
-retry_in absent parity_full`; see the README).
+`parity_valid`, the drive table and the checksums (`levels valid parked
+resync dirty stale retry_in absent hung busy scrub scrub_pos parity_full
+checksums`; see the README).
 
 One command per connection. Each connection is served on a thread of its
 own, up to `LR_CTRL_CONNS` (4) at once; the accept thread answers one more
@@ -789,6 +804,11 @@ then for each block calls `parity_recover_block`:
 6. Copy the recovered block for the originally-requested drive to the read
    buffer, clamped to the file range.
 
+7. Check every rebuilt block that has a checksum against it (see
+   [Block checksums](#block-checksums)); one that does not match was rebuilt
+   from a damaged block of another drive, and the call returns
+   `LR_RECOVER_BAD`.
+
 If any block cannot be recovered the whole request fails with `EIO`.
 
 A parity block that cannot be read, or that lies beyond the end of its file,
@@ -799,6 +819,88 @@ Positions known not to be (dirty, being drained, stale, or loaded from the
 bitmap file) are refused. Positions overwritten in place after the last
 bitmap save before a crash are not known: run a repair (`kill -USR2`) after
 an unclean shutdown before relying on recovery.
+
+### Block checksums
+
+`src/sums.c` keeps a CRC-64 (ISA-L `crc64_ecma_refl`, adjusted never to be
+0) of every data block, per drive, in `<first_content_path>.sums.N` (N the
+drive's place in the config, from 1). The file starts with a 4096-byte
+header (magic, array ID, drive name, block size); the entry for position p
+is the 8 bytes at 4096 + 8p, little-endian, and 0 means unknown (never
+computed, or no file there). A file that is missing, or whose header names
+another array, drive or block size, starts with every entry unknown. A
+drive whose file cannot be opened, or a write to which fails, has its
+checksums off (the file is removed, so the next mount does not trust it;
+if that fails too the checksums become suspect). `sums_sync` (`fdatasync`)
+follows `parity_sync` in each drain cycle and resync step, and ends a scrub.
+At mount `sums_open` keeps the entries (`LR_SUMS_KEEP`), or empties them
+(`LR_SUMS_RESET`) when the out-of-date positions are unknown (no usable
+bitmap) or the array is new; an offline rebuild opens them read-only
+(`LR_SUMS_READ`).
+
+**The invariant.** An entry and the parity at its position describe the
+same bytes: the drain computes both from the same buffers, under
+`parity_lock` shared, writing the entries after the parity.
+
+**Touched sets.** The journal keeps, per drive, a sparse set of positions
+whose block changed since its checksum was computed (leaves of 32768
+positions, allocated on use), plus `touch_all` for changes that are every
+drive's (positions loaded from the bitmap file, `LR_ALL_DRIVES`), all
+under `bitmap_lock`. The drain takes (clears) a position's touched drives
+before it reads the blocks, and puts them back if the update fails. An
+allocation failure while recording a touch sets `touch_lost` and makes the
+checksums suspect, since a change can then go unrecorded.
+
+**In the drain** (`parity_update_position`). For the touched drives the
+checksum is computed and stored. Every other drive's block must still match
+its entry; one that does not, with the checksums trusted, changed with no
+write recorded: it went bad on its disk. Nothing is written for the
+position: the touched set is put back, the update returns
+`LR_UPDATE_SUSPECT`, and the position goes on the journal's suspect list.
+Before each resync step the worker hands the list to `parity_fix_position`,
+which takes `parity_lock` and `write_lock` exclusively and checks again. It
+decodes the touched and bad drives together from the levels in use (parity
+still describes all of them as they were), and accepts the result only if
+every block it decoded that has a checksum matches it and any spare level
+agrees. It writes each restored block back in place (`write_block_at`: an
+open through the drive's call pool, `pwrite` and `fdatasync` on that
+descriptor, under `state_lock` shared, after checking that the block there
+still has the bad checksum) and asks the kernel to drop its cached pages of
+the file (`s->on_restore`, `fuse_invalidate_path`). Then the position is
+drained again. If parity cannot restore the block (one level, and another
+drive's block there touched), the error names the file, the bad drive is
+put back as touched, and the drain takes the block as it reads.
+
+**Suspect checksums** (`s->sums_suspect`, saved as `# checksums: suspect` in
+the content file). After the machine went down (the intent log is another
+boot's), on a lost touch, or when a checksum file could not be removed
+after a failed write, a mismatch is taken as a change: the drain and the
+scrub recompute the entry and restore nothing. A repair clears it when it
+has checked every position without a read error, the journal has been
+flushed, and no position is stale.
+
+**In a scrub** (`parity_scrub`). Each block that has an entry is checked
+against it; one with none gets one where parity agrees. A position with a
+bad block counts as a mismatch, and its bad blocks as `blocks_damaged`:
+
+- parity agrees with the data: the damage is in parity too (or the checksum
+  is wrong); a repair takes the checksum from the data;
+- parity does not agree: `restore_from_parity` decodes the bad blocks from
+  the levels that are readable here and checks them as above; a repair
+  writes them back (`blocks_restored`) and then rewrites any level that
+  still differs;
+- parity cannot restore them: as without checksums, a repair makes parity
+  agree with the data.
+
+Positions waiting in the journal are counted as pending first, as for a
+parity mismatch.
+
+**In recovery.** `parity_recover_block` returns `LR_RECOVER_BAD` for a
+rebuilt block that does not match its entry: reads fail with `EIO`, a
+rebuild fails the file (`fail VPATH checksum mismatch at block N` on the
+socket).
+
+`status` reports `checksums=on|suspect|partial|off` (`sums_state_word`).
 
 ### Drive identity
 
@@ -848,7 +950,8 @@ rebuilt), with its recorded mtime.
 
 **Reserved names.** `drive_compute_reserved` (at mount, after the markers)
 turns each content path with its `.tmp`, `.bitmap`, `.bitmap.tmp`, `.ctrl`,
-`.lock` and `.log` siblings, and each parity path, into a virtual path when
+`.lock` and `.log` siblings, the first content path's `.sums.N` (one per
+drive), and each parity path, into a virtual path when
 it lies inside a data directory (comparing `realpath` of the parent
 directories), and adds `/.liveraid-drive` and `/.liveraid-drive.tmp`.
 `drive_is_reserved` is checked by create, mkdir, symlink and the rename
@@ -974,6 +1077,21 @@ calls a NULL path, which `lr_getattr`, `lr_truncate` and `lr_fsyncdir`
 allow for. `fchmod`, `fchown` and `futimens` reach liveraid by name only
 (the kernel sends no handle with them), so on such a file they fail.
 
+**Replace by rename while others open the name:** libfuse holds the path of
+each request, and every directory above it, against renames and unlinks
+until the request is answered (its tree lock), so `lr_open` can open the
+real path after letting go of `state_lock` and still get the file its
+record names. An open whose node has just been renamed over or hidden finds
+no record (or libfuse finds the node has no name) and returns `ESTALE`,
+which makes the kernel look the name up again and retry once. When a second
+rename lands between that lookup and the retried open, the caller gets
+`ESTALE`: about one open in 100,000 under a loop that renames over the name
+as fast as it can (integration test 58), never on a local filesystem. Only
+the low-level FUSE API, with inode-based requests and the replaced file kept
+reachable until the kernel forgets its node, would close that gap.
+`lr_getattr` answers for the handle when it has one, so `fstat` on a file
+whose name was renamed over does not fail.
+
 **Directory listings and `statfs`:** `lr_readdir` lists records from the
 directory index and real entries from each drive that is present (each
 backing directory read whole in the drive's pool, `dc_list_dir`); a
@@ -1025,7 +1143,7 @@ checkpoint (see [Checkpoint and crash recovery](#checkpoint-and-crash-recovery))
 
 ```
 # liveraid content
-# version: 1
+# version: 2
 # generation: 42
 # array_id: 0123456789abcdef0123456789abcdef
 # blocksize: 262144
@@ -1033,11 +1151,13 @@ checkpoint (see [Checkpoint and crash recovery](#checkpoint-and-crash-recovery))
 # parity_valid: 1 2
 # drive_next_free: 1 2792
 # drive_next_free: 2 4
-file|1|/movies/foo.mkv|734003200|0|2792|1706745600|0|100644|1000|1000
-file|2|/docs/a.pdf|1048576|0|4|1706745601|0|100600|1000|1000
-dir|/movies|40755|1000|1000|1706745600|0
-dir|/docs|40700|1000|1000|1706745601|0
-symlink|/docs/latest|/docs/a.pdf|1706745602|0|1000|1000
+# next_ino: 7
+file|1|/movies/foo.mkv|734003200|0|2792|1706745600|0|100644|1000|1000|3
+file|2|/docs/a.pdf|1048576|0|4|1706745601|0|100600|1000|1000|5
+dir|/movies|40755|1000|1000|1706745600|0|2
+dir|/docs|40700|1000|1000|1706745601|0|4
+symlink|/docs/latest|/docs/a.pdf|1706745602|0|1000|1000|6
+gone|2|/old/photos
 # crc32: A3F1CC02
 ```
 
@@ -1058,12 +1178,19 @@ Header lines (before `file|`, `dir|`, and `symlink|` records):
   with the config at load (a drive whose mark is above 0 has held data). A
   value that is not a plain number below 2³² is skipped. The free positions
   are not saved: the load works them out from the records.
+- `# next_ino: N` — the inode number the next new record gets (see
+  **Inode numbers** below).
+- `# checksums: suspect` — present while the block checksums are suspect
+  (see [Block checksums](#block-checksums)).
 
-File fields: `file|DRIVE|VPATH|SIZE|PARITY_POS_START|BLOCK_COUNT|MTIME_SEC|MTIME_NSEC|MODE|UID|GID`
+File fields: `file|DRIVE|VPATH|SIZE|PARITY_POS_START|BLOCK_COUNT|MTIME_SEC|MTIME_NSEC|MODE|UID|GID|INO`
 
-Directory fields: `dir|VPATH|MODE|UID|GID|MTIME_SEC|MTIME_NSEC`
+Directory fields: `dir|VPATH|MODE|UID|GID|MTIME_SEC|MTIME_NSEC|INO`
 
-Symlink fields: `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID`
+Symlink fields: `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID|INO`
+
+Directories to remove from a drive when it is back: `gone|DRIVE|VPATH` (see
+**Directories removed while a drive is missing** below).
 
 - `VPATH` and `TARGET` are escaped so a name can never be mistaken for a field
   or record delimiter: backslash is written as `\\`, `|` as `\p`, and newline
@@ -1084,6 +1211,50 @@ Symlink fields: `symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID`
   `default_permissions`).
 - Symlink records carry no drive or parity fields; `getattr` always reports
   `S_IFLNK | 0777` with `st_size` equal to `strlen(target)`.
+- `INO` is the record's inode number. One that is missing, is not a number,
+  is 0 or 1, or is 2⁶² or more is replaced by a new one at load.
+- Import gives every directory it adopts a record (with the mode, owner and
+  mtime it has on the drive), the directory it starts from and those above
+  it included; so does a rename of a directory that has none.
+
+**Inode numbers** (`LR_INO_ROOT` in `state.h`). `lr_init` sets libfuse's
+`use_ino`, so `st_ino` and `d_ino` are what `getattr` and `readdir` give
+rather than libfuse's node IDs, which are handed out in lookup order and
+change at every mount. Every record has a number of its own (`ino`): it is
+given the next one from `next_ino` when it is first inserted
+(`state_insert_*`), keeps it through renames (`state_rename_tree` and the
+file rename re-key the record), and is saved with it, in the content file
+and in the intent log's records, so a record made since the last save has
+the same number after a crash. Numbers are not handed out again while the
+array lives (a crash can lose the last ones handed out to records that were
+removed before the log reached the disk). The root is 1. `state_check_inos`
+runs after the load and after the replay: a record whose number another
+record already has (all but the first in list order) gets a new one, and
+`next_ino` is set past every number held. A directory without a record
+(only a drive has it, or only records below it say it exists) gets
+`state_implicit_ino(path)`: a 64-bit hash of the path with bit 62 set, a
+range no record number reaches; it changes if the directory is renamed or
+gets a record. `getattr` with a handle answers with the record's number
+(`stat_with_record`, `stat_from_record`); `readdir` hands every entry to the
+kernel with its number and type, with full attributes in readdir-plus where
+the record gives them.
+
+**Directories removed while a drive is missing** (`lr_gone` in `state.h`,
+`drive_sweep_gone` in `drive.c`). A backing directory on a drive that is
+missing or hung cannot be removed when the directory is: `lr_rmdir`, and a
+directory rename for its old path, add an entry (path, drive) for every
+such drive (`dir_gone_from_absent`), logged as a `gone|DRIVE|VPATH` record
+and saved in the content file. When the drive is back, what is left of the
+directory there is removed, deepest first, so it does not come back with
+the drive: the sweep runs at the end of `drive_check_all` (at mount, before
+any import, and in the offline rebuild), when `drive_recheck_absent` finds a
+drive back, and when a hung drive answers again (journal worker). A tree
+that holds anything but directories (a file the array does not know of) is
+left where it is, with a message. An entry is dropped as soon as the path is
+wanted again: a directory record made at or below it, a file or symlink
+record below it, or a directory renamed to it (`gone_wanted`, in the insert
+functions, `state_move_symlink` and `state_rename_tree`), so intent replay
+drops it too. The sweep checks the records again before removing anything.
 
 **Directory index** (`state.c`). Whether a name is a directory, and what a
 directory holds, come from the records, not from walking them: for every
@@ -1176,11 +1347,14 @@ liveraid/
 │   ├── test_parity.c   # encoding matrix; update/recover on real files; unreadable
 │   │                   # blocks; added drive; stale positions; per-level failure,
 │   │                   # parking and resync; level checks at open; parity file
-│   │                   # header, lock and mode; scrub scope
+│   │                   # header, lock and mode; scrub scope; block checksums:
+│   │                   # store, touched sets, damage found by the drain and the
+│   │                   # scrub, checked recovery, suspect mode
 │   ├── test_lock.c     # instance lock: exclusive; waits for a stopping holder;
 │   │                   # grace period for a holder that is exiting
 │   ├── test_intent.c   # intent log: replay, torn tail, generation mismatch,
-│   │                   # size reconciliation, allocator rebuild
+│   │                   # size reconciliation, allocator rebuild; dirty
+│   │                   # records with their drive; log of another boot
 │   ├── test_dcall.c    # drive call pools: results and errno, timeout and
 │   │                   # hung drive, late open closed, no-limit mode
 │   └── integration.sh  # live FUSE tests (see AGENTS.md)
@@ -1202,6 +1376,7 @@ liveraid/
     │                   # content file does not know
     ├── lock.h/c        # Instance lock on <content>.lock (flock; running/stopping)
     ├── intent.h/c      # Intent log <content>.log: append, sync, reset, recovery
+    ├── sums.h/c        # Block checksums <content>.sums.N: open, get, put, sync
     ├── config.h/c      # INI-style config parser
     ├── state.h/c       # In-memory state, file table (lr_hash),
     │                   # file list (lr_list), dir table/list,
@@ -1218,7 +1393,7 @@ liveraid/
     ├── lr_list.h/c     # Intrusive doubly-linked list
     ├── alloc.h/c       # Per-drive parity-position allocator (sorted free extents + high-water mark)
     ├── metadata.h/c    # Content-file load/save (atomic write, CRC32, generation;
-    │                   # newest valid copy wins); 11-field file records with
+    │                   # newest valid copy wins); 12-field file records with
     │                   # mode/uid/gid; escaped names; record helpers shared
     │                   # with the intent log
     ├── fuse_ops.h/c    # FUSE3 high-level operation callbacks

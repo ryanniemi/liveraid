@@ -11,6 +11,33 @@
 #define LR_LEV_MAX    6
 #define LR_DRIVE_MAX  (256 - LR_LEV_MAX)  /* = 250 */
 
+/* A set of drives, by index. */
+typedef struct { uint64_t w[(LR_DRIVE_MAX + 63) / 64]; } lr_dmask;
+
+static inline void dm_set(lr_dmask *m, unsigned d)
+{ m->w[d / 64] |= 1ull << (d % 64); }
+static inline int  dm_test(const lr_dmask *m, unsigned d)
+{ return (m->w[d / 64] >> (d % 64)) & 1; }
+static inline int  dm_empty(const lr_dmask *m)
+{
+    for (unsigned i = 0; i < sizeof(m->w) / sizeof(m->w[0]); i++)
+        if (m->w[i])
+            return 0;
+    return 1;
+}
+static inline void dm_or(lr_dmask *m, const lr_dmask *o)
+{
+    for (unsigned i = 0; i < sizeof(m->w) / sizeof(m->w[0]); i++)
+        m->w[i] |= o->w[i];
+}
+static inline unsigned dm_count(const lr_dmask *m)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof(m->w) / sizeof(m->w[0]); i++)
+        n += (unsigned)__builtin_popcountll(m->w[i]);
+    return n;
+}
+
 #define LR_PLACE_MOSTFREE   0
 #define LR_PLACE_ROUNDROBIN 1
 #define LR_PLACE_LFS        2   /* least free space: fill fullest drive first */

@@ -173,16 +173,19 @@ static void stat_from_record(const lr_file *f, struct stat *st)
     st->st_mtim.tv_nsec = f->mtime_nsec;
     st->st_atim         = st->st_mtim;
     st->st_ctim         = st->st_mtim;
+    st->st_ino          = f->ino;
 }
 
-/* A file's attributes: the real file's, with the mode and owner from the
- * record (the real file's mode may have been widened, see real_file_mode). */
+/* A file's attributes: the real file's, with the mode, owner and inode
+ * number from the record (the real file's mode may have been widened, see
+ * real_file_mode). */
 static void stat_with_record(const lr_file *f, struct stat *st)
 {
     if (f->mode)
         st->st_mode = (st->st_mode & S_IFMT) | (f->mode & 07777);
     st->st_uid = f->uid;
     st->st_gid = f->gid;
+    st->st_ino = f->ino;
 }
 
 /*
@@ -220,7 +223,7 @@ static void file_drop(lr_state *s, lr_file *f)
     state_unlink_file(s, f);
     if (f->block_count > 0) {
         if (s->journal)
-            journal_mark_dirty_range(s->journal,
+            journal_mark_dirty_range(s->journal, drive_idx,
                                      f->parity_pos_start, f->block_count);
         free_positions(&s->drives[drive_idx].pos_alloc,
                        f->parity_pos_start, f->block_count);
@@ -323,7 +326,7 @@ static void file_emptied(lr_state *s, lr_file *f, int fd)
 {
     if (f->block_count > 0) {
         if (s->journal)
-            journal_mark_dirty_range(s->journal,
+            journal_mark_dirty_range(s->journal, f->drive_idx,
                                      f->parity_pos_start, f->block_count);
         free_positions(&s->drives[f->drive_idx].pos_alloc,
                        f->parity_pos_start, f->block_count);
@@ -387,6 +390,37 @@ static int is_any_dir(lr_state *s, const char *vpath)
     return 0;
 }
 
+/* A directory with nothing on the drives to say what it is: owned by the
+ * daemon's user, as the root is (the kernel checks permissions against what
+ * is reported, default_permissions). */
+static void stat_virtual_dir(struct stat *st)
+{
+    st->st_mode  = S_IFDIR | 0755;
+    st->st_nlink = 2;
+    st->st_uid   = getuid();
+    st->st_gid   = getgid();
+}
+
+/*--------------------------------------------------------------------
+ * Helper: a directory at path has just been removed or moved away.  On a
+ * drive that is missing or hung its backing directory may still be there:
+ * it goes when the drive is back (drive_sweep_gone) rather than coming back
+ * with it.  Caller holds state_lock (wrlock).
+ *------------------------------------------------------------------*/
+static void dir_gone_from_absent(lr_state *s, const char *path)
+{
+    for (unsigned i = 0; i < s->drive_count; i++) {
+        if (!state_drive_absent(s, i))
+            continue;
+        if (state_add_gone(s, path, i) != 0) {
+            fprintf(stderr, "liveraid: out of memory: %s may come back when "
+                            "drive '%s' is back\n", path, s->drives[i].name);
+            continue;
+        }
+        intent_log_gone(s, path, i);
+    }
+}
+
 /*--------------------------------------------------------------------
  * Helper: find or create a dir_table entry for path, seeding metadata
  * from the first real backing directory when creating a new entry.
@@ -417,8 +451,14 @@ static lr_dir *dir_get_or_create(lr_state *s, const char *path)
             break;
         }
     }
-    if (!d->mode)
-        d->mode = S_IFDIR | 0755;
+    if (!d->mode) {
+        /* Nothing on the drives: as getattr reported it (stat_virtual_dir). */
+        struct stat vst;
+        stat_virtual_dir(&vst);
+        d->mode = vst.st_mode;
+        d->uid  = vst.st_uid;
+        d->gid  = vst.st_gid;
+    }
 
     state_insert_dir(s, d);
     return d;
@@ -589,17 +629,6 @@ static lr_file record_attrs(const lr_file *f)
     return c;
 }
 
-/* A directory with nothing on the drives to say what it is: owned by the
- * daemon's user, as the root is (the kernel checks permissions against what
- * is reported, default_permissions). */
-static void stat_virtual_dir(struct stat *st)
-{
-    st->st_mode  = S_IFDIR | 0755;
-    st->st_nlink = 2;
-    st->st_uid   = getuid();
-    st->st_gid   = getgid();
-}
-
 static int lr_getattr(const char *path, struct stat *st,
                       struct fuse_file_info *fi)
 {
@@ -633,6 +662,7 @@ static int lr_getattr(const char *path, struct stat *st,
     if (strcmp(path, "/") == 0) {
         if (!backing_dir_stat(s, "/", st))
             stat_virtual_dir(st);
+        st->st_ino = LR_INO_ROOT;
         return 0;
     }
 
@@ -670,6 +700,7 @@ static int lr_getattr(const char *path, struct stat *st,
         st->st_atim         = st->st_mtim;   /* only mtime is stored */
         st->st_ctim         = st->st_mtim;
         st->st_blksize      = 4096;
+        st->st_ino          = sl->ino;
         pthread_rwlock_unlock(&s->state_lock);
         return 0;
     }
@@ -687,16 +718,20 @@ static int lr_getattr(const char *path, struct stat *st,
         st->st_atim        = st->st_mtim;
         st->st_ctim        = st->st_mtim;
         st->st_blksize     = 4096;
+        st->st_ino         = d->ino;
         pthread_rwlock_unlock(&s->state_lock);
         return 0;
     }
     int virt = dir_has_entries(s, path);
     pthread_rwlock_unlock(&s->state_lock);
 
-    if (backing_dir_stat(s, path, st))
+    if (backing_dir_stat(s, path, st)) {
+        st->st_ino = state_implicit_ino(path);
         return 0;
+    }
     if (virt) {
         stat_virtual_dir(st);
+        st->st_ino = state_implicit_ino(path);
         return 0;
     }
     return -ENOENT;
@@ -718,6 +753,8 @@ typedef struct {
     mode_t       rec_mode;  /* that file's recorded mode (0: the real one) */
     struct stat  st;        /* readdir-plus: attributes from the record */
     int          have_st;
+    uint64_t     ino;       /* its inode number (see LR_INO_ROOT) */
+    mode_t       type;      /* S_IFREG, S_IFLNK or S_IFDIR */
     char         name[];
 } rd_entry;
 
@@ -772,8 +809,6 @@ static int rd_add_child(const char *name, void *arg)
     rd_entry *e = rd_add_name(l, name);
     if (!e)
         return l->oom;
-    if (!l->plus)
-        return 0;
 
     char child[PATH_MAX];
     int  n = snprintf(child, sizeof(child), "%s/%s",
@@ -783,6 +818,10 @@ static int rd_add_child(const char *name, void *arg)
     lr_state *s = l->s;
     lr_file  *f = state_find_file(s, child);
     if (f) {
+        e->ino  = f->ino;
+        e->type = S_IFREG;
+        if (!l->plus)
+            return 0;
         stat_from_record(f, &e->st);
         e->have_st  = 1;
         e->rec_mode = f->mode;
@@ -796,6 +835,10 @@ static int rd_add_child(const char *name, void *arg)
     }
     lr_symlink *sl = state_find_symlink(s, child);
     if (sl) {
+        e->ino  = sl->ino;
+        e->type = S_IFLNK;
+        if (!l->plus)
+            return 0;
         e->st.st_mode         = S_IFLNK | 0777;
         e->st.st_nlink        = 1;
         e->st.st_size         = (off_t)strlen(sl->target);
@@ -803,11 +846,23 @@ static int rd_add_child(const char *name, void *arg)
         e->st.st_gid          = sl->gid;
         e->st.st_mtim.tv_sec  = sl->mtime_sec;
         e->st.st_mtim.tv_nsec = sl->mtime_nsec;
+        e->st.st_atim         = e->st.st_mtim;
+        e->st.st_ctim         = e->st.st_mtim;
+        e->st.st_blksize      = 4096;
+        e->st.st_ino          = sl->ino;
         e->have_st = 1;
         return 0;
     }
+    e->type = S_IFDIR;
     lr_dir *dd = state_find_dir(s, child);
-    if (dd) {
+    if (!dd) {
+        /* A directory that only has records below it: no attributes here
+         * (the kernel asks for them). */
+        e->ino = state_implicit_ino(child);
+        return 0;
+    }
+    e->ino = dd->ino;
+    if (l->plus) {
         e->st.st_mode         = S_IFDIR | (dd->mode & 07777);
         e->st.st_nlink        = 2;
         e->st.st_uid          = dd->uid;
@@ -816,11 +871,23 @@ static int rd_add_child(const char *name, void *arg)
         e->st.st_mtim.tv_nsec = dd->mtime_nsec;
         e->st.st_atim         = e->st.st_mtim;
         e->st.st_ctim         = e->st.st_mtim;
+        e->st.st_blksize      = 4096;
+        e->st.st_ino          = dd->ino;
         e->have_st = 1;
     }
-    /* Otherwise a directory that only has records below it: no attributes
-     * here (the kernel asks for them). */
     return 0;
+}
+
+/* Hand an entry to the kernel with its inode number and type only: no
+ * attributes (the kernel asks for them when it needs them). */
+static void rd_fill_bare(void *buf, fuse_fill_dir_t filler, const char *name,
+                         uint64_t ino, mode_t type)
+{
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    st.st_ino  = ino;
+    st.st_mode = type;
+    filler(buf, name, &st, 0, 0);
 }
 
 /* Without the directory index: the first component below path of every
@@ -884,7 +951,7 @@ static int lr_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     for (size_t i = 0; i < l.n && !l.oom; i++) {
         rd_entry *e = l.v[i];
         if (!(l.plus && e->have_st)) {
-            filler(buf, e->name, NULL, 0, 0);
+            rd_fill_bare(buf, filler, e->name, e->ino, e->type);
             continue;
         }
         struct stat st = e->st;
@@ -896,6 +963,7 @@ static int lr_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
                                   (e->rec_mode & 07777);
             real_st.st_uid = st.st_uid;
             real_st.st_gid = st.st_gid;
+            real_st.st_ino = st.st_ino;
             st = real_st;
         }
         filler(buf, e->name, &st, 0, FUSE_FILL_DIR_PLUS);
@@ -947,10 +1015,17 @@ static int lr_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
             }
             if (!rd_add_name(&l, name))
                 continue;
-            if (l.plus && have_stat)
+            /* No record: the number comes from the path (see LR_INO_ROOT). */
+            char child[PATH_MAX];
+            snprintf(child, sizeof(child), "%s/%s",
+                     strcmp(path, "/") ? path : "", name);
+            uint64_t ino = state_implicit_ino(child);
+            if (l.plus && have_stat) {
+                st.st_ino = ino;
                 filler(buf, name, &st, 0, FUSE_FILL_DIR_PLUS);
-            else
-                filler(buf, name, NULL, 0, 0);
+            } else {
+                rd_fill_bare(buf, filler, name, ino, S_IFDIR);
+            }
         }
         free(names);
     }
@@ -1025,8 +1100,11 @@ static int lr_open(const char *path, struct fuse_file_info *fi)
             file_emptied(s, f, fd);
         pthread_rwlock_unlock(&s->state_lock);
     } else {
-        /* Through the drive's pool too: on a drive that hangs, a read-only
-         * open then gives up (EIO) and reads through parity. */
+        /* Opened after the lock is let go: libfuse holds this path, and
+         * every directory above it, against renames and unlinks until the
+         * open is answered (its tree lock), so the real path still names
+         * f's file.  Through the drive's pool too: on a drive that hangs, a
+         * read-only open then gives up (EIO) and reads through parity. */
         unsigned d = f->drive_idx;
         pthread_rwlock_unlock(&s->state_lock);
         fd = dc_open(s, d, real, backing_flags(fi->flags) & ~O_CREAT, 0);
@@ -1167,8 +1245,18 @@ static int recover_range(lr_state *s, lr_file *f, char *buf, size_t size,
         /* Fail the whole request rather than return a short count: the
          * kernel takes a short read for end of file and hands the caller
          * zeros for the rest. */
-        if (blk >= block_count ||
-            parity_recover_block(s, drive_idx, pos_start + blk, tmp) != 0) {
+        int rr = blk < block_count
+                     ? parity_recover_block(s, drive_idx, pos_start + blk, tmp)
+                     : -1;
+        if (rr != 0) {
+            /* Not the data: the block comes out of parity unlike the one
+             * whose checksum was taken (sums.h). */
+            if (rr == LR_RECOVER_BAD)
+                fprintf(stderr, "liveraid: %s: the block at offset %llu, "
+                                "rebuilt from parity, does not match its "
+                                "checksum: a block it was rebuilt from has "
+                                "gone bad.  Run a scrub.\n", f->vpath,
+                        (unsigned long long)blk * bs);
             free(tmp);
             rc = -EIO;
             goto out;
@@ -1667,7 +1755,9 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
         }
 
         /* A drive that is missing cannot have its part of the directory
-         * moved: its files would keep real paths under the old name. */
+         * moved: its files would keep real paths under the old name.  (What
+         * else it holds of the directory is removed when it is back:
+         * dir_gone_from_absent.) */
         {
             size_t to_len = strlen(to), longest = 0;
             lr_list_node *node;
@@ -1709,6 +1799,18 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
                     return -ENAMETOOLONG;
                 }
             }
+        }
+
+        /* A directory without a record gets one, with what its backing
+         * directory says, so that its inode number moves with it rather
+         * than being made from the new path (see LR_INO_ROOT). */
+        if (!state_find_dir(s, from)) {
+            lr_dir *fd = dir_get_or_create(s, from);
+            if (!fd) {
+                pthread_rwlock_unlock(&s->state_lock);
+                return -ENOMEM;
+            }
+            intent_log_dir(s, fd);
         }
 
         /* What is at the destination decides whether this can be done at
@@ -1802,6 +1904,7 @@ static int lr_rename(const char *from, const char *to, unsigned int flags)
 
         lr_dir_free(dest_rec);
         intent_log_rename(s, from, to);
+        dir_gone_from_absent(s, from);
         touch_parent(s, from);
         touch_parent(s, to);
 
@@ -2032,7 +2135,7 @@ static int lr_rmdir(const char *path)
      * content file does not know?  Only drives that are present and do have
      * the directory are touched: an error from one that never had it says
      * nothing about the directory.  (A backing directory on a missing drive
-     * comes back, empty, with the drive.) */
+     * is removed when the drive is back: dir_gone_from_absent.) */
     unsigned char has[LR_DRIVE_MAX] = { 0 };
     uint64_t untracked[4] = { 0 };
     int any_untracked = 0;
@@ -2081,6 +2184,7 @@ static int lr_rmdir(const char *path)
 
     lr_dir *d = state_remove_dir(s, path);
     intent_log_rmdir(s, path);
+    dir_gone_from_absent(s, path);
     touch_parent(s, path);
     pthread_rwlock_unlock(&s->state_lock);
     lr_dir_free(d);
@@ -2108,7 +2212,7 @@ static int file_grow_positions(lr_state *s, lr_file *f, uint64_t new_blocks,
     uint32_t ostart = 0, ocount = 0;
     int rc = state_file_grow(s, f, new_blocks, dstart, dcount, &ostart, &ocount);
     if (rc == 0 && ocount > 0 && s->journal)
-        journal_mark_dirty_range(s->journal, ostart, ocount);
+        journal_mark_dirty_range(s->journal, f->drive_idx, ostart, ocount);
     return rc;
 }
 
@@ -2182,11 +2286,13 @@ static int lr_truncate(const char *path, off_t size,
             return grc;
         }
         if (s->journal)
-            journal_mark_dirty_range(s->journal, dirty_start, dirty_count);
+            journal_mark_dirty_range(s->journal, f->drive_idx, dirty_start,
+                                     dirty_count);
     } else if (new_blocks < old_blocks) {
         uint32_t old_start = f->parity_pos_start;
         if (s->journal)
-            journal_mark_dirty_range(s->journal, old_start + new_blocks,
+            journal_mark_dirty_range(s->journal, f->drive_idx,
+                                     old_start + new_blocks,
                                      old_blocks - new_blocks);
         free_positions(pa, old_start + new_blocks, old_blocks - new_blocks);
         f->block_count = new_blocks;
@@ -2213,7 +2319,7 @@ static int lr_truncate(const char *path, off_t size,
      * whether or not whole blocks were freed as well. */
     if ((int64_t)size < old_size && new_blocks > 0 && new_blocks <= old_blocks &&
         (uint64_t)size % s->cfg.block_size != 0 && s->journal)
-        journal_mark_dirty_range(s->journal,
+        journal_mark_dirty_range(s->journal, f->drive_idx,
                                  f->parity_pos_start + new_blocks - 1, 1);
 
     intent_log_file(s, f);
@@ -2705,14 +2811,15 @@ static int lr_write2(const char *path, const char *buf, size_t size,
 
         if (f->block_count > 0 && s->journal && n > 0) {
             if (dirty_count > 0)
-                journal_mark_dirty_range(s->journal, dirty_start, dirty_count);
+                journal_mark_dirty_range(s->journal, f->drive_idx, dirty_start,
+                                         dirty_count);
 
             uint64_t first_blk = (uint64_t)offset / bs;
             uint64_t last_blk  = ((uint64_t)offset + (uint64_t)n - 1) / bs;
             if (last_blk >= f->block_count)
                 last_blk = f->block_count - 1;
             if (first_blk <= last_blk)
-                journal_mark_dirty_range(s->journal,
+                journal_mark_dirty_range(s->journal, f->drive_idx,
                                          f->parity_pos_start + (uint32_t)first_blk,
                                          (uint32_t)(last_blk - first_blk + 1));
         }
@@ -2729,6 +2836,7 @@ static int lr_write2(const char *path, const char *buf, size_t size,
 /* The session, for the signal handler; NULL before lr_init and once the
  * shutdown has begun. */
 static struct fuse_session *volatile g_session;
+static struct fuse *g_fuse;     /* atomic; NULL from shutdown on */
 static volatile sig_atomic_t g_exit_requested;
 volatile sig_atomic_t lr_start_failed;
 int lr_exit_status;
@@ -2773,6 +2881,9 @@ void lr_shutdown(lr_state *s)
 
     g_shutting_down = 1;
     g_session       = NULL;
+    /* No more cache drops: the session goes away once this returns, while
+     * the final drain can still restore a block. */
+    __atomic_store_n(&g_fuse, NULL, __ATOMIC_RELEASE);
 
     /* `fusermount3 -u` has already returned.  Whoever starts next (a new
      * mount, an offline rebuild) must wait for the saves below. */
@@ -3152,10 +3263,27 @@ static int lr_removexattr(const char *path, const char *name)
 /*--------------------------------------------------------------------
  * init
  *------------------------------------------------------------------*/
+
+/* A block of the file was restored from parity under the kernel's cache of
+ * it (parity.c): have the kernel drop what it holds, so reads see the
+ * restored bytes.  A file the kernel has not looked up holds nothing. */
+
+static void invalidate_restored(lr_state *s, const char *vpath)
+{
+    (void)s;
+    struct fuse *f = __atomic_load_n(&g_fuse, __ATOMIC_ACQUIRE);
+    if (f)
+        fuse_invalidate_path(f, vpath);
+}
+
 static void *lr_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
-    (void)cfg;
     lr_state *s = g_state;
+
+    /* st_ino and d_ino are the records' numbers, which stay with a file
+     * across renames and remounts (see LR_INO_ROOT), not libfuse's node
+     * IDs, which are handed out in lookup order. */
+    cfg->use_ino = 1;
 
     /* From here on there is state worth saving at exit, and the process is
      * the one that will serve (the pid in the lock file was the parent's if
@@ -3165,6 +3293,8 @@ static void *lr_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     {
         struct fuse_context *ctx = fuse_get_context();
         if (ctx && ctx->fuse) {
+            __atomic_store_n(&g_fuse, ctx->fuse, __ATOMIC_RELEASE);
+            s->on_restore = invalidate_restored;
             g_session = fuse_get_session(ctx->fuse);
             if (g_exit_requested && g_session)
                 fuse_session_exit(g_session);

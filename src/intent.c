@@ -14,6 +14,35 @@
 
 #define LOG_MAGIC "# liveraid log\n"
 
+/* This boot of the machine, from the kernel ("" if it cannot be had).  The
+ * log's header carries it: a log left by another boot means the machine
+ * went down, and records it had not synced may be missing. */
+static void boot_id(char out[48])
+{
+    out[0] = '\0';
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    ssize_t n = read(fd, out, 47);
+    close(fd);
+    if (n <= 0) {
+        out[0] = '\0';
+        return;
+    }
+    out[n] = '\0';
+    out[strcspn(out, "\n")] = '\0';
+}
+
+/* The header: the magic line, the content generation the records follow,
+ * and the boot. */
+static int log_header(char *hdr, size_t sz, unsigned long long gen)
+{
+    char boot[48];
+    boot_id(boot);
+    return snprintf(hdr, sz, LOG_MAGIC "# generation: %llu\n# boot: %s\n",
+                    gen, boot);
+}
+
 /* ------------------------------------------------------------------ */
 /* Appending                                                           */
 /* ------------------------------------------------------------------ */
@@ -148,6 +177,11 @@ void intent_log_rename(lr_state *s, const char *from, const char *to)
     log_path_record(s, "rename", from, to);
 }
 
+void intent_log_gone(lr_state *s, const char *vpath, unsigned drive)
+{
+    log_path_record(s, "gone", s->drives[drive].name, vpath);
+}
+
 /* A short record of numbers, built on the stack: dirty records come with
  * writes, so they must be cheap.  Caller holds il->lock.  Returns 0 or -1. */
 static int append_numbers(lr_intent *il, const char *kind, unsigned long long a,
@@ -166,13 +200,28 @@ static int append_numbers(lr_intent *il, const char *kind, unsigned long long a,
     return 0;
 }
 
-void intent_log_dirty(lr_state *s, uint32_t start, uint32_t count)
+void intent_log_dirty(lr_state *s, uint32_t start, uint32_t count,
+                      unsigned drive)
 {
     lr_intent *il = s->ilog;
     if (!il || count == 0)
         return;
+    if (drive >= s->drive_count) {
+        pthread_mutex_lock(&il->lock);
+        append_numbers(il, "dirty", start, count, 1);
+        pthread_mutex_unlock(&il->lock);
+        return;
+    }
+    /* With the drive whose blocks changed (a name has no '|' or '\\'). */
+    char rec[160];
+    int  n = snprintf(rec, sizeof(rec), "dirty|%u|%u|%s", start, count,
+                      s->drives[drive].name);
+    uint32_t crc = metadata_crc32(rec, (size_t)n);
+    n += snprintf(rec + n, sizeof(rec) - (size_t)n, "|%08X\n", crc);
     pthread_mutex_lock(&il->lock);
-    append_numbers(il, "dirty", start, count, 1);
+    il->appended++;
+    if (write_all(il->fd, rec, (size_t)n) != 0)
+        log_failed(il, "writing to", errno);
     pthread_mutex_unlock(&il->lock);
 }
 
@@ -227,9 +276,8 @@ int intent_compact(lr_state *s, off_t mark, uint64_t gen)
     if (mark < 0)
         return -1;
 
-    char hdr[96];
-    int  hn = snprintf(hdr, sizeof(hdr), LOG_MAGIC "# generation: %llu\n",
-                       (unsigned long long)gen);
+    char hdr[160];
+    int  hn = log_header(hdr, sizeof(hdr), (unsigned long long)gen);
     char tmp[PATH_MAX + 16];
     snprintf(tmp, sizeof(tmp), "%s.tmp", il->path);
 
@@ -346,9 +394,8 @@ int intent_reset(lr_state *s)
     if (!il)
         return 0;
 
-    char hdr[96];
-    int  n = snprintf(hdr, sizeof(hdr), LOG_MAGIC "# generation: %llu\n",
-                      (unsigned long long)s->generation);
+    char hdr[160];
+    int  n = log_header(hdr, sizeof(hdr), (unsigned long long)s->generation);
 
     pthread_mutex_lock(&il->lock);
     int rc = 0;
@@ -407,10 +454,12 @@ void intent_close(lr_state *s, int remove_file)
 /* Recovery                                                            */
 /* ------------------------------------------------------------------ */
 
-/* Remember that parity at [start, start+count) may not match the data. */
-static int add_dirty(lr_state *s, uint32_t start, uint32_t count)
+/* Remember that parity at [start, start+count) may not match the data, the
+ * blocks of `drive` (or LR_ALL_DRIVES) there having changed. */
+static int add_dirty(lr_state *s, uint32_t start, uint32_t count,
+                     unsigned drive)
 {
-    return state_add_recover_dirty(s, start, count);
+    return state_add_recover_dirty(s, start, count, drive);
 }
 
 static int drop_file(lr_state *s, const char *vpath)
@@ -418,7 +467,8 @@ static int drop_file(lr_state *s, const char *vpath)
     lr_file *old = state_remove_file(s, vpath);
     if (!old)
         return 0;
-    int rc = add_dirty(s, old->parity_pos_start, old->block_count);
+    int rc = add_dirty(s, old->parity_pos_start, old->block_count,
+                       old->drive_idx);
     lr_file_free(old);
     return rc;
 }
@@ -447,12 +497,13 @@ static int apply_record(lr_state *s, char *p)
              * outside it.  Not replayed; its positions are recomputed. */
             fprintf(stderr, "intent: a file record for '%s' is not a valid "
                             "path; not replayed\n", f->vpath);
-            int rc = add_dirty(s, f->parity_pos_start, f->block_count);
+            int rc = add_dirty(s, f->parity_pos_start, f->block_count,
+                               f->drive_idx);
             lr_file_free(f);
             return rc;
         }
         if (drop_file(s, f->vpath) != 0 ||
-            add_dirty(s, f->parity_pos_start, f->block_count) != 0) {
+            add_dirty(s, f->parity_pos_start, f->block_count, f->drive_idx) != 0) {
             lr_file_free(f);
             return -1;
         }
@@ -518,15 +569,24 @@ static int apply_record(lr_state *s, char *p)
         lr_dir_free(state_remove_dir(s, to));
         return state_rename_tree(s, from, to);
     }
+    if (strncmp(p, "gone|", 5) == 0)
+        return metadata_parse_gone(s, p + 5);
     if (strncmp(p, "dirty|", 6) == 0) {
         char *end;
         unsigned long long start = strtoull(p + 6, &end, 10);
         if (*end != '|')
             return 0;
-        unsigned long long count = strtoull(end + 1, NULL, 10);
+        unsigned long long count = strtoull(end + 1, &end, 10);
         if (count == 0 || start + count > (1ull << 32))
             return 0;
-        return add_dirty(s, (uint32_t)start, (uint32_t)count);
+        /* The drive whose blocks changed; without one, or one this array
+         * does not have, every drive's. */
+        unsigned drive = LR_ALL_DRIVES;
+        if (*end == '|')
+            for (unsigned d = 0; d < s->drive_count; d++)
+                if (strcmp(s->drives[d].name, end + 1) == 0)
+                    drive = d;
+        return add_dirty(s, (uint32_t)start, (uint32_t)count, drive);
     }
     return 0;   /* a record kind this build does not know: skip it */
 }
@@ -669,7 +729,8 @@ static int reconcile_sizes(lr_state *s, lr_file ***grow_out, unsigned *ngrow_out
         int64_t  common = old_size < (int64_t)st.st_size ? old_size : (int64_t)st.st_size;
         uint32_t first  = (uint32_t)(common / bs);
         if (first < old_blocks &&
-            add_dirty(s, f->parity_pos_start + first, old_blocks - first) != 0) {
+            add_dirty(s, f->parity_pos_start + first, old_blocks - first,
+                      f->drive_idx) != 0) {
             free(grow);
             return -1;
         }
@@ -732,6 +793,20 @@ int intent_recover(lr_state *s, const char *path, lr_intent_recovery *out)
         have_gen = 1;
     }
 
+    /* Left by another boot (or it does not say): the machine went down,
+     * not just this process, and records not yet synced may be lost. */
+    out->other_boot = 1;
+    if (have_gen) {
+        char  *l2  = (char *)memchr(buf + mlen, '\n', len - mlen) + 1;
+        size_t rem = len - (size_t)(l2 - buf);
+        char   now[48];
+        boot_id(now);
+        size_t bl = strlen(now);
+        if (now[0] && rem > 8 + bl && strncmp(l2, "# boot: ", 8) == 0 &&
+            memcmp(l2 + 8, now, bl) == 0 && l2[8 + bl] == '\n')
+            out->other_boot = 0;
+    }
+
     if (have_gen && gen <= s->generation) {
         /* The header's generation or a later marker matches the content
          * file, or (all of the log is older) nothing does. */
@@ -781,10 +856,17 @@ int intent_recover(lr_state *s, const char *path, lr_intent_recovery *out)
         }
         f->parity_pos_start = pos;
         f->block_count      = want;
-        rc = add_dirty(s, pos, want);
+        rc = add_dirty(s, pos, want, f->drive_idx);
     }
     free(grow);
     if (rc != 0) {
+        fprintf(stderr, "liveraid: out of memory recovering from the intent log\n");
+        return -1;
+    }
+
+    /* Records made since the content file was saved carry numbers from
+     * past its next_ino. */
+    if (state_check_inos(s) < 0) {
         fprintf(stderr, "liveraid: out of memory recovering from the intent log\n");
         return -1;
     }

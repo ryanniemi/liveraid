@@ -81,6 +81,12 @@ lr_symlink *metadata_parse_symlink(char *fields, int *err);
 void metadata_put_file(FILE *out, const lr_state *s, const lr_file *file);
 void metadata_put_dir(FILE *out, const lr_dir *dir);
 void metadata_put_symlink(FILE *out, const lr_symlink *sl);
+/* A directory to remove from a drive when it is back (lr_gone):
+ * "gone|DRIVE|VPATH".  metadata_parse_gone takes the text after "gone|"
+ * (modified in place) and adds the entry; 0, or -1 if memory ran out (a
+ * line naming no drive of the config, or no valid path, is skipped). */
+void metadata_put_gone(FILE *out, const lr_state *s, const lr_gone *g);
+int  metadata_parse_gone(lr_state *s, char *fields);
 
 /* Field escaping (backslash, '|' and newline) and the footer's CRC-32. */
 void     metadata_put_escaped(FILE *out, const char *str);

@@ -4,6 +4,7 @@
 #include "journal.h"
 #include "state.h"
 #include "config.h"
+#include "sums.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -548,7 +549,7 @@ static void test_stale_position_refused(void)
     lr_journal j;
     ASSERT_INT_EQ(journal_init(&j, &g_s, 1000, 1), 0);  /* never started */
     g_s.journal = &j;
-    journal_mark_dirty_range(&j, 1, 1);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 1, 1);
 
     unsigned char got[BS];
     ASSERT_INT_EQ(journal_position_stale(&j, 0), 0);
@@ -952,7 +953,7 @@ static void test_scrub_scope(void)
     lr_journal j;
     ASSERT_INT_EQ(journal_init(&j, &g_s, 1000, 1), 0);  /* never started */
     g_s.journal = &j;
-    journal_mark_dirty_range(&j, 1, 1);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 1, 1);
     ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
     ASSERT_INT_EQ(r.parity_mismatches, 0);              /* the journal's to write */
     ASSERT_INT_EQ(r.parity_fixed, 0);
@@ -1011,7 +1012,7 @@ static void test_drain_failure_is_per_level(void)
     ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 1), 0);
     g_s.journal = &j;
     ASSERT_INT_EQ(journal_start(&j), 0);
-    journal_mark_dirty_range(&j, 0, 2);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 0, 2);
     journal_flush(&j);
 
     ASSERT_INT_EQ((int)journal_stale_levels(&j, 0), 0x1);
@@ -1048,7 +1049,7 @@ static void *steady_writer(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (uint32_t pos = 0; !__atomic_load_n(&g_writer_stop, __ATOMIC_ACQUIRE);
          pos = (pos + 1) % 256) {
-        journal_mark_dirty_range(j, pos, 1);
+        journal_mark_dirty_range(j, LR_ALL_DRIVES, pos, 1);
         clock_gettime(CLOCK_MONOTONIC, &t);
         if (t.tv_sec - t0.tv_sec >= 4)
             break;
@@ -1080,7 +1081,7 @@ static void test_flush_not_held_up_by_other_writers(void)
     struct timespec a, b;
     double worst = 0;
     for (int i = 0; i < 3; i++) {
-        journal_mark_dirty_range(&j, 300, 1);
+        journal_mark_dirty_range(&j, LR_ALL_DRIVES, 300, 1);
         clock_gettime(CLOCK_MONOTONIC, &a);
         journal_flush(&j);
         clock_gettime(CLOCK_MONOTONIC, &b);
@@ -1138,7 +1139,7 @@ static void test_failing_level_is_parked(void)
     ASSERT_INT_EQ(journal_init(&j, &g_s, 50, 2), 0);
     g_s.journal = &j;
     ASSERT_INT_EQ(journal_start(&j), 0);
-    journal_mark_dirty_range(&j, 0, N);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 0, N);
     journal_flush(&j);
 
     ASSERT_INT_EQ((int)g_s.parity_valid, 0x2);
@@ -1227,6 +1228,374 @@ static void test_resync_needs_all_data(void)
     fixture_remove();
 }
 
+/* ------------------------------------------------------------------ */
+/* Block checksums                                                      */
+/* ------------------------------------------------------------------ */
+
+static lr_journal g_j;
+
+/* Checksums for the test array: a content path under the root (the files
+ * go beside it), the array's ID, and a journal that is not started (the
+ * drain is called by hand), all emptied. */
+static void sums_setup(void)
+{
+    snprintf(g_s.cfg.content_paths[0], PATH_MAX, "%s/content", g_root);
+    g_s.cfg.content_count = 1;
+    snprintf(g_s.array_id, sizeof(g_s.array_id), "%s", TEST_ARRAY);
+    ASSERT_INT_EQ(journal_init(&g_j, &g_s, 50, 1), 0);
+    g_s.journal = &g_j;
+    ASSERT_INT_EQ(sums_open(&g_s, LR_SUMS_RESET), 0);
+    ASSERT(g_s.sums != NULL);
+}
+
+static void sums_teardown(void)
+{
+    sums_close(&g_s);
+    journal_done(&g_j);
+    g_s.journal = NULL;
+    g_s.cfg.content_count = 0;
+}
+
+/* Overwrite block blk of a real file with junk, as a disk that returns
+ * wrong bytes would; nothing is told. */
+static void damage(const char *path, uint32_t blk, unsigned char how)
+{
+    unsigned char junk[BS];
+    memset(junk, how, BS);
+    int fd = open(path, O_WRONLY);
+    ASSERT(fd >= 0);
+    ASSERT_INT_EQ(pwrite(fd, junk, 64, (off_t)blk * BS + 100), 64);
+    close(fd);
+}
+
+/* A write through the mount: new bytes in block blk, and the mark. */
+static void rewrite(lr_file *f, uint32_t blk, unsigned char how)
+{
+    unsigned char buf[BS];
+    memset(buf, how, BS);
+    int fd = open(f->real_path, O_WRONLY);
+    ASSERT(fd >= 0);
+    ASSERT_INT_EQ(pwrite(fd, buf, BS, (off_t)blk * BS), BS);
+    close(fd);
+    journal_mark_dirty_range(&g_j, f->drive_idx, f->parity_pos_start + blk, 1);
+}
+
+static uint64_t block_sum(const char *path, uint32_t blk)
+{
+    unsigned char buf[BS];
+    read_real(path, blk, buf);
+    return sums_of(buf, BS);
+}
+
+/* Update positions 0..npos-1 by hand, as the drain would; returns how many
+ * were left alone over a checksum.  If none was, nothing is dirty after. */
+static unsigned drain_by_hand(uint32_t npos)
+{
+    void *fp;
+    void **v = lr_alloc_vector((int)(g_s.drive_count + g_ph.levels), BS, &fp);
+    unsigned suspects = 0;
+    for (uint32_t pos = 0; pos < npos; pos++) {
+        int rc = parity_update_position(&g_s, pos, v, NULL);
+        if (rc == LR_UPDATE_SUSPECT)
+            suspects++;
+        else if (rc != 0)
+            suspects += 1000;           /* a failure shows in the count */
+    }
+    free(fp);
+    if (!suspects)
+        journal_clip(&g_j, 0);
+    return suspects;
+}
+
+/* The store: entries kept across a reopen, 0 past the end, emptied when
+ * the header is another array's; read-only opening creates nothing. */
+static void test_sums_store(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    sums_setup();
+
+    ASSERT(sums_of("", 0) != 0);
+    ASSERT(sums_on(&g_s, 0) && sums_on(&g_s, 1));
+    ASSERT(sums_get(&g_s, 1, 5) == 0);
+    sums_put(&g_s, 1, 5, 0x1122334455667788ull);
+    sums_put(&g_s, 0, 0, 7);
+    ASSERT(sums_get(&g_s, 1, 5) == 0x1122334455667788ull);
+    ASSERT(sums_get(&g_s, 1, 4) == 0);
+    ASSERT(sums_get(&g_s, 1, 1000) == 0);
+    ASSERT(sums_get(&g_s, 0, 0) == 7);
+    ASSERT(strcmp(sums_state_word(&g_s), "on") == 0);
+
+    sums_close(&g_s);
+    ASSERT_INT_EQ(sums_open(&g_s, LR_SUMS_KEEP), 0);
+    ASSERT(sums_get(&g_s, 1, 5) == 0x1122334455667788ull);
+    sums_close(&g_s);
+
+    /* Another array's: emptied. */
+    g_s.array_id[0] = 'f';
+    ASSERT_INT_EQ(sums_open(&g_s, LR_SUMS_KEEP), 0);
+    ASSERT(sums_get(&g_s, 1, 5) == 0);
+    ASSERT(sums_get(&g_s, 0, 0) == 0);
+    ASSERT(sums_on(&g_s, 1));
+    sums_put(&g_s, 0, 0, 7);
+    sums_close(&g_s);
+
+    /* Read-only: a missing file is not made, and nothing is written. */
+    char path[PATH_MAX + 32];
+    snprintf(path, sizeof(path), "%s.sums.2", g_s.cfg.content_paths[0]);
+    ASSERT_INT_EQ(unlink(path), 0);
+    ASSERT_INT_EQ(sums_open(&g_s, LR_SUMS_READ), 0);
+    ASSERT(!sums_on(&g_s, 1) && sums_on(&g_s, 0));
+    ASSERT(access(path, F_OK) != 0);
+    sums_put(&g_s, 0, 0, 9);
+    ASSERT(sums_get(&g_s, 0, 0) == 7);
+    ASSERT(strcmp(sums_state_word(&g_s), "partial") == 0);
+    g_s.sums_suspect = 1;
+    ASSERT(strcmp(sums_state_word(&g_s), "suspect") == 0);
+    g_s.sums_suspect = 0;
+
+    sums_teardown();
+    array_close();
+    fixture_remove();
+}
+
+/* Which drives changed at a position: the one marked, all for
+ * LR_ALL_DRIVES; taking clears, putting back restores. */
+static void test_touched_sets(void)
+{
+    fixture_root();
+    array_open(3, 1);
+    sums_setup();
+
+    lr_dmask m;
+    journal_mark_dirty_range(&g_j, 1, 5, 2);
+    journal_peek_touched(&g_j, 6, &m);
+    ASSERT(dm_test(&m, 1) && dm_count(&m) == 1);
+    journal_take_touched(&g_j, 5, &m);
+    ASSERT(dm_test(&m, 1) && dm_count(&m) == 1);
+    journal_take_touched(&g_j, 5, &m);
+    ASSERT(dm_empty(&m));
+    lr_dmask back = { { 0 } };
+    dm_set(&back, 2);
+    journal_put_touched(&g_j, 5, &back);
+    journal_peek_touched(&g_j, 5, &m);
+    ASSERT(dm_test(&m, 2) && dm_count(&m) == 1);
+
+    journal_mark_dirty_range(&g_j, LR_ALL_DRIVES, 70000, 1);   /* another leaf */
+    journal_take_touched(&g_j, 70000, &m);
+    ASSERT_INT_EQ(dm_count(&m), 3);
+    journal_peek_touched(&g_j, 70000, &m);
+    ASSERT(dm_empty(&m));
+
+    sums_teardown();
+    array_close();
+    fixture_remove();
+}
+
+/* The drain computes the checksums of the blocks that changed, and leaves
+ * alone a position where one that did not change no longer matches its
+ * own; with two levels the damaged block comes back from parity although
+ * another drive's block there has changed since. */
+static void test_drain_restores_damage(void)
+{
+    fixture_root();
+    array_open(3, 2);
+    sums_setup();
+    lr_file *f0 = add_file(0, "a", 0, 4, 1, 31);
+    lr_file *f1 = add_file(1, "b", 0, 4, 1, 32);
+    add_file(2, "c", 0, 3, 1, 33);
+    journal_mark_dirty_range(&g_j, LR_ALL_DRIVES, 0, 4);
+    ASSERT_INT_EQ(drain_by_hand(4), 0);
+    for (uint32_t b = 0; b < 4; b++)
+        ASSERT(sums_get(&g_s, 1, b) == block_sum(f1->real_path, b));
+    ASSERT(sums_get(&g_s, 2, 3) == 0);          /* no file there */
+
+    unsigned char want[BS], got[BS];
+    read_real(f1->real_path, 1, want);
+    damage(f1->real_path, 1, 0x5a);
+    rewrite(f0, 1, 0xc3);
+    ASSERT_INT_EQ(drain_by_hand(4), 1);
+    lr_dmask m;
+    journal_peek_touched(&g_j, 1, &m);          /* d0 still to be computed */
+    ASSERT(dm_test(&m, 0) && dm_count(&m) == 1);
+
+    ASSERT_INT_EQ(parity_fix_position(&g_s, 1), LR_FIX_RESTORED);
+    read_real(f1->real_path, 1, got);
+    ASSERT(memcmp(want, got, BS) == 0);
+    ASSERT_INT_EQ(drain_by_hand(4), 0);
+    ASSERT(sums_get(&g_s, 0, 1) == block_sum(f0->real_path, 1));
+
+    /* Parity describes the new block of d0 and the restored one of d1. */
+    char moved[PATH_MAX + 8];
+    snprintf(moved, sizeof(moved), "%s.gone", f1->real_path);
+    ASSERT_INT_EQ(rename(f1->real_path, moved), 0);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 1, 1, got), 0);
+    ASSERT(memcmp(want, got, BS) == 0);
+
+    sums_teardown();
+    array_close();
+    fixture_remove();
+}
+
+/* With one level parity cannot restore a damaged block once another
+ * drive's block at the position has changed: it is kept as it is, and the
+ * drain goes on with it. */
+static void test_drain_keeps_unrestorable(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    sums_setup();
+    lr_file *f0 = add_file(0, "a", 0, 2, 1, 41);
+    lr_file *f1 = add_file(1, "b", 0, 2, 1, 42);
+    journal_mark_dirty_range(&g_j, LR_ALL_DRIVES, 0, 2);
+    ASSERT_INT_EQ(drain_by_hand(2), 0);
+
+    damage(f1->real_path, 0, 0x77);
+    unsigned char bad[BS], got[BS];
+    read_real(f1->real_path, 0, bad);
+    rewrite(f0, 0, 0x11);
+    ASSERT_INT_EQ(drain_by_hand(2), 1);
+    ASSERT_INT_EQ(parity_fix_position(&g_s, 0), LR_FIX_ACCEPTED);
+    ASSERT_INT_EQ(drain_by_hand(2), 0);
+    read_real(f1->real_path, 0, got);
+    ASSERT(memcmp(bad, got, BS) == 0);
+    ASSERT(sums_get(&g_s, 1, 0) == sums_of(bad, BS));
+
+    /* Nothing left to find. */
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+    ASSERT_INT_EQ(r.blocks_damaged, 0);
+
+    sums_teardown();
+    array_close();
+    fixture_remove();
+}
+
+/* A scrub names a damaged block that parity can restore, and a repair puts
+ * it back; parity that is wrong alone is rewritten, a checksum that is
+ * wrong alone is taken from the data. */
+static void test_scrub_damage(void)
+{
+    fixture_root();
+    array_open(3, 1);
+    sums_setup();
+    add_file(0, "a", 0, 3, 1, 51);
+    add_file(1, "b", 0, 3, 1, 52);
+    lr_file *f2 = add_file(2, "c", 0, 3, 1, 53);
+    journal_mark_dirty_range(&g_j, LR_ALL_DRIVES, 0, 3);
+    ASSERT_INT_EQ(drain_by_hand(3), 0);
+
+    unsigned char want[BS], got[BS];
+    read_real(f2->real_path, 2, want);
+    damage(f2->real_path, 2, 0x99);
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.positions_checked, 3);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);
+    ASSERT_INT_EQ(r.blocks_damaged, 1);
+    ASSERT_INT_EQ(r.blocks_restored, 0);
+    read_real(f2->real_path, 2, got);
+    ASSERT(memcmp(want, got, BS) != 0);         /* a scrub writes nothing */
+
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.blocks_damaged, 1);
+    ASSERT_INT_EQ(r.blocks_restored, 1);
+    ASSERT_INT_EQ(r.parity_fixed, 1);
+    ASSERT_INT_EQ(r.read_errors, 0);
+    read_real(f2->real_path, 2, got);
+    ASSERT(memcmp(want, got, BS) == 0);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+
+    /* Parity alone. */
+    unsigned char junk[BS];
+    memset(junk, 0x3c, BS);
+    ASSERT_INT_EQ(pwrite(g_ph.fds[0], junk, BS, LR_PARITY_HDR + BS), BS);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);
+    ASSERT_INT_EQ(r.blocks_damaged, 0);
+    ASSERT_INT_EQ(r.parity_fixed, 1);
+
+    /* The checksum alone: data and parity agree. */
+    sums_put(&g_s, 0, 1, 12345);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 1);
+    ASSERT_INT_EQ(r.blocks_damaged, 1);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.parity_fixed, 1);
+    ASSERT_INT_EQ(r.blocks_restored, 0);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+
+    sums_teardown();
+    array_close();
+    fixture_remove();
+}
+
+/* A block rebuilt from a damaged one does not match its checksum: recovery
+ * says so rather than hand it out. */
+static void test_recover_checks_sum(void)
+{
+    fixture_root();
+    array_open(3, 1);
+    sums_setup();
+    add_file(0, "a", 0, 2, 1, 61);
+    lr_file *f1 = add_file(1, "b", 0, 2, 1, 62);
+    add_file(2, "c", 0, 2, 1, 63);
+    journal_mark_dirty_range(&g_j, LR_ALL_DRIVES, 0, 2);
+    ASSERT_INT_EQ(drain_by_hand(2), 0);
+
+    unsigned char got[BS];
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), 0);
+    damage(f1->real_path, 1, 0x42);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 1, got), LR_RECOVER_BAD);
+    ASSERT_INT_EQ(parity_recover_block(&g_s, 0, 0, got), 0);
+
+    sums_teardown();
+    array_close();
+    fixture_remove();
+}
+
+/* While the checksums are suspect, a block that does not match is taken as
+ * written; a repair that checks everything trusts them again.  Blocks
+ * without checksums get them from a scrub where parity agrees. */
+static void test_suspect_and_unknown(void)
+{
+    fixture_root();
+    array_open(2, 1);
+    lr_file *f0 = add_file(0, "a", 0, 2, 1, 71);
+    lr_file *f1 = add_file(1, "b", 0, 2, 1, 72);
+    ASSERT_INT_EQ(update_all(2), 0);            /* parity, no checksums yet */
+    sums_setup();
+    ASSERT(sums_get(&g_s, 0, 0) == 0);
+
+    lr_scrub_result r;
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+    ASSERT(sums_get(&g_s, 0, 0) == block_sum(f0->real_path, 0));
+    ASSERT(sums_get(&g_s, 1, 1) == block_sum(f1->real_path, 1));
+
+    g_s.sums_suspect = 1;
+    damage(f1->real_path, 0, 0x66);             /* written, unrecorded */
+    rewrite(f0, 0, 0x22);
+    ASSERT_INT_EQ(drain_by_hand(2), 0);
+    ASSERT(sums_get(&g_s, 1, 0) == block_sum(f1->real_path, 0));
+
+    damage(f1->real_path, 1, 0x67);
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 1, NULL), 0);
+    ASSERT_INT_EQ(r.blocks_damaged, 1);
+    ASSERT_INT_EQ(r.blocks_restored, 0);        /* taken as written */
+    ASSERT_INT_EQ(r.parity_fixed, 1);
+    ASSERT_INT_EQ(g_s.sums_suspect, 0);         /* every position checked */
+    ASSERT_INT_EQ(parity_scrub(&g_s, &r, 0, NULL), 0);
+    ASSERT_INT_EQ(r.parity_mismatches, 0);
+
+    sums_teardown();
+    array_close();
+    fixture_remove();
+}
+
 int main(void)
 {
     printf("test_parity\n");
@@ -1257,5 +1626,12 @@ int main(void)
     RUN(test_recover_up_to_np_lost);
     RUN(test_scrub_progress_and_stop);
     RUN(test_repair_cannot_write);
+    RUN(test_sums_store);
+    RUN(test_touched_sets);
+    RUN(test_drain_restores_damage);
+    RUN(test_drain_keeps_unrestorable);
+    RUN(test_scrub_damage);
+    RUN(test_recover_checks_sum);
+    RUN(test_suspect_and_unknown);
     REPORT();
 }

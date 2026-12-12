@@ -77,6 +77,9 @@ typedef struct {
     unsigned dirty;      /* how many records of positions being written */
     unsigned resized;    /* files whose size on disk differed from the record */
     unsigned torn;       /* 1 if the log ended in a damaged line */
+    int      other_boot; /* written during another boot of the machine (or
+                          * it does not say): it went down, and records not
+                          * yet synced then may be missing */
 } lr_intent_recovery;
 
 /*
@@ -110,6 +113,7 @@ void intent_log_symlink(struct lr_state *s, const struct lr_symlink *sl);
 void intent_log_unlink(struct lr_state *s, const char *vpath);
 void intent_log_rmdir(struct lr_state *s, const char *vpath);
 void intent_log_rename(struct lr_state *s, const char *from, const char *to);
+void intent_log_gone(struct lr_state *s, const char *vpath, unsigned drive);
 
 /*
  * Make everything appended so far durable.  Returns 0, or -1 if an append
@@ -118,9 +122,12 @@ void intent_log_rename(struct lr_state *s, const char *from, const char *to);
  */
 int  intent_sync(struct lr_state *s);
 
-/* Append the record of a range of positions becoming dirty.  Caller holds
- * the journal's bitmap_lock; a no-op without a log. */
-void intent_log_dirty(struct lr_state *s, uint32_t start, uint32_t count);
+/* Append the record of a range of positions becoming dirty, the blocks of
+ * `drive` there having changed (LR_ALL_DRIVES: any drive's): "dirty|START|
+ * COUNT|DRIVE", or without the drive field for all.  Caller holds the
+ * journal's bitmap_lock; a no-op without a log. */
+void intent_log_dirty(struct lr_state *s, uint32_t start, uint32_t count,
+                      unsigned drive);
 
 /*
  * Append the marker of generation s->generation: what follows it describes

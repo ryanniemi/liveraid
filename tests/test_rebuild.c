@@ -292,7 +292,7 @@ static void test_rebuild_stale_leaves_file(void)
     char bm[PATH_MAX + 16];
     snprintf(bm, sizeof(bm), "%s.bitmap", s->cfg.content_paths[0]);
     ASSERT_INT_EQ(journal_set_bitmap_path(&j, bm), 0);
-    journal_mark_dirty_range(&j, zpos, 1);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, zpos, 1);
     ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
     journal_done(&j);
     state_done(s);

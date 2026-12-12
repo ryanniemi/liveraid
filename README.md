@@ -65,6 +65,7 @@ storage where total array loss is a worse outcome than partial file loss.
 - **Crash recovery**: namespace changes, and every position whose parity falls behind, are logged as they happen and replayed after an unclean shutdown; the dirty bitmap is saved to disk periodically and restored (see [Unclean shutdown](#unclean-shutdown) for what is and is not covered)
 - **One process per array**: a lock file keeps a second mount or an offline rebuild off a mounted array
 - **Scrub**: `kill -USR1 <pid>` verifies parity against data; `kill -USR2 <pid>` repairs any mismatches
+- **Block checksums**: every data block has a CRC-64; a block that goes bad on its disk without an error is found (by a scrub, or by the parity drain when it reads the block), named with its file, and put back from parity (see [Block checksums](#block-checksums))
 - **Persistent metadata**: content file saved atomically on unmount and periodically (default every 5 min, configurable)
 - **CRC32 integrity**: a content file that is truncated or corrupt is never loaded; with several content paths the newest intact copy is used
 - **Per-level parity health**: a parity file that is missing, replaced or failing is taken out of use on its own, rewritten in full when it is back, and the remaining levels keep protecting the array
@@ -95,7 +96,7 @@ make
 The binary `liveraid` is placed in the current directory.
 
 ```sh
-make test                  # build and run the unit test suite (163 tests, no extra deps)
+make test                  # build and run the unit test suite (174 tests, no extra deps)
 bash tests/integration.sh  # live FUSE integration tests (requires fusermount3, ~500 MiB /tmp);
                            # LIVERAID_BIN=PATH runs them with another build (make tsan)
 make clean                 # remove objects, binary, and test binaries
@@ -179,7 +180,10 @@ a drive, the markers are read:
 
 A drive that loses its marker while mounted (its disk was unmounted
 underneath) is treated as missing from then on. A missing drive whose marker
-comes back is taken back into use within a minute.
+comes back is taken back into use within a minute. Directories removed or
+renamed through the mount while it was missing (or hung) are then removed
+from it too, so they do not come back with it; one that holds files the
+array does not know of is left where it is, with a message in the log.
 
 Each parity file starts with a 4096-byte header naming the array, the level
 and the block size. A parity file that belongs to another array, holds
@@ -288,12 +292,14 @@ rebuilding the array from scratch.
 # Unmount (SIGTERM, SIGINT or SIGHUP to the process does the same)
 fusermount3 -u /srv/array
 
-# Verify parity (read-only, reports mismatches in the log: stderr, or
-# syslog for a background mount; see "Messages" below).  Signal this array's
-# process: `pidof liveraid` would signal every array on the machine.
+# Verify parity and data checksums (read-only, reports mismatches in the
+# log: stderr, or syslog for a background mount; see "Messages" below).
+# Signal this array's process: `pidof liveraid` would signal every array on
+# the machine.
 kill -USR1 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 
-# Repair parity (rewrite any mismatched blocks — use after a machine crash)
+# Repair: put damaged data blocks back from parity and rewrite any
+# mismatched parity blocks (use after a machine crash too).
 # A `liveraid rebuild` ignores both signals.
 kill -USR2 $(pgrep -f 'liveraid -c /etc/liveraid.conf')
 
@@ -322,7 +328,7 @@ echo "status"       | nc -U /var/lib/liveraid/liveraid.content.ctrl
 `status` answers with one line:
 
 ```
-status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- hung=- busy=- scrub=0 scrub_pos=- parity_full=0
+status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- hung=- busy=- scrub=0 scrub_pos=- parity_full=0 checksums=on
 ```
 
 | Key | Meaning |
@@ -340,6 +346,7 @@ status levels=2 valid=1,2 parked=- resync=- dirty=0 stale=0 retry_in=0 absent=- 
 | `scrub` | 1 while a scrub or repair runs, whether started on the socket or by a signal |
 | `scrub_pos` | how far it has got, as `POSITION/END`, or `-` |
 | `parity_full` | 1 while a parity volume is out of space (files cannot grow) |
+| `checksums` | `on`; `suspect` after the machine went down, until a repair has checked every position; `partial` when some drives have none (their checksum file could not be used); `off` with no parity |
 
 The socket serves up to four connections at once, one command each. One
 long command (`rebuild`, `scrub` or `import`) runs at a time: another one
@@ -473,11 +480,62 @@ missing. Namespace changes from those seconds can then be lost, and a block
 written in those seconds that did reach its disk can have parity that is
 out of date with nothing on disk saying so. After such a crash run a repair
 (`kill -USR2`, or `scrub repair` on the control socket) to be sure; the
-mount log reminds you.
+mount log reminds you. The log records which boot of the machine wrote it,
+so liveraid can tell the two cases apart: after the machine went down, the
+block checksums are *suspect* until that repair (see
+[Block checksums](#block-checksums)).
 
 The periodic save does its disk writes with no lock held that the mount
 needs, so writes on the mount do not wait for it, and it is not held up by
 a long parity drain: the interval between two saves stays `bitmap_interval`.
+
+### Block checksums
+
+Each data block has a CRC-64 checksum, taken when the parity drain computes
+parity from the block, so a checksum always describes the block that parity
+describes. They are kept in one file per data drive beside the first content
+path (`PATH.sums.1`, `PATH.sums.2`, … in config order): 8 bytes per block,
+0.003% of the data at the default 256 KiB block size.
+
+A block that reads back with other bytes than were written (a disk or cable
+fault that reports no error) no longer matches its checksum. That is found:
+
+- **by a scrub**, which reads every block. The log names the drive, the file
+  and the offset, and says whether parity can restore the block. A scrub
+  writes nothing; a repair writes the restored block back to its drive (the
+  file's other blocks are untouched) and makes the parity agree. Where parity
+  cannot restore the block (more blocks bad at one position than there are
+  parity levels, or parity that agrees with the bad data), the repair keeps
+  the data as it reads and says so: restore that file from a backup.
+- **by the parity drain**, which reads every drive's block at a position
+  when one of them was written. A block that was not written and no longer
+  matches is not taken into parity: the position is set aside, the block is
+  restored from parity (which still describes it as it was) and written
+  back, and the drain carries on. With one parity level and another drive's
+  block at the position written since, parity cannot restore it; the drain
+  logs an error naming the file, keeps the block as it reads, and goes on.
+- **by a degraded read or a rebuild**: a block rebuilt from parity is checked
+  against its checksum. If it does not match (another drive's block it was
+  rebuilt from is bad), the read fails with `EIO` and the rebuild counts that
+  file as failed, rather than hand out wrong bytes.
+
+A scrub reports a position where a checksum does not match as a mismatch,
+like one where parity does not match, and adds the number of damaged blocks
+to its summary line in the log.
+
+After the machine itself goes down, a block written in its last seconds can
+differ from its checksum without being damaged (the log that would have
+said so was lost). Until a repair has checked every position, the checksums
+are *suspect* (`checksums=suspect` in `status`): a block that does not match
+is taken as written, its checksum is recomputed, and nothing is restored.
+The repair after such a crash, which the mount log asks for, makes them
+trusted again. A daemon that was killed or crashed on a machine that kept
+running does not make them suspect.
+
+Blocks without a checksum (on an array whose out-of-date positions were
+unknown at mount, a drive whose checksum file was lost, or a new drive) get
+one when parity is next computed at their position, or from a scrub where
+parity agrees with them.
 
 ### Files next to the content file
 
@@ -486,6 +544,7 @@ a long parity drain: the interval between two saves stays `bitmap_interval`.
 | `PATH.lock` | Instance lock; holds `running PID` or `stopping PID`. Safe to leave; never delete it while a liveraid process is running. |
 | `PATH.log` | Intent log (see above). Present while mounted; removed by a clean unmount. |
 | `PATH.bitmap` | Positions whose parity is out of date. Written at each periodic save and at unmount (empty when nothing is out of date), beside **every** content path. |
+| `PATH.sums.N` | Block checksums of the Nth data drive (see [Block checksums](#block-checksums)). Losing them loses no data: they are computed again. |
 | `PATH.ctrl` | Control socket (rebuild, scrub, import, status); only the owner may connect. |
 
 `PATH` is the first `content` path, except for the bitmap. Its directory must
@@ -636,6 +695,9 @@ A file that cannot be reconstructed is reported as failed and nothing is put
 in its place; a file already there is left as it is. A block whose parity is
 not current is one such case (`fail PATH parity not current at block N` live,
 `parity is not current at pos N` offline): see [Limitations](#limitations).
+So is a block that does not match its checksum once rebuilt, because a block
+of another drive it was rebuilt from is damaged (`fail PATH checksum mismatch
+at block N` live): see [Block checksums](#block-checksums).
 A live rebuild first waits for pending parity updates; an offline rebuild
 honours the bitmap file left by a crash or by an unmount with a drive missing.
 
@@ -749,14 +811,17 @@ This section lists the limits that are part of the design. Defects found by
 review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 **Parity / recovery**
-- There are no data checksums. A scrub finds positions where data and
-  parity disagree but cannot tell which side is wrong, and a repair makes
-  the parity agree with the data as it reads now: silent corruption on a
-  data drive becomes matching parity and can no longer be undone from it.
-  Scrub and repair log each mismatching position (the first 100 a run)
-  with the files there. Check those files (against a backup, say) before a
-  repair; a drive whose files are corrupt can be rebuilt from parity with
-  `rebuild -o` first.
+- Block checksums find a damaged block only where its checksum and parity
+  still describe it as it was. A block damaged between its own write and
+  the next drain (a few seconds) is checksummed as damaged and goes
+  unnoticed. More bad blocks at one position than there are parity levels
+  cannot be restored, and with one level, neither can a bad block that the
+  drain meets beside a block written on another drive: those are logged
+  with their files and kept as they read. Checksums cover file data only: not
+  metadata, symlinks or extended attributes, and not parity itself (a
+  scrub compares parity with the data instead). After the machine goes
+  down, a block damaged before the repair has checked it is taken as
+  written (see [Block checksums](#block-checksums)).
 - After the machine itself goes down (power, kernel crash), a block written
   in the last few seconds before it, whose data reached the disk before the
   log recording its position did, may have stale parity that nothing on disk
@@ -834,9 +899,18 @@ review and not yet fixed are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
   drives together: each filesystem once, missing drives left out.
   `minfree` and the placement weighting make this less likely, not
   impossible.
-- A directory removed while a drive is missing comes back, empty, when the
-  drive does (its backing directory there was out of reach); remove it
-  again.
+- Inode numbers (`st_ino`, and `d_ino` in listings) are stable: a file,
+  directory or symlink keeps its number through renames, remounts and
+  crashes, and a number is not given to anything else. The exception is a
+  directory that exists only on a drive (made there directly, not through
+  the mount or by `import`): its number comes from its path, and changes if
+  it is renamed, which also gives it a record and a number of its own.
+- Replacing a file by renaming another over it is not quite atomic for a
+  process opening the name at that moment: when two such renames land
+  during one open, the open can fail with `ESTALE` (about once in 100,000
+  opens under a loop that renames over the name as fast as it can; the
+  kernel retries once). Reads and writes through handles already open are
+  not affected.
 - A file can have at most 2³² − 2 blocks (positions are 32-bit): about
   1 PiB at the default 256 KiB block size, 4 TiB at 1 KiB. A truncate or
   write beyond that fails with `EFBIG`.

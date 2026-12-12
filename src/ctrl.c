@@ -1,4 +1,5 @@
 #define _GNU_SOURCE   /* accept4 */
+#include "sums.h"
 #include "ctrl.h"
 #include "dcall.h"
 #include "state.h"
@@ -276,6 +277,8 @@ static int live_rebuild_one_file(lr_ctrl_conn *k,
             }
             ctrl_send(k, rc == LR_RECOVER_STALE
                                 ? "fail %s parity not current at block %u\n"
+                                : rc == LR_RECOVER_BAD
+                                ? "fail %s checksum mismatch at block %u\n"
                                 : "fail %s parity error at block %u\n",
                       shown, blk);
             ok = 0;
@@ -659,12 +662,13 @@ static void live_do_status(lr_ctrl_conn *k)
     ctrl_send(k,
               "status levels=%u valid=%s parked=%s resync=%s dirty=%u "
               "stale=%u retry_in=%u absent=%s hung=%s busy=%s scrub=%d "
-              "scrub_pos=%s parity_full=%d\n",
+              "scrub_pos=%s parity_full=%d checksums=%s\n",
               s->parity ? s->parity->levels : 0, vbuf, pbuf, rbuf,
               js.dirty, js.stale, js.retry_in, absent, hung, busy, js.scrub,
               spos,
               s->parity ? __atomic_load_n(&s->parity->nospace,
-                                          __ATOMIC_RELAXED) : 0);
+                                          __ATOMIC_RELAXED) : 0,
+              sums_state_word(s));
 }
 
 /* Ask the scrub or repair that is running, whoever started it, to stop. */

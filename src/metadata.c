@@ -14,7 +14,7 @@
 #include <libgen.h>
 #include <pthread.h>
 
-#define META_VERSION 1
+#define META_VERSION 2
 
 /* ------------------------------------------------------------------ */
 /* Field escaping                                                      */
@@ -105,6 +105,20 @@ int metadata_vpath_ok(const char *vpath, int root_ok)
     }
 }
 
+/* An inode number field (see LR_INO_ROOT): 0, for one to be handed out,
+ * when it is missing or is not a number a record can have. */
+static uint64_t parse_ino(const char *f)
+{
+    if (!f || *f < '0' || *f > '9')
+        return 0;
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(f, &end, 10);
+    if (errno || *end != '\0' || v <= LR_INO_ROOT || v >= LR_INO_IMPLICIT)
+        return 0;
+    return (uint64_t)v;
+}
+
 /* Split off the next '|'-separated field of *p; NULL when there is none. */
 static char *next_field(char **p)
 {
@@ -135,6 +149,7 @@ lr_file *metadata_parse_file(lr_state *s, char *fields, int *err,
     char *mode_s     = next_field(&p);
     char *uid_s      = next_field(&p);
     char *gid_s      = next_field(&p);
+    char *ino_s      = next_field(&p);
 
     if (drive_name_out)
         drive_name_out[0] = '\0';
@@ -184,6 +199,7 @@ lr_file *metadata_parse_file(lr_state *s, char *fields, int *err,
     file->mode             = (mode_t)strtoul(mode_s, NULL, 8); /* octal */
     file->uid              = (uid_t) strtoul(uid_s,  NULL, 10);
     file->gid              = (gid_t) strtoul(gid_s,  NULL, 10);
+    file->ino              = parse_ino(ino_s);
     return file;
 }
 
@@ -196,6 +212,7 @@ lr_dir *metadata_parse_dir(char *fields, int *err)
     char *gid_s      = next_field(&p);
     char *mtime_s    = next_field(&p);
     char *mtime_ns_s = next_field(&p);
+    char *ino_s      = next_field(&p);
 
     if (!mtime_ns_s) {
         *err = LR_REC_SHORT;
@@ -217,6 +234,7 @@ lr_dir *metadata_parse_dir(char *fields, int *err)
     dir->gid        = (gid_t) strtoul(gid_s,     NULL, 10);
     dir->mtime_sec  = (time_t)strtoll(mtime_s,   NULL, 10);
     dir->mtime_nsec = strtol(mtime_ns_s,         NULL, 10);
+    dir->ino        = parse_ino(ino_s);
     if (!dir->mode)
         dir->mode = S_IFDIR | 0755;
     return dir;
@@ -231,6 +249,7 @@ lr_symlink *metadata_parse_symlink(char *fields, int *err)
     char *mtime_ns_s = next_field(&p);
     char *uid_s      = next_field(&p);
     char *gid_s      = next_field(&p);
+    char *ino_s      = next_field(&p);
 
     if (!gid_s) {
         *err = LR_REC_SHORT;
@@ -252,6 +271,7 @@ lr_symlink *metadata_parse_symlink(char *fields, int *err)
     sl->mtime_nsec = strtol(mtime_ns_s,           NULL, 10);
     sl->uid        = (uid_t)strtoul(uid_s,        NULL, 10);
     sl->gid        = (gid_t)strtoul(gid_s,        NULL, 10);
+    sl->ino        = parse_ino(ino_s);
     return sl;
 }
 
@@ -259,7 +279,7 @@ void metadata_put_file(FILE *out, const lr_state *s, const lr_file *file)
 {
     fprintf(out, "file|%s|", s->drives[file->drive_idx].name);
     put_escaped(out, file->vpath);
-    fprintf(out, "|%lld|%u|%u|%lld|%ld|%o|%u|%u",
+    fprintf(out, "|%lld|%u|%u|%lld|%ld|%o|%u|%u|%llu",
             (long long)file->size,
             file->parity_pos_start,
             file->block_count,
@@ -267,19 +287,21 @@ void metadata_put_file(FILE *out, const lr_state *s, const lr_file *file)
             file->mtime_nsec,
             (unsigned)file->mode,
             (unsigned)file->uid,
-            (unsigned)file->gid);
+            (unsigned)file->gid,
+            (unsigned long long)file->ino);
 }
 
 void metadata_put_dir(FILE *out, const lr_dir *dir)
 {
     fputs("dir|", out);
     put_escaped(out, dir->vpath);
-    fprintf(out, "|%o|%u|%u|%lld|%ld",
+    fprintf(out, "|%o|%u|%u|%lld|%ld|%llu",
             (unsigned)dir->mode,
             (unsigned)dir->uid,
             (unsigned)dir->gid,
             (long long)dir->mtime_sec,
-            dir->mtime_nsec);
+            dir->mtime_nsec,
+            (unsigned long long)dir->ino);
 }
 
 void metadata_put_symlink(FILE *out, const lr_symlink *sl)
@@ -288,9 +310,35 @@ void metadata_put_symlink(FILE *out, const lr_symlink *sl)
     put_escaped(out, sl->vpath);
     fputc('|', out);
     put_escaped(out, sl->target);
-    fprintf(out, "|%lld|%ld|%u|%u",
+    fprintf(out, "|%lld|%ld|%u|%u|%llu",
             (long long)sl->mtime_sec, sl->mtime_nsec,
-            (unsigned)sl->uid, (unsigned)sl->gid);
+            (unsigned)sl->uid, (unsigned)sl->gid,
+            (unsigned long long)sl->ino);
+}
+
+void metadata_put_gone(FILE *out, const lr_state *s, const lr_gone *g)
+{
+    fputs("gone|", out);
+    put_escaped(out, s->drives[g->drive].name);
+    fputc('|', out);
+    put_escaped(out, g->vpath);
+}
+
+int metadata_parse_gone(lr_state *s, char *fields)
+{
+    char *p     = fields;
+    char *dname = next_field(&p);
+    char *vpath = next_field(&p);
+    if (!vpath)
+        return 0;
+    unescape(dname);
+    unescape(vpath);
+    if (strlen(vpath) >= PATH_MAX || !metadata_vpath_ok(vpath, 0))
+        return 0;
+    for (unsigned d = 0; d < s->drive_count; d++)
+        if (strcmp(s->drives[d].name, dname) == 0)
+            return state_add_gone(s, vpath, d);
+    return 0;
 }
 
 void metadata_put_escaped(FILE *out, const char *str)
@@ -621,11 +669,25 @@ int metadata_load(lr_state *s)
             saved_drive_idx++;
             continue;
         }
+        if (strcmp(p, "# checksums: suspect") == 0) {
+            s->sums_suspect = 1;
+            continue;
+        }
+        if (strncmp(p, "# next_ino:", 11) == 0) {
+            /* Records read so far got numbers from next_ino if theirs were
+             * missing: a header after them would be out of place, and
+             * state_check_inos sorts out what that leaves. */
+            char *end;
+            unsigned long long v = strtoull(p + 11, &end, 10);
+            if (end != p + 11 && v < LR_INO_IMPLICIT && v > s->next_ino)
+                s->next_ino = v;
+            continue;
+        }
         /* Skip remaining comments/empty lines */
         if (p[0] == '#' || p[0] == '\0')
             continue;
 
-        /* Directory records: dir|VPATH|MODE|UID|GID|MTIME_SEC|MTIME_NSEC */
+        /* Directory records: dir|VPATH|MODE|UID|GID|MTIME_SEC|MTIME_NSEC|INO */
         if (strncmp(p, "dir|", 4) == 0) {
             int err;
             lr_dir *dir = metadata_parse_dir(p + 4, &err);
@@ -649,7 +711,7 @@ int metadata_load(lr_state *s)
             continue;
         }
 
-        /* Symlink records: symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID */
+        /* Symlink records: symlink|VPATH|TARGET|MTIME_SEC|MTIME_NSEC|UID|GID|INO */
         if (strncmp(p, "symlink|", 8) == 0) {
             int err;
             lr_symlink *sl = metadata_parse_symlink(p + 8, &err);
@@ -674,8 +736,14 @@ int metadata_load(lr_state *s)
             continue;
         }
 
+        /* Directories to remove from drives that are back: gone|DRIVE|VPATH */
+        if (strncmp(p, "gone|", 5) == 0) {
+            if (metadata_parse_gone(s, p + 5) != 0) { rc = -1; break; }
+            continue;
+        }
+
         /* File records:
-         * file|DRIVE|VPATH|SIZE|POS_START|BLOCKS|MTIME_SEC|MTIME_NSEC|MODE|UID|GID */
+         * file|DRIVE|VPATH|SIZE|POS_START|BLOCKS|MTIME_SEC|MTIME_NSEC|MODE|UID|GID|INO */
         if (strncmp(p, "file|", 5) != 0)
             continue;
 
@@ -715,7 +783,8 @@ int metadata_load(lr_state *s)
             int bad = file->block_count > 0 &&
                       (uint64_t)file->parity_pos_start + file->block_count <= UINT32_MAX &&
                       state_add_recover_dirty(s, file->parity_pos_start,
-                                              file->block_count) != 0;
+                                              file->block_count,
+                                              LR_ALL_DRIVES) != 0;
             lr_file_free(file);
             if (bad) {
                 rc = -1;
@@ -866,7 +935,8 @@ int metadata_load(lr_state *s)
         state_rebuild_allocators(s);
     for (size_t k = 0; k < nfix && rc == 0; k++)
         if (fix[k].count > 0 &&
-            state_add_recover_dirty(s, fix[k].start, fix[k].count) != 0)
+            state_add_recover_dirty(s, fix[k].start, fix[k].count,
+                                    LR_ALL_DRIVES) != 0)
             rc = -1;
     for (size_t k = 0; k < nfix && rc == 0; k++) {
         lr_file *ff = fix[k].f;
@@ -879,7 +949,7 @@ int metadata_load(lr_state *s)
         }
         ff->parity_pos_start = pos;
         ff->block_count      = fix[k].want;
-        if (state_add_recover_dirty(s, pos, fix[k].want) != 0)
+        if (state_add_recover_dirty(s, pos, fix[k].want, LR_ALL_DRIVES) != 0)
             rc = -1;
     }
     free(fix);
@@ -889,6 +959,16 @@ int metadata_load(lr_state *s)
     }
     if (nfix > 0)
         state_rebuild_pos_indexes(s);
+
+    /* Every record a number of its own. */
+    int renum = state_check_inos(s);
+    if (renum < 0) {
+        fprintf(stderr, "metadata: out of memory\n");
+        return -1;
+    }
+    if (renum > 0)
+        fprintf(stderr, "metadata: %d record(s) had an inode number another "
+                        "record has; they are given new ones\n", renum);
 
     /* A content file from before these headers existed says nothing about
      * parity: take the configured levels as they are. */
@@ -961,6 +1041,11 @@ static int build_content(lr_state *s, char **out_buf, size_t *out_len)
          * from the records. */
         fprintf(mf, "# drive_next_free: %s %u\n", s->drives[d].name, pa->next_free);
     }
+    fprintf(mf, "# next_ino: %llu\n", (unsigned long long)s->next_ino);
+    /* Blocks may have changed unrecorded (state.h): until a repair, one
+     * that does not match its checksum is taken as written. */
+    if (__atomic_load_n(&s->sums_suspect, __ATOMIC_RELAXED))
+        fprintf(mf, "# checksums: suspect\n");
 
     lr_list_node *node;
     for (node = lr_list_head(&s->file_list); node; node = node->next) {
@@ -973,6 +1058,10 @@ static int build_content(lr_state *s, char **out_buf, size_t *out_len)
     }
     for (node = lr_list_head(&s->symlink_list); node; node = node->next) {
         metadata_put_symlink(mf, (lr_symlink *)node->data);
+        fputc('\n', mf);
+    }
+    for (unsigned g = 0; g < s->gone_count; g++) {
+        metadata_put_gone(mf, s, &s->gone[g]);
         fputc('\n', mf);
     }
 

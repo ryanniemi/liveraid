@@ -1,3 +1,4 @@
+#include "sums.h"
 #include "rebuild.h"
 #include "config.h"
 #include "state.h"
@@ -62,9 +63,15 @@ static int rebuild_one_file(lr_state *s, unsigned drive_idx, lr_file *f,
         pthread_rwlock_unlock(&s->write_lock);
 
         if (rc != 0) {
-            fprintf(stderr, rc == LR_RECOVER_STALE
-                    ? "rebuild:   parity is not current at pos %u\n"
-                    : "rebuild:   parity_recover_block failed at pos %u\n", pos);
+            if (rc == LR_RECOVER_BAD)
+                fprintf(stderr, "rebuild:   block %u (pos %u) does not match "
+                                "its checksum: a block it was rebuilt from "
+                                "has gone bad\n", blk, pos);
+            else
+                fprintf(stderr, rc == LR_RECOVER_STALE
+                        ? "rebuild:   parity is not current at pos %u\n"
+                        : "rebuild:   parity_recover_block failed at pos %u\n",
+                        pos);
             ok = 0;
             break;
         }
@@ -512,7 +519,8 @@ int cmd_rebuild(int argc, char *argv[])
              * that does not describe what the records say: never decode
              * with them. */
             for (unsigned i = 0; i < s->recover_dirty_count; i++)
-                journal_mark_dirty_range(j, s->recover_dirty[i].start,
+                journal_mark_dirty_range(j, s->recover_dirty[i].drive,
+                                         s->recover_dirty[i].start,
                                          s->recover_dirty[i].count);
             s->journal = j;
         } else {
@@ -533,7 +541,15 @@ int cmd_rebuild(int argc, char *argv[])
         fprintf(stderr, "rebuild: no parity level is usable; nothing can be "
                         "reconstructed\n");
 
+    /* Rebuilt blocks are checked against their checksums, where there are
+     * any (the files are only read). */
+    if (sums_open(s, LR_SUMS_READ) != 0) {
+        fprintf(stderr, "rebuild: out of memory\n");
+        s->sums = NULL;
+    }
+
     int rc = do_rebuild(s, drive_idx, overwrite, force_init);
+    sums_close(s);
 
     if (j) {
         s->journal = NULL;

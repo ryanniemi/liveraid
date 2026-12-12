@@ -71,6 +71,17 @@ static lr_file *mkfile(lr_state *s, unsigned d, const char *vpath,
     return f;
 }
 
+/* The drive of the dirty range that holds pos, or -2 if none does (-1 is
+ * LR_ALL_DRIVES). */
+static int dirty_drive(const lr_state *s, uint32_t pos)
+{
+    for (unsigned i = 0; i < s->recover_dirty_count; i++)
+        if (pos >= s->recover_dirty[i].start &&
+            pos <  s->recover_dirty[i].start + s->recover_dirty[i].count)
+            return (int)s->recover_dirty[i].drive;
+    return -2;
+}
+
 static int dirty_has(const lr_state *s, uint32_t pos)
 {
     for (unsigned i = 0; i < s->recover_dirty_count; i++)
@@ -150,6 +161,10 @@ static void test_replay(void)
     intent_log_unlink(&g_s, "/gone");
     intent_log_unlink(&g_s, "/oldlink");
     ASSERT_INT_EQ(intent_sync(&g_s), 0);
+    /* Inode numbers: the saved content file has next_ino 5 (/keep, /gone
+     * and /oldlink hold 2 to 4); what was made since got 5 to 7. */
+    uint64_t keep_ino = state_find_file(&g_s, "/keep")->ino;
+    ASSERT(f->ino == 5 && d->ino == 6 && sl->ino == 7);
     crash();
 
     state_init(&g_s, &g_cfg);
@@ -180,6 +195,10 @@ static void test_replay(void)
     lr_symlink *l = state_find_symlink(&g_s, "/dir/l|nk");
     ASSERT(l != NULL);
     ASSERT(strcmp(l->target, "a\nb") == 0);
+
+    /* Every record has the number it had, and the next is past them all. */
+    ASSERT(k->ino == keep_ino && n->ino == 5 && dd->ino == 6 && l->ino == 7);
+    ASSERT_INT_EQ(g_s.next_ino, 8);
 
     /* Parity is suspect where a file appeared or went away. */
     ASSERT(dirty_has(&g_s, 2) && dirty_has(&g_s, 4));   /* /new */
@@ -420,7 +439,7 @@ static void test_replay_after_marker(void)
     lr_file *f = mkfile(&g_s, 0, "/keep", 5, 1, BS, BS);   /* after it */
     state_insert_file(&g_s, f);
     intent_log_file(&g_s, f);
-    intent_log_dirty(&g_s, 40, 3);
+    intent_log_dirty(&g_s, 40, 3, 1);
     crash();
 
     state_init(&g_s, &g_cfg);
@@ -435,6 +454,8 @@ static void test_replay_after_marker(void)
     lr_file *k = state_find_file(&g_s, "/keep");
     ASSERT(k != NULL && k->parity_pos_start == 5);
     ASSERT(dirty_has(&g_s, 40) && dirty_has(&g_s, 42) && !dirty_has(&g_s, 43));
+    ASSERT_INT_EQ(dirty_drive(&g_s, 40), 1);       /* the drive comes back */
+    ASSERT_INT_EQ(r.other_boot, 0);                 /* this boot's log */
     state_done(&g_s);
     fixture_remove();
 }
@@ -475,7 +496,7 @@ static void test_compact_keeps_later_records(void)
     uint64_t gen;
     off_t mark = checkpoint(1, &gen);
     ASSERT(mark > 0);
-    intent_log_dirty(&g_s, 7, 1);                       /* after the marker */
+    intent_log_dirty(&g_s, 7, 1, LR_ALL_DRIVES);        /* after the marker */
     ASSERT_INT_EQ(intent_compact(&g_s, mark, gen), 0);
     intent_log_unlink(&g_s, "/oldlink");                /* after the cut */
     ASSERT_INT_EQ(intent_sync(&g_s), 0);
@@ -509,6 +530,87 @@ static void test_compact_keeps_later_records(void)
     fixture_remove();
 }
 
+/* Directories to remove from a drive that is back: logged and replayed,
+ * and dropped by a later record that wants the path again. */
+static void test_replay_gone(void)
+{
+    fixture();
+    base_state();
+    ASSERT_INT_EQ(state_add_gone(&g_s, "/away", 1), 0);
+    intent_log_gone(&g_s, "/away", 1);
+    ASSERT_INT_EQ(state_add_gone(&g_s, "/back", 1), 0);
+    intent_log_gone(&g_s, "/back", 1);
+    lr_dir *d = lr_dir_new("/back");
+    d->mode = S_IFDIR | 0755;
+    state_insert_dir(&g_s, d);           /* wanted again */
+    intent_log_dir(&g_s, d);
+    ASSERT_INT_EQ(g_s.gone_count, 1);
+    ASSERT_INT_EQ(intent_sync(&g_s), 0);
+    crash();
+
+    state_init(&g_s, &g_cfg);
+    ASSERT_INT_EQ(metadata_load(&g_s), 0);
+    ASSERT_INT_EQ(g_s.gone_count, 0);
+    lr_intent_recovery r;
+    ASSERT_INT_EQ(intent_recover(&g_s, g_log, &r), 0);
+    ASSERT_INT_EQ(g_s.gone_count, 1);
+    ASSERT(strcmp(g_s.gone[0].vpath, "/away") == 0 && g_s.gone[0].drive == 1);
+    ASSERT(state_find_dir(&g_s, "/back") != NULL);
+    state_done(&g_s);
+    fixture_remove();
+}
+
+/* A log left by another boot of the machine says so (its last records may
+ * be missing); so does one whose header has no boot line. */
+static void test_other_boot(void)
+{
+    fixture();
+    base_state();
+    intent_log_dirty(&g_s, 9, 2, 0);
+    intent_log_dirty(&g_s, 20, 1, LR_ALL_DRIVES);
+    ASSERT_INT_EQ(intent_sync(&g_s), 0);
+    crash();
+
+    /* Rewrite the boot line as another boot's. */
+    char buf[4096];
+    int fd = open(g_log, O_RDONLY);
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    ASSERT(n > 0);
+    buf[n] = '\0';
+    char *b = strstr(buf, "# boot: ");
+    ASSERT(b != NULL && b[8] != '\n');
+    b[8] = b[8] == '0' ? '1' : '0';
+    fd = open(g_log, O_WRONLY | O_TRUNC);
+    ASSERT(write(fd, buf, (size_t)n) == n);
+    close(fd);
+
+    state_init(&g_s, &g_cfg);
+    ASSERT_INT_EQ(metadata_load(&g_s), 0);
+    lr_intent_recovery r;
+    ASSERT_INT_EQ(intent_recover(&g_s, g_log, &r), 0);
+    ASSERT_INT_EQ(r.other_boot, 1);
+    ASSERT_INT_EQ(r.dirty, 2);
+    ASSERT_INT_EQ(dirty_drive(&g_s, 9), 0);
+    ASSERT_INT_EQ(dirty_drive(&g_s, 10), 0);
+    ASSERT_INT_EQ(dirty_drive(&g_s, 20), (int)LR_ALL_DRIVES);
+    state_done(&g_s);
+
+    /* No boot line at all. */
+    char *e = strchr(b, '\n');
+    memmove(b, e + 1, strlen(e + 1) + 1);
+    fd = open(g_log, O_WRONLY | O_TRUNC);
+    ASSERT(write(fd, buf, strlen(buf)) == (ssize_t)strlen(buf));
+    close(fd);
+    state_init(&g_s, &g_cfg);
+    ASSERT_INT_EQ(metadata_load(&g_s), 0);
+    ASSERT_INT_EQ(intent_recover(&g_s, g_log, &r), 0);
+    ASSERT_INT_EQ(r.other_boot, 1);
+    ASSERT_INT_EQ(r.dirty, 2);
+    state_done(&g_s);
+    fixture_remove();
+}
+
 int main(void)
 {
     printf("test_intent\n");
@@ -522,5 +624,7 @@ int main(void)
     RUN(test_replay_after_marker);
     RUN(test_replay_across_unwritten_marker);
     RUN(test_compact_keeps_later_records);
+    RUN(test_replay_gone);
+    RUN(test_other_boot);
     REPORT();
 }

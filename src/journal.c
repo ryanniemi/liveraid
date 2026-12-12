@@ -4,6 +4,7 @@
 #include "metadata.h"
 #include "intent.h"
 #include "drive.h"
+#include "sums.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,6 +109,163 @@ static int bm_merge(uint64_t **dst, uint32_t *dst_words,
     for (uint32_t w = 0; w < src_words; w++)
         (*dst)[w] |= src[w];
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Touched sets: which drives' blocks changed since their checksums     */
+/* ------------------------------------------------------------------ */
+
+#define TOUCH_WORDS (LR_TOUCH_LEAF / 64)
+
+/* Set pos in t.  Returns 1 if it was clear, 0 if set already, -1 if out of
+ * memory.  Caller holds bitmap_lock. */
+static int touch_set_bit(struct touch_set *t, uint32_t pos)
+{
+    uint32_t li = pos / LR_TOUCH_LEAF, bit = pos % LR_TOUCH_LEAF;
+    if (li >= t->nleaf) {
+        uint32_t n = li + 1 > t->nleaf * 2 ? li + 1 : t->nleaf * 2;
+        uint64_t **nl = realloc(t->leaf, n * sizeof(*nl));
+        if (!nl)
+            return -1;
+        t->leaf = nl;
+        uint32_t *nc = realloc(t->count, n * sizeof(*nc));
+        if (!nc)
+            return -1;
+        t->count = nc;
+        for (uint32_t i = t->nleaf; i < n; i++) {
+            t->leaf[i]  = NULL;
+            t->count[i] = 0;
+        }
+        t->nleaf = n;
+    }
+    if (!t->leaf[li] && !(t->leaf[li] = calloc(TOUCH_WORDS, sizeof(uint64_t))))
+        return -1;
+    uint64_t m = 1ull << (bit % 64);
+    if (t->leaf[li][bit / 64] & m)
+        return 0;
+    t->leaf[li][bit / 64] |= m;
+    t->count[li]++;
+    return 1;
+}
+
+/* Test pos in t, and clear it if `clear`; a leaf left empty is freed. */
+static int touch_test(struct touch_set *t, uint32_t pos, int clear)
+{
+    uint32_t li = pos / LR_TOUCH_LEAF, bit = pos % LR_TOUCH_LEAF;
+    if (li >= t->nleaf || !t->leaf[li])
+        return 0;
+    uint64_t m = 1ull << (bit % 64);
+    if (!(t->leaf[li][bit / 64] & m))
+        return 0;
+    if (clear) {
+        t->leaf[li][bit / 64] &= ~m;
+        if (--t->count[li] == 0) {
+            free(t->leaf[li]);
+            t->leaf[li] = NULL;
+        }
+    }
+    return 1;
+}
+
+static void touch_free(struct touch_set *t)
+{
+    for (uint32_t i = 0; i < t->nleaf; i++)
+        free(t->leaf[i]);
+    free(t->leaf);
+    free(t->count);
+    memset(t, 0, sizeof(*t));
+}
+
+/*
+ * A drive's block changed and that could not be recorded: nothing can tell
+ * a block that changed then from one that went bad, so until a full repair
+ * a block that does not match its checksum is taken as changed (sums.h).
+ * Caller holds bitmap_lock.
+ */
+static void touch_lost(lr_journal *j)
+{
+    if (!j->touch_lost)
+        fprintf(stderr, "journal: ERROR: out of memory recording which "
+                        "blocks changed.  Until a repair (SIGUSR2) has "
+                        "checked every position, a block that does not "
+                        "match its checksum is taken as changed, not as "
+                        "damaged.\n");
+    j->touch_lost = 1;
+    __atomic_store_n(&j->state->sums_suspect, 1, __ATOMIC_RELAXED);
+    j->levels_changed = 1;      /* have the worker save the content file */
+}
+
+/* Set pos in the drive's touched set (every drive's for LR_ALL_DRIVES).
+ * Returns 1 if that is news, 0 if not.  Caller holds bitmap_lock. */
+static int touch_mark(lr_journal *j, unsigned drive, uint32_t pos)
+{
+    int r = drive < LR_DRIVE_MAX ? touch_set_bit(&j->touch[drive], pos)
+                                 : bm_set(&j->touch_all, &j->touch_all_words, pos);
+    if (r < 0 && drive < LR_DRIVE_MAX)
+        r = bm_set(&j->touch_all, &j->touch_all_words, pos);
+    if (r < 0) {
+        touch_lost(j);
+        return 1;
+    }
+    return r;
+}
+
+static void touched(lr_journal *j, uint32_t pos, lr_dmask *m, int clear)
+{
+    lr_state *s = j->state;
+    memset(m, 0, sizeof(*m));
+    pthread_mutex_lock(&j->bitmap_lock);
+    int all = bm_test(j->touch_all, j->touch_all_words, pos);
+    if (all && clear)
+        j->touch_all[pos / 64] &= ~(1ull << (pos % 64));
+    for (unsigned d = 0; d < s->drive_count; d++)
+        if (touch_test(&j->touch[d], pos, clear) || all)
+            dm_set(m, d);
+    pthread_mutex_unlock(&j->bitmap_lock);
+}
+
+void journal_take_touched(lr_journal *j, uint32_t pos, lr_dmask *mask)
+{
+    touched(j, pos, mask, 1);
+}
+
+void journal_peek_touched(lr_journal *j, uint32_t pos, lr_dmask *mask)
+{
+    touched(j, pos, mask, 0);
+}
+
+void journal_put_touched(lr_journal *j, uint32_t pos, const lr_dmask *mask)
+{
+    lr_state *s = j->state;
+    pthread_mutex_lock(&j->bitmap_lock);
+    for (unsigned d = 0; d < s->drive_count; d++)
+        if (dm_test(mask, d))
+            touch_mark(j, d, pos);
+    pthread_mutex_unlock(&j->bitmap_lock);
+}
+
+void journal_add_suspect(lr_journal *j, uint32_t pos)
+{
+    pthread_mutex_lock(&j->bitmap_lock);
+    for (uint32_t i = 0; i < j->nsuspects; i++)
+        if (j->suspects[i] == pos) {
+            pthread_mutex_unlock(&j->bitmap_lock);
+            return;
+        }
+    if (j->nsuspects == j->suspects_cap) {
+        uint32_t n = j->suspects_cap ? j->suspects_cap * 2 : 16;
+        uint32_t *ns = realloc(j->suspects, n * sizeof(*ns));
+        if (!ns) {
+            /* Not looked at again: the position stays stale and the drain
+             * finds the same block at its next try. */
+            pthread_mutex_unlock(&j->bitmap_lock);
+            return;
+        }
+        j->suspects     = ns;
+        j->suspects_cap = n;
+    }
+    j->suspects[j->nsuspects++] = pos;
+    pthread_mutex_unlock(&j->bitmap_lock);
 }
 
 /*
@@ -390,8 +548,10 @@ static int load_bitmap_copy(lr_journal *j, const char *path)
     close(fd);
 
     if (!why && words > 0) {
+        /* Which drive changed is not saved: any may have. */
         pthread_mutex_lock(&j->bitmap_lock);
-        if (bm_merge(&j->bitmap, &j->bitmap_words, bm, words) != 0)
+        if (bm_merge(&j->bitmap, &j->bitmap_words, bm, words) != 0 ||
+            bm_merge(&j->touch_all, &j->touch_all_words, bm, words) != 0)
             why = "out of memory";
         pthread_mutex_unlock(&j->bitmap_lock);
     }
@@ -428,19 +588,25 @@ static int journal_bitmap_load(lr_journal *j)
     return 0;
 }
 
-void journal_clip(lr_journal *j, uint32_t limit)
+static void bm_clip(uint64_t *bm, uint32_t words, uint32_t limit)
 {
-    pthread_mutex_lock(&j->bitmap_lock);
-    for (uint64_t pos = limit; pos < (uint64_t)j->bitmap_words * 64; ) {
+    for (uint64_t pos = limit; pos < (uint64_t)words * 64; ) {
         uint32_t w = (uint32_t)(pos / 64);
         if (pos % 64 == 0) {
-            j->bitmap[w] = 0;
+            bm[w] = 0;
             pos += 64;
         } else {
-            j->bitmap[w] &= ~(1ull << (pos % 64));
+            bm[w] &= ~(1ull << (pos % 64));
             pos++;
         }
     }
+}
+
+void journal_clip(lr_journal *j, uint32_t limit)
+{
+    pthread_mutex_lock(&j->bitmap_lock);
+    bm_clip(j->bitmap, j->bitmap_words, limit);
+    bm_clip(j->touch_all, j->touch_all_words, limit);
     pthread_mutex_unlock(&j->bitmap_lock);
 }
 
@@ -480,6 +646,11 @@ static void drain_position(lr_journal *j, uint64_t *batch, uint32_t pos, void **
     int rc = parity_update_position(s, pos, v, &failed);    /* takes state_lock */
     pthread_rwlock_unlock(&s->parity_lock);
 
+    /* A block that had not changed does not match its checksum: the
+     * position stays stale, and the worker looks at it again once the
+     * batch is done. */
+    if (rc == LR_UPDATE_SUSPECT)
+        journal_add_suspect(j, pos);
     if (rc != 0)
         return;
 
@@ -601,6 +772,11 @@ static void levels_changed(lr_journal *j)
     pthread_mutex_unlock(&j->bitmap_lock);
 }
 
+void journal_request_checkpoint(lr_journal *j)
+{
+    levels_changed(j);
+}
+
 /*
  * Too many positions are stale on one level: its disk is full or failing.
  * Stop tracking them one by one and take the whole level out of use.  It is
@@ -703,6 +879,11 @@ static void resync_step(lr_journal *j, void **v, int *more)
         int rc = parity_update_position(s, j->resync_pos, v, &failed);
         pthread_rwlock_unlock(&s->parity_lock);
 
+        /* A block that had not changed does not match its checksum: look
+         * at it now, then do the position again (next time round). */
+        if (rc == LR_UPDATE_SUSPECT &&
+            parity_fix_position(s, j->resync_pos) != LR_FIX_RETRY)
+            continue;
         if (rc != 0) {
             if (!j->resync_data_reported)
                 fprintf(stderr, "journal: parity level(s) %s cannot be "
@@ -741,6 +922,8 @@ static void resync_step(lr_journal *j, void **v, int *more)
     /* A level is only in use once what was written to it is on the disk. */
     uint32_t done = j->resync_levels;
     uint32_t sf   = parity_sync(s->parity) & done;
+    if (s->sums)
+        sums_sync(s);
     if (sf) {
         fprintf(stderr, "journal: syncing parity level(s) %s failed (%s); "
                         "not initialised, will be tried again at the next "
@@ -779,24 +962,36 @@ static void *scrub_thread_fn(void *arg)
     int rc = parity_scrub(j->state, &result, repair, &j->scrub_stop);
 
     const char *what = repair ? "repair" : "scrub";
+    char damage[96] = "";
+    if (rc >= 0 && result.blocks_damaged) {
+        if (repair)
+            snprintf(damage, sizeof(damage),
+                     ", %u block(s) not matching their checksums "
+                     "(%u restored)",
+                     result.blocks_damaged, result.blocks_restored);
+        else
+            snprintf(damage, sizeof(damage),
+                     ", %u block(s) not matching their checksums",
+                     result.blocks_damaged);
+    }
     if (rc < 0)
         fprintf(stderr, "%s: out of memory, nothing checked\n", what);
     else if (repair)
         fprintf(stderr,
                 "repair: %u positions checked, "
-                "%u mismatches, %u fixed, %u read errors%s\n",
+                "%u mismatches, %u fixed, %u read errors%s%s\n",
                 result.positions_checked,
                 result.parity_mismatches,
                 result.parity_fixed,
-                result.read_errors,
+                result.read_errors, damage,
                 rc > 0 ? " (stopped early)" : "");
     else
         fprintf(stderr,
                 "scrub: %u positions checked, "
-                "%u parity mismatches, %u read errors%s\n",
+                "%u parity mismatches, %u read errors%s%s\n",
                 result.positions_checked,
                 result.parity_mismatches,
-                result.read_errors,
+                result.read_errors, damage,
                 rc > 0 ? " (stopped early)" : "");
 
     journal_scrub_end(j);
@@ -1013,6 +1208,28 @@ static void drain_batch(lr_journal *j, uint64_t *old_bm, uint32_t old_words,
     free(positions);
 }
 
+static void fix_suspects(lr_journal *j)
+{
+    pthread_mutex_lock(&j->bitmap_lock);
+    uint32_t *list = j->suspects;
+    uint32_t  n    = j->nsuspects;
+    j->suspects     = NULL;
+    j->nsuspects    = 0;
+    j->suspects_cap = 0;
+    pthread_mutex_unlock(&j->bitmap_lock);
+    if (n == 0) {
+        free(list);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++)
+        parity_fix_position(j->state, list[i]);
+    free(list);
+    pthread_mutex_lock(&j->bitmap_lock);
+    j->retry_pending = 1;
+    j->wake_pending  = 1;
+    pthread_mutex_unlock(&j->bitmap_lock);
+}
+
 static void *worker_thread(void *arg)
 {
     lr_journal *j = (lr_journal *)arg;
@@ -1101,8 +1318,10 @@ static void *worker_thread(void *arg)
             last_drive_chk = cycle_time;
             drives_back = drive_recheck_absent(s) > 0;
         }
-        if (__atomic_exchange_n(&s->drive_answered, 0, __ATOMIC_ACQ_REL))
+        if (__atomic_exchange_n(&s->drive_answered, 0, __ATOMIC_ACQ_REL)) {
             drives_back = 1;        /* a hung drive answers again (dcall.c) */
+            drive_sweep_gone(s);    /* (drive_recheck_absent does this too) */
+        }
 
         /* A parity volume that was full: has room been made? */
         int space_back = 0;
@@ -1193,6 +1412,8 @@ static void *worker_thread(void *arg)
         if (old_bm) {
             drain_batch(j, old_bm, old_words, v);
             sync_failed = parity_sync(s->parity);
+            if (s->sums)
+                sums_sync(s);
         }
 
         /* Whatever is left in the batch could not be updated: keep it as
@@ -1295,6 +1516,11 @@ static void *worker_thread(void *arg)
                         "journal: parity is current again at all positions\n");
             stale_reported = nstale;
         }
+
+        /* Positions the drain left alone over a block that does not match
+         * its checksum: looked at again with writes held off, and tried
+         * again at once whatever came of it. */
+        fix_suspects(j);
 
         /* Whole levels waiting to be written */
         resync_step(j, v, &resync_more);
@@ -1442,29 +1668,40 @@ void journal_done(lr_journal *j)
     free(j->unsynced);
     for (unsigned p = 0; p < LR_LEV_MAX; p++)
         free(j->lvl_stale[p]);
+    for (unsigned d = 0; d < LR_DRIVE_MAX; d++)
+        touch_free(&j->touch[d]);
+    free(j->touch_all);
+    free(j->suspects);
     memset(j, 0, sizeof(*j));
 }
 
-void journal_mark_dirty_range(lr_journal *j, uint32_t start, uint32_t count)
+void journal_mark_dirty_range(lr_journal *j, unsigned drive, uint32_t start,
+                              uint32_t count)
 {
     if (count == 0)
         return;
+    if (drive >= j->state->drive_count)
+        drive = LR_ALL_DRIVES;
     pthread_mutex_lock(&j->bitmap_lock);
     int fresh = 0, lost = 0;
     for (uint32_t i = 0; i < count; i++) {
+        /* Touched first: a drain that finds the bit has the drive too. */
+        if (touch_mark(j, drive, start + i))
+            fresh = 1;
         int r = bm_set(&j->bitmap, &j->bitmap_words, start + i);
         if (r < 0)
             lost = 1;
         else if (r > 0)
             fresh = 1;
     }
-    /* A position that was not dirty yet goes into the intent log too: it
-     * is what tells a mount after a crash where parity was being caught up,
-     * however long ago the bitmap file was saved.  One already dirty has
-     * been logged since the last checkpoint, or is in the bitmap file it
-     * saved. */
+    /* A position that was not dirty yet, or whose drive had not changed
+     * there yet, goes into the intent log too: it is what tells a mount
+     * after a crash where parity was being caught up (and whose checksums
+     * are to be recomputed, not checked), however long ago the bitmap file
+     * was saved.  One already dirty for that drive has been logged since
+     * the last checkpoint, or is in the bitmap file it saved. */
     if (fresh || lost)
-        intent_log_dirty(j->state, start, count);
+        intent_log_dirty(j->state, start, count, drive);
     if (lost)
         journal_lost(j);
     /* No signal here: drain is timer-driven so the periodic save fires first

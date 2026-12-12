@@ -58,8 +58,8 @@ static void test_flush_drains(void)
     journal_flush(&j);                       /* nothing dirty */
     ASSERT(now_s() - t0 < PROMPT_S);
 
-    journal_mark_dirty_range(&j, 0, 100);
-    journal_mark_dirty_range(&j, 5000, 3);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 0, 100);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 5000, 3);
     t0 = now_s();
     journal_flush(&j);
     ASSERT(now_s() - t0 < PROMPT_S);
@@ -82,7 +82,7 @@ static void test_repeated_flush_is_prompt(void)
 
     double worst = 0;
     for (int i = 0; i < 2000 && worst < PROMPT_S; i++) {
-        journal_mark_dirty_range(&j, (uint32_t)i, 4);
+        journal_mark_dirty_range(&j, LR_ALL_DRIVES, (uint32_t)i, 4);
         double t0 = now_s();
         journal_flush(&j);
         double t = now_s() - t0;
@@ -105,7 +105,7 @@ static void test_shutdown_is_prompt(void)
         lr_journal j;
         ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
         ASSERT_INT_EQ(journal_start(&j), 0);
-        journal_mark_dirty_range(&j, (uint32_t)i, 4);
+        journal_mark_dirty_range(&j, LR_ALL_DRIVES, (uint32_t)i, 4);
         double t0 = now_s();
         journal_flush(&j);
         journal_done(&j);
@@ -128,7 +128,7 @@ static void test_scrub_request_is_prompt(void)
 
     double worst = 0;
     for (int i = 0; i < 20 && worst < PROMPT_S; i++) {
-        journal_mark_dirty_range(&j, (uint32_t)i, 4);
+        journal_mark_dirty_range(&j, LR_ALL_DRIVES, (uint32_t)i, 4);
         journal_flush(&j);              /* leaves the worker finishing a cycle */
         double t0 = now_s();
         journal_scrub_request(&j);
@@ -286,7 +286,7 @@ static void test_bitmap_copies(void)
 
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
     ASSERT_INT_EQ(journal_set_bitmap_paths(&j, paths, 2), 1);     /* none */
-    journal_mark_dirty_range(&j, 10, 1);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 10, 1);
     ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
     ASSERT_INT_EQ(access(paths[0], F_OK), 0);
     ASSERT_INT_EQ(access(paths[1], F_OK), 0);
@@ -445,10 +445,10 @@ static void test_bitmap_save(void)
     lr_journal j;
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
     ASSERT_INT_EQ(journal_set_bitmap_path(&j, path), 0);
-    journal_mark_dirty_range(&j, 70, 3);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 70, 3);
     /* And one far out (past 2^26, beyond an earlier loader limit). */
     const uint32_t far = 67108864u + 5;
-    journal_mark_dirty_range(&j, far, 1);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, far, 1);
     ASSERT_INT_EQ(journal_save_bitmap(&j), 0);
     ASSERT_INT_EQ(access(path, F_OK), 0);
     journal_done(&j);                                   /* never started: file kept */
@@ -476,7 +476,7 @@ static void test_bitmap_save(void)
     /* A path that cannot be written is an error, not silence. */
     ASSERT_INT_EQ(journal_init(&j, &g_test_state, INTERVAL_MS, 1), 0);
     ASSERT_INT_EQ(journal_set_bitmap_path(&j, "/tmp/lr_no_such_dir/bitmap"), 0);
-    journal_mark_dirty_range(&j, 1, 1);
+    journal_mark_dirty_range(&j, LR_ALL_DRIVES, 1, 1);
     ASSERT_INT_EQ(journal_save_bitmap(&j), -1);
     journal_done(&j);
 
@@ -529,10 +529,10 @@ static void test_checkpoint_and_log(void)
     ASSERT_INT_EQ(journal_checkpoint(&g_test_state), 0);
     ASSERT_INT_EQ(intent_open(&g_test_state, log), 0);
 
-    journal_mark_dirty_range(j, 10, 3);        /* logged, then saved */
+    journal_mark_dirty_range(j, LR_ALL_DRIVES, 10, 3);        /* logged, then saved */
     ASSERT_INT_EQ(journal_checkpoint(&g_test_state), 0);
-    journal_mark_dirty_range(j, 11, 1);        /* dirty already: not logged */
-    journal_mark_dirty_range(j, 50, 2);        /* logged after the checkpoint */
+    journal_mark_dirty_range(j, LR_ALL_DRIVES, 11, 1);        /* dirty already: not logged */
+    journal_mark_dirty_range(j, LR_ALL_DRIVES, 50, 2);        /* logged after the checkpoint */
     ASSERT_INT_EQ(intent_sync(&g_test_state), 0);
 
     /* "Crash": nothing more is saved. */

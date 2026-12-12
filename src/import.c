@@ -63,7 +63,7 @@ lr_file *import_adopt_file(lr_state *s, unsigned d, const char *vpath,
     state_insert_file(s, f);
     state_index_update(s, f, 0, 0);
     if (blocks > 0 && s->journal)
-        journal_mark_dirty_range(s->journal, pos, blocks);
+        journal_mark_dirty_range(s->journal, d, pos, blocks);
     intent_log_file(s, f);
     return f;
 }
@@ -112,6 +112,37 @@ static void adopt_symlink(walk_ctx *w, const char *vpath, const char *real,
     w->r->symlinks++;
 }
 
+/* A directory gets a record of its own, with the mode, owner and time it
+ * has on the drive: like a file, it then keeps its inode number (see
+ * LR_INO_ROOT) when it is renamed, rather than having one made from its
+ * path. */
+static void adopt_dir(walk_ctx *w, const char *vpath, const char *real,
+                      const struct stat *st)
+{
+    lr_state *s = w->s;
+    if (w->live)
+        pthread_rwlock_wrlock(&s->state_lock);
+    struct stat now = *st;
+    if (import_path_free(s, vpath) &&
+        (!w->live || (dc_lstat(s, w->d, real, &now) == 0 &&
+                      S_ISDIR(now.st_mode)))) {
+        lr_dir *dir = lr_dir_new(vpath);
+        if (!dir) {
+            w->oom = 1;
+        } else {
+            dir->mode       = now.st_mode;
+            dir->uid        = now.st_uid;
+            dir->gid        = now.st_gid;
+            dir->mtime_sec  = now.st_mtim.tv_sec;
+            dir->mtime_nsec = now.st_mtim.tv_nsec;
+            state_insert_dir(s, dir);
+            intent_log_dir(s, dir);
+        }
+    }
+    if (w->live)
+        pthread_rwlock_unlock(&s->state_lock);
+}
+
 static void walk(walk_ctx *w, char *real, size_t real_len,
                  char *vpath, size_t vpath_len)
 {
@@ -155,7 +186,9 @@ static void walk(walk_ctx *w, char *real, size_t real_len,
         }
 
         if (S_ISDIR(st.st_mode)) {
-            walk(w, real, rl + nl, vpath, vpath_len + 1 + nl);
+            adopt_dir(w, vpath, real, &st);
+            if (!w->oom)
+                walk(w, real, rl + nl, vpath, vpath_len + 1 + nl);
             goto next;
         }
         if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
@@ -228,6 +261,29 @@ int import_untracked(lr_state *s, const uint64_t drive_mask[4],
         snprintf(vpath, sizeof(vpath), "%s", strcmp(subtree, "/") ? subtree : "");
 
         walk_ctx w = { s, d, live, rst.st_dev, r, 0 };
+
+        /* The directory the walk starts from, and those above it, get
+         * records as the ones below it do (adopt_dir). */
+        for (size_t k = 1; vpath[0] && !w.oom; k++) {
+            if (vpath[k] != '/' && vpath[k] != '\0')
+                continue;
+            char save = vpath[k];
+            vpath[k] = '\0';
+            char upper[PATH_MAX];
+            struct stat ust;
+            if (snprintf(upper, sizeof(upper), "%s%s", s->drives[d].dir,
+                         vpath + 1) < (int)sizeof(upper) &&
+                (live ? dc_lstat(s, d, upper, &ust) : lstat(upper, &ust)) == 0 &&
+                S_ISDIR(ust.st_mode) && ust.st_dev == rst.st_dev &&
+                !drive_is_reserved(s, vpath))
+                adopt_dir(&w, vpath, upper, &ust);
+            vpath[k] = save;
+            if (save == '\0')
+                break;
+        }
+        if (w.oom)
+            return -1;
+
         walk(&w, real, strlen(real), vpath, strlen(vpath));
         if (w.oom)
             return -1;

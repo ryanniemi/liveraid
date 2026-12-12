@@ -54,7 +54,8 @@ int state_init(lr_state *s, const lr_config *cfg)
     lr_hash_init(&s->dnode_table);
     s->dindex_bad = s->dnode_table.buckets == NULL;
 
-    s->lock_fd = -1;
+    s->lock_fd  = -1;
+    s->next_ino = LR_INO_ROOT + 1;
 
     /* All three locks have many shared holders and exclusive ones that must
      * not starve: parity_lock and write_lock (drain threads and writers;
@@ -123,6 +124,12 @@ void state_done(lr_state *s)
 
     dindex_clear(s);
     lr_hash_done(&s->dnode_table);
+
+    for (i = 0; i < s->gone_count; i++)
+        free(s->gone[i].vpath);
+    free(s->gone);
+    s->gone = NULL;
+    s->gone_count = s->gone_cap = 0;
 
     for (i = 0; i < s->drive_count; i++)
         alloc_done(&s->drives[i].pos_alloc);
@@ -426,8 +433,30 @@ int state_dir_children(lr_state *s, const char *vpath,
     return 0;
 }
 
+/* A record is being made at vpath (self: a directory, or a directory renamed
+ * there): directories to remove from drives at the paths above it, and at
+ * vpath itself for a directory, are wanted again (lr_gone). */
+static void gone_wanted(lr_state *s, const char *vpath, int self)
+{
+    size_t n = strlen(vpath);
+    for (unsigned i = 0; i < s->gone_count; ) {
+        const char *g  = s->gone[i].vpath;
+        size_t      gl = strlen(g);
+        int hit = gl == n ? self && memcmp(g, vpath, n) == 0
+                          : gl < n && memcmp(g, vpath, gl) == 0 && vpath[gl] == '/';
+        if (hit)
+            state_drop_gone(s, i);
+        else
+            i++;
+    }
+}
+
 void state_insert_file(lr_state *s, lr_file *f)
 {
+    if (!f->ino)
+        f->ino = s->next_ino++;
+    if (s->gone_count)
+        gone_wanted(s, f->vpath, 0);
     uint32_t h = lr_hash_string(f->vpath);
     lr_hash_insert(&s->file_table, &f->vpath_node, f, h);
     lr_list_insert_tail(&s->file_list, &f->list_node, f);
@@ -475,6 +504,10 @@ static int dir_find_compare(const void *arg, const void *obj)
 
 void state_insert_dir(lr_state *s, lr_dir *d)
 {
+    if (!d->ino)
+        d->ino = s->next_ino++;
+    if (s->gone_count)
+        gone_wanted(s, d->vpath, 1);
     uint32_t h = lr_hash_string(d->vpath);
     lr_hash_insert(&s->dir_table, &d->vpath_node, d, h);
     lr_list_insert_tail(&s->dir_list, &d->list_node, d);
@@ -511,6 +544,10 @@ static int symlink_find_compare(const void *arg, const void *obj)
 
 void state_insert_symlink(lr_state *s, lr_symlink *sl)
 {
+    if (!sl->ino)
+        sl->ino = s->next_ino++;
+    if (s->gone_count)
+        gone_wanted(s, sl->vpath, 0);
     uint32_t h = lr_hash_string(sl->vpath);
     lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl, h);
     lr_list_insert_tail(&s->symlink_list, &sl->list_node, sl);
@@ -544,6 +581,8 @@ void state_move_symlink(lr_state *s, lr_symlink *sl, char *to)
     lr_hash_insert(&s->symlink_table, &sl->vpath_node, sl,
                    lr_hash_string(sl->vpath));
     dindex_add(s, sl->vpath);
+    if (s->gone_count)
+        gone_wanted(s, sl->vpath, 0);
 }
 
 unsigned state_pick_drive(lr_state *s)
@@ -1137,6 +1176,8 @@ int state_rename_tree(lr_state *s, const char *from, const char *to)
     free(nv);
     free(nr);
     tree_done(&t);
+    if (s->gone_count)
+        gone_wanted(s, to, 1);
     return 0;
 
 oom:
@@ -1191,13 +1232,14 @@ void state_rebuild_allocators(lr_state *s)
     }
 }
 
-int state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count)
+int state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count,
+                            unsigned drive)
 {
     if (count == 0)
         return 0;
     if (s->recover_dirty_count == s->recover_dirty_cap) {
         unsigned ncap = s->recover_dirty_cap ? s->recover_dirty_cap * 2 : 64;
-        lr_extent *n = realloc(s->recover_dirty, ncap * sizeof(*n));
+        lr_dirty_range *n = realloc(s->recover_dirty, ncap * sizeof(*n));
         if (!n)
             return -1;
         s->recover_dirty     = n;
@@ -1205,6 +1247,7 @@ int state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count)
     }
     s->recover_dirty[s->recover_dirty_count].start = start;
     s->recover_dirty[s->recover_dirty_count].count = count;
+    s->recover_dirty[s->recover_dirty_count].drive = drive;
     s->recover_dirty_count++;
     return 0;
 }
@@ -1253,4 +1296,108 @@ int state_file_grow(lr_state *s, lr_file *f, uint64_t new_blocks,
     f->block_count = nb;
     state_index_update(s, f, start, old);
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Inode numbers                                                       */
+/* ------------------------------------------------------------------ */
+
+uint64_t state_implicit_ino(const char *vpath)
+{
+    /* FNV-1a over the path, then a 64-bit finaliser (splitmix64) so that
+     * paths differing only at the end spread over the whole range. */
+    uint64_t h = 14695981039346656037ull;
+    for (const unsigned char *c = (const unsigned char *)vpath; *c; c++)
+        h = (h ^ *c) * 1099511628211ull;
+    h ^= h >> 30;  h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;  h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return LR_INO_IMPLICIT | (h & (LR_INO_IMPLICIT - 1));
+}
+
+typedef struct {
+    uint64_t  ino;
+    uint64_t *slot;     /* where the record keeps it */
+    size_t    order;    /* place in the lists: the first keeps a number */
+} ino_ref;
+
+static int ino_ref_cmp(const void *a, const void *b)
+{
+    const ino_ref *x = a, *y = b;
+    if (x->ino != y->ino)
+        return x->ino < y->ino ? -1 : 1;
+    return x->order < y->order ? -1 : x->order > y->order;
+}
+
+int state_check_inos(lr_state *s)
+{
+    size_t n = (size_t)s->file_list.count + s->dir_list.count +
+               s->symlink_list.count;
+    if (n == 0)
+        return 0;
+    ino_ref *v = malloc(n * sizeof(*v));
+    if (!v)
+        return -1;
+
+    size_t k = 0;
+    lr_list_node *node;
+    for (node = lr_list_head(&s->file_list); node; node = node->next, k++)
+        v[k] = (ino_ref){ ((lr_file *)node->data)->ino,
+                          &((lr_file *)node->data)->ino, k };
+    for (node = lr_list_head(&s->dir_list); node; node = node->next, k++)
+        v[k] = (ino_ref){ ((lr_dir *)node->data)->ino,
+                          &((lr_dir *)node->data)->ino, k };
+    for (node = lr_list_head(&s->symlink_list); node; node = node->next, k++)
+        v[k] = (ino_ref){ ((lr_symlink *)node->data)->ino,
+                          &((lr_symlink *)node->data)->ino, k };
+    qsort(v, n, sizeof(*v), ino_ref_cmp);
+
+    /* Past every number held, so that a new one is nobody's. */
+    for (k = 0; k < n; k++)
+        if (v[k].ino < LR_INO_IMPLICIT && v[k].ino >= s->next_ino)
+            s->next_ino = v[k].ino + 1;
+
+    int renumbered = 0;
+    for (k = 0; k < n; k++) {
+        int bad = v[k].ino <= LR_INO_ROOT || v[k].ino >= LR_INO_IMPLICIT ||
+                  (k > 0 && v[k].ino == v[k - 1].ino);
+        if (bad) {
+            *v[k].slot = s->next_ino++;
+            renumbered++;
+        }
+    }
+    free(v);
+    return renumbered;
+}
+
+/* ------------------------------------------------------------------ */
+/* Directories to remove from drives that are back                     */
+/* ------------------------------------------------------------------ */
+
+int state_add_gone(lr_state *s, const char *vpath, unsigned d)
+{
+    for (unsigned i = 0; i < s->gone_count; i++)
+        if (s->gone[i].drive == d && strcmp(s->gone[i].vpath, vpath) == 0)
+            return 0;
+    if (s->gone_count == s->gone_cap) {
+        unsigned nc = s->gone_cap ? s->gone_cap * 2 : 8;
+        lr_gone *g = realloc(s->gone, nc * sizeof(*g));
+        if (!g)
+            return -1;
+        s->gone     = g;
+        s->gone_cap = nc;
+    }
+    char *v = strdup(vpath);
+    if (!v)
+        return -1;
+    s->gone[s->gone_count].vpath = v;
+    s->gone[s->gone_count].drive = d;
+    s->gone_count++;
+    return 0;
+}
+
+void state_drop_gone(lr_state *s, unsigned i)
+{
+    free(s->gone[i].vpath);
+    s->gone[i] = s->gone[--s->gone_count];
 }

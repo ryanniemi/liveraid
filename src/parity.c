@@ -2,6 +2,7 @@
 #include "parity.h"
 #include "dcall.h"
 #include "journal.h"
+#include "sums.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -551,13 +552,17 @@ static int block_src_read(lr_state *s, unsigned d, const block_src *b,
     return dc_read_block(s, d, b->path, b->offset, b->want, buf, bs);
 }
 
-/* Both steps at once.  Caller holds state_lock. */
-static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
+/* Both steps at once.  Caller holds state_lock.  *has (if not NULL) says
+ * whether a file's bytes are there. */
+static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf,
+                           int *has)
 {
     block_src b;
     if (block_src_find(s, d, pos, &b) != 0)
         return -1;
     int rc = block_src_read(s, d, &b, buf);
+    if (has)
+        *has = b.path != NULL;
     free(b.path);
     return rc;
 }
@@ -583,10 +588,13 @@ static int read_data_block(lr_state *s, unsigned d, uint32_t pos, void *buf)
  * that cannot be raced.
  *
  * Returns 0, or -1 when a block that should be there cannot be read (or
- * memory ran out).
+ * memory ran out).  On 0, *data (if not NULL) holds the drives that have a
+ * file's bytes at pos (the others read as zeros).
  */
-static int read_position(lr_state *s, uint32_t pos, void **v)
+static int read_position(lr_state *s, uint32_t pos, void **v, lr_dmask *data)
 {
+    if (data)
+        memset(data, 0, sizeof(*data));
     unsigned  nd = s->drive_count;
     block_src src[LR_DRIVE_MAX];
 
@@ -616,18 +624,27 @@ static int read_position(lr_state *s, uint32_t pos, void **v)
             again = found && !block_src_same(&src[bad], &now);
             free(now.path);
         }
-        for (unsigned d = 0; d < nd; d++)
+        for (unsigned d = 0; d < nd; d++) {
+            if (data && src[d].path)
+                dm_set(data, d);
             free(src[d].path);
+        }
         if (oom)
             return -1;
         if (!again)
             return bad < nd ? -1 : 0;
+        if (data)
+            memset(data, 0, sizeof(*data));
     }
 
     int rc = 0;
     pthread_rwlock_rdlock(&s->state_lock);
-    for (unsigned d = 0; d < nd && rc == 0; d++)
-        rc = read_data_block(s, d, pos, v[d]);
+    for (unsigned d = 0; d < nd && rc == 0; d++) {
+        int has = 0;
+        rc = read_data_block(s, d, pos, v[d], &has);
+        if (data && has)
+            dm_set(data, d);
+    }
     pthread_rwlock_unlock(&s->state_lock);
     return rc;
 }
@@ -649,11 +666,60 @@ int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
     if (np == 0 || !s->parity)
         return 0;
 
+    /* The drives whose blocks here changed since their checksums were
+     * computed: theirs are computed now.  Taken before the blocks are read,
+     * so a write that lands after the read marks its drive again. */
+    int      sums = s->sums != NULL && s->journal != NULL;
+    lr_dmask touched, data, put;
+    memset(&put, 0, sizeof(put));
+    if (sums)
+        journal_take_touched(s->journal, pos, &touched);
+
     /* Fill data slots scratch_v[0..nd-1].  If any block is unreadable the
      * stored parity is left alone: it is the only description of that block
      * there is, and the caller keeps the position marked stale. */
-    if (read_position(s, pos, scratch_v) != 0)
+    if (read_position(s, pos, scratch_v, &data) != 0) {
+        if (sums)
+            journal_put_touched(s->journal, pos, &touched);
         return -1;
+    }
+
+    /* A block that has not changed must still match its checksum.  One
+     * that does not has gone bad on its drive (or was written by a write
+     * whose mark has not landed yet): parity computed from it would make
+     * the damage permanent, so nothing is written, and the caller has the
+     * position looked at again with writes held off (parity_fix_position).
+     * An unknown checksum is computed now, from the data as it is; so is
+     * every one while the checksums are suspect (state.h). */
+    uint64_t sum[LR_DRIVE_MAX];
+    if (sums) {
+        int suspect = __atomic_load_n(&s->sums_suspect, __ATOMIC_RELAXED);
+        int bad = 0;
+        for (unsigned d = 0; d < nd && !bad; d++) {
+            int has = dm_test(&data, d);
+            if (dm_test(&touched, d)) {
+                sum[d] = has ? sums_of(scratch_v[d], block_size) : 0;
+                dm_set(&put, d);
+                continue;
+            }
+            if (!has || !sums_on(s, d))
+                continue;
+            uint64_t want = sums_get(s, d, pos);
+            uint64_t now  = sums_of(scratch_v[d], block_size);
+            if (now == want)
+                continue;
+            if (want == 0 || suspect) {
+                sum[d] = now;
+                dm_set(&put, d);
+                continue;
+            }
+            bad = 1;
+        }
+        if (bad) {
+            journal_put_touched(s->journal, pos, &touched);
+            return LR_UPDATE_SUSPECT;
+        }
+    }
 
     /* Compute parity into scratch_v[nd..nd+np-1] */
     ec_encode_data((int)block_size, (int)nd, (int)np,
@@ -673,12 +739,79 @@ int parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
             parity_note_errno(s->parity, p, errno);
         }
     }
+
+    /* The checksums of the blocks parity was just computed from. */
+    for (unsigned d = 0; sums && d < nd; d++)
+        if (dm_test(&put, d))
+            sums_put(s, d, pos, sum[d]);
     return 0;
 }
 
 /* ------------------------------------------------------------------ */
 /* Block recovery                                                       */
 /* ------------------------------------------------------------------ */
+
+/*
+ * Decode the blocks of the drives failed[0..nfailed-1] (in increasing order)
+ * at one position: v[d] holds every other drive's block, pblk[i] the stored
+ * block of parity level lvl[i].  The decoded blocks go into v[failed[i]].
+ * Any nfailed rows of the Cauchy matrix decode.  Returns 0, or -1 if memory
+ * ran out or the matrix cannot be inverted.
+ */
+static int decode_blocks(lr_state *s, void **v, const int *failed, int nfailed,
+                         const int *lvl, void **pblk)
+{
+    unsigned nd         = s->drive_count;
+    uint32_t block_size = s->cfg.block_size;
+    uint8_t *enc_matrix = s->parity->enc_matrix;
+
+    uint8_t *dec_matrix  = malloc(nd * nd);
+    uint8_t *inv_matrix  = malloc(nd * nd);
+    uint8_t *dec_tbls    = malloc(32 * nd * (unsigned)nfailed);
+    uint8_t *decode_rows = malloc((unsigned)nfailed * nd);
+    int rc = -1;
+    if (!dec_matrix || !inv_matrix || !dec_tbls || !decode_rows)
+        goto out;
+
+    /* The nd×nd submatrix of the surviving rows: the data drives that did
+     * not fail (identity rows), then the parity rows used. */
+    int si = 0, fi = 0;
+    int surv_rows[LR_DRIVE_MAX];
+    for (int d = 0; d < (int)nd; d++) {
+        if (fi < nfailed && d == failed[fi]) { fi++; continue; }
+        surv_rows[si++] = d;
+    }
+    for (int p = 0; p < nfailed; p++)
+        surv_rows[si++] = (int)nd + lvl[p];
+    for (int i = 0; i < (int)nd; i++)
+        memcpy(dec_matrix + i * nd, enc_matrix + surv_rows[i] * nd, nd);
+    if (gf_invert_matrix(dec_matrix, inv_matrix, (int)nd) != 0)
+        goto out;
+
+    for (int i = 0; i < nfailed; i++)
+        memcpy(decode_rows + i * nd, inv_matrix + failed[i] * nd, nd);
+    ec_init_tables((int)nd, nfailed, decode_rows, dec_tbls);
+
+    uint8_t *src[LR_DRIVE_MAX];
+    si = 0; fi = 0;
+    for (int d = 0; d < (int)nd; d++) {
+        if (fi < nfailed && d == failed[fi]) { fi++; continue; }
+        src[si++] = (uint8_t *)v[d];
+    }
+    for (int p = 0; p < nfailed; p++)
+        src[si++] = (uint8_t *)pblk[p];
+    uint8_t *dst[LR_LEV_MAX];
+    for (int i = 0; i < nfailed; i++)
+        dst[i] = (uint8_t *)v[failed[i]];
+    ec_encode_data((int)block_size, (int)nd, nfailed, dec_tbls, src, dst);
+    rc = 0;
+out:
+    free(dec_matrix);
+    free(inv_matrix);
+    free(dec_tbls);
+    free(decode_rows);
+    return rc;
+}
 
 int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
                          void *out_buf)
@@ -713,7 +846,7 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
         if (d == drive_idx)
             continue;
 
-        int ok = read_data_block(s, d, pos, v[d]) == 0;
+        int ok = read_data_block(s, d, pos, v[d], NULL) == 0;
 
         if (!ok) {
             if (nfailed >= (int)np) {
@@ -752,79 +885,294 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
         return stale ? LR_RECOVER_STALE : -1;
     }
 
-    /*
-     * Build the nd×nd decode submatrix from:
-     *   - surviving data drives (identity rows of enc_matrix)
-     *   - nfailed parity rows
-     * Then invert to get decode coefficients.
-     */
-    uint8_t *enc_matrix = s->parity->enc_matrix;
-
-    uint8_t *dec_matrix = malloc(nd * nd);
-    uint8_t *inv_matrix = malloc(nd * nd);
-    uint8_t *dec_tbls   = malloc(32 * nd * (unsigned)nfailed);
-    if (!dec_matrix || !inv_matrix || !dec_tbls) {
-        free(dec_matrix); free(inv_matrix); free(dec_tbls);
+    if (decode_blocks(s, v, failed, nfailed, lvl, v + nd) != 0) {
         free(freeptr);
         return -1;
     }
 
-    /* Surviving rows: non-failed data drives (in order) + nfailed parity rows */
-    int si = 0, fi = 0;
-    int surv_rows[LR_DRIVE_MAX];
-    for (int d = 0; d < (int)nd; d++) {
-        if (fi < nfailed && d == failed[fi]) { fi++; continue; }
-        surv_rows[si++] = d;
-    }
-    for (int p = 0; p < nfailed; p++)
-        surv_rows[si++] = (int)nd + lvl[p];
-
-    for (int i = 0; i < (int)nd; i++)
-        memcpy(dec_matrix + i * nd, enc_matrix + surv_rows[i] * nd, nd);
-
-    if (gf_invert_matrix(dec_matrix, inv_matrix, (int)nd) != 0) {
-        free(dec_matrix); free(inv_matrix); free(dec_tbls);
-        free(freeptr);
-        return -1;
-    }
-
-    /* Extract decode rows for each failed drive */
-    uint8_t *decode_rows = malloc((unsigned)nfailed * nd);
-    if (!decode_rows) {
-        free(dec_matrix); free(inv_matrix); free(dec_tbls);
-        free(freeptr);
-        return -1;
-    }
-    for (int i = 0; i < nfailed; i++)
-        memcpy(decode_rows + i * nd, inv_matrix + failed[i] * nd, nd);
-
-    ec_init_tables((int)nd, nfailed, decode_rows, dec_tbls);
-    free(decode_rows);
-
-    /* Collect surviving input pointers (same order as surv_rows) */
-    uint8_t *src[LR_DRIVE_MAX];
-    si = 0; fi = 0;
-    for (int d = 0; d < (int)nd; d++) {
-        if (fi < nfailed && d == failed[fi]) { fi++; continue; }
-        src[si++] = (uint8_t *)v[d];
-    }
-    for (int p = 0; p < nfailed; p++)
-        src[si++] = (uint8_t *)v[nd + p];
-
-    /* Output: one pointer per failed drive */
-    uint8_t *dst[LR_LEV_MAX];
-    for (int i = 0; i < nfailed; i++)
-        dst[i] = (uint8_t *)v[failed[i]];
-
-    ec_encode_data((int)block_size, (int)nd, nfailed, dec_tbls, src, dst);
+    /* The block must be the one whose checksum was taken when parity here
+     * was computed.  If it is not, a block it was decoded from has gone bad
+     * (or changed without being recorded): what came out is not the data. */
+    uint64_t want = s->sums ? sums_get(s, drive_idx, pos) : 0;
+    int bad = want != 0 && sums_of(v[drive_idx], block_size) != want;
 
     memcpy(out_buf, v[drive_idx], block_size);
-
-    free(dec_matrix);
-    free(inv_matrix);
-    free(dec_tbls);
     free(freeptr);
+    return bad ? LR_RECOVER_BAD : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Damaged blocks                                                       */
+/* ------------------------------------------------------------------ */
+
+/* "VPATH at offset N" for drive d's block at pos, for messages.  Caller
+ * does not hold state_lock. */
+static void block_name(lr_state *s, unsigned d, uint32_t pos, char *buf,
+                       size_t sz)
+{
+    pthread_rwlock_rdlock(&s->state_lock);
+    lr_file *f = state_find_file_at_pos(s, d, pos);
+    if (f)
+        snprintf(buf, sz, "%s at offset %llu", f->vpath,
+                 (unsigned long long)(pos - f->parity_pos_start) *
+                     s->cfg.block_size);
+    else
+        snprintf(buf, sz, "(no file now)");
+    pthread_rwlock_unlock(&s->state_lock);
+}
+
+/*
+ * The blocks of the drives in `erase` at pos as stored parity describes
+ * them: decoded from the other drives' blocks (v[]) with as many of the
+ * levels in `levels` as there are blocks to decode, into rec[d] for each.
+ * They count only if each matches its checksum where it has one (want[d]
+ * != 0), and every level not used to decode agrees with the result.
+ * Returns 0 if so, 1 if not (or there are too few levels to decode with),
+ * -1 if memory ran out.  v[] is not changed.
+ */
+static int restore_from_parity(lr_state *s, uint32_t pos, void **v,
+                               const lr_dmask *erase, const uint64_t *want,
+                               uint32_t levels, void **rec)
+{
+    unsigned nd = s->drive_count;
+    unsigned np = s->parity->levels;
+    uint32_t bs = s->cfg.block_size;
+
+    int failed[LR_LEV_MAX];
+    int nfailed = 0;
+    for (unsigned d = 0; d < nd; d++)
+        if (dm_test(erase, d)) {
+            if (nfailed == (int)np)
+                return 1;
+            failed[nfailed++] = (int)d;
+        }
+    if (nfailed == 0)
+        return 1;
+
+    /* w: nd data blocks, np stored parity blocks, np recomputed. */
+    void *fp = NULL;
+    void **w = lr_alloc_vector((int)(nd + 2 * np), bs, &fp);
+    if (!w)
+        return -1;
+
+    int lvl[LR_LEV_MAX], nlvl = 0;
+    for (unsigned p = 0; p < np; p++)
+        if ((levels & (1u << p)) &&
+            parity_read_block(s->parity, p, pos, w[nd + nlvl]) == 0)
+            lvl[nlvl++] = (int)p;
+    int rc = 1;
+    if (nlvl < nfailed)
+        goto out;
+
+    for (unsigned d = 0; d < nd; d++)
+        if (dm_test(erase, d))
+            memset(w[d], 0, bs);
+        else
+            memcpy(w[d], v[d], bs);
+    if (decode_blocks(s, w, failed, nfailed, lvl, w + nd) != 0) {
+        rc = -1;
+        goto out;
+    }
+
+    for (int i = 0; i < nfailed; i++) {
+        unsigned d = (unsigned)failed[i];
+        if (want[d] && sums_of(w[d], bs) != want[d])
+            goto out;
+    }
+
+    /* Levels to spare: they must describe the same blocks. */
+    if (nlvl > nfailed) {
+        ec_encode_data((int)bs, (int)nd, (int)np, s->parity->gftbls,
+                       (uint8_t **)w, (uint8_t **)w + nd + np);
+        for (int i = nfailed; i < nlvl; i++)
+            if (memcmp(w[nd + np + lvl[i]], w[nd + i], bs) != 0)
+                goto out;
+    }
+
+    for (int i = 0; i < nfailed; i++)
+        memcpy(rec[failed[i]], w[failed[i]], bs);
+    rc = 0;
+out:
+    free(fp);
+    return rc;
+}
+
+/* Write len bytes of buf at offset in path and make them durable.  The
+ * open goes through the drive's pool (a hung drive makes it fail); the
+ * write is made on the descriptor in place, as writes to open files are:
+ * one left running after its caller gave up could land over a later
+ * write.  0, or -1 with errno set. */
+static int write_block_at(lr_state *s, unsigned d, const char *path,
+                          off_t offset, const void *buf, size_t len)
+{
+    int fd = dc_open(s, d, path, O_WRONLY | O_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    size_t done = 0;
+    int    err  = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, (const char *)buf + done, len - done,
+                           offset + (off_t)done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            err = n < 0 ? errno : EIO;
+            break;
+        }
+        done += (size_t)n;
+    }
+    if (!err && fdatasync(fd) != 0)
+        err = errno;
+    if (close(fd) != 0 && !err)
+        err = errno;
+    if (err) {
+        errno = err;
+        return -1;
+    }
     return 0;
+}
+
+/*
+ * Put the restored block `buf` into drive d's file at pos, if the block
+ * there is still the damaged one (its checksum is bad_sum).  Caller holds
+ * parity_lock and write_lock for writing, so no write lands in between;
+ * state_lock is held here, so no rename, truncate or unlink does either.
+ * vpath gets the file's path.  Returns 0, or -1.
+ */
+static int write_back(lr_state *s, unsigned d, uint32_t pos, uint64_t bad_sum,
+                      const void *buf, char *vpath, size_t vsz)
+{
+    uint32_t bs  = s->cfg.block_size;
+    void    *tmp = aligned_alloc(64, bs);
+    if (!tmp)
+        return -1;
+    int rc = -1;
+    block_src b;
+    vpath[0] = '\0';
+    pthread_rwlock_rdlock(&s->state_lock);
+    lr_file *f = state_find_file_at_pos(s, d, pos);
+    if (f)
+        snprintf(vpath, vsz, "%s", f->vpath);
+    if (block_src_find(s, d, pos, &b) == 0 && b.path &&
+        block_src_read(s, d, &b, tmp) == 0 && sums_of(tmp, bs) == bad_sum)
+        rc = write_block_at(s, d, b.path, b.offset, buf, b.want);
+    pthread_rwlock_unlock(&s->state_lock);
+    free(b.path);
+    free(tmp);
+    return rc;
+}
+
+/* Tell the kernel to drop what it has cached of a file whose block was
+ * restored.  Called with no lock held: the kernel may write cached data
+ * back first, and that write needs write_lock. */
+static void restored(lr_state *s, const char *vpath)
+{
+    if (vpath[0] && s->on_restore)
+        s->on_restore(s, vpath);
+}
+
+int parity_fix_position(lr_state *s, uint32_t pos)
+{
+    if (!s->parity || s->parity->levels == 0 || !s->sums || !s->journal)
+        return LR_FIX_NONE;
+
+    unsigned nd = s->drive_count;
+    uint32_t bs = s->cfg.block_size;
+    void *fp1 = NULL, *fp2 = NULL;
+    void **v   = lr_alloc_vector((int)nd, bs, &fp1);
+    void **rec = lr_alloc_vector((int)nd, bs, &fp2);
+    if (!v || !rec) {
+        free(fp1);
+        free(fp2);
+        return LR_FIX_RETRY;
+    }
+
+    uint64_t want[LR_DRIVE_MAX], now[LR_DRIVE_MAX];
+    char     vp[LR_LEV_MAX][PATH_MAX];
+    unsigned nvp = 0;
+    lr_dmask touched, data, bad;
+    memset(&bad, 0, sizeof(bad));
+    int out = LR_FIX_NONE;
+
+    /* No write in flight, and none until this is done: every write that has
+     * landed has marked its drive. */
+    pthread_rwlock_wrlock(&s->parity_lock);
+    pthread_rwlock_wrlock(&s->write_lock);
+    journal_peek_touched(s->journal, pos, &touched);
+    if (read_position(s, pos, v, &data) != 0) {
+        out = LR_FIX_RETRY;
+        goto unlock;
+    }
+    for (unsigned d = 0; d < nd; d++) {
+        want[d] = sums_get(s, d, pos);
+        if (!dm_test(&data, d) || dm_test(&touched, d) || !want[d])
+            continue;
+        now[d] = sums_of(v[d], bs);
+        if (now[d] != want[d])
+            dm_set(&bad, d);
+    }
+    if (dm_empty(&bad))
+        goto unlock;
+    if (__atomic_load_n(&s->sums_suspect, __ATOMIC_RELAXED)) {
+        journal_put_touched(s->journal, pos, &bad);     /* taken as written */
+        out = LR_FIX_ACCEPTED;
+        goto unlock;
+    }
+
+    /* Parity here describes the blocks as they were before the drives in
+     * `touched` changed, and before the bad ones went bad: decode both. */
+    lr_dmask erase = touched;
+    dm_or(&erase, &bad);
+    uint32_t levels = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED) &
+                      parity_open_mask(s->parity);
+    int r = restore_from_parity(s, pos, v, &erase, want, levels, rec);
+    if (r < 0) {
+        out = LR_FIX_RETRY;
+        goto unlock;
+    }
+    for (unsigned d = 0; d < nd; d++) {
+        if (!dm_test(&bad, d))
+            continue;
+        char name[PATH_MAX + 64];
+        block_name(s, d, pos, name, sizeof(name));
+        if (r == 0) {
+            if (write_back(s, d, pos, now[d], rec[d], vp[nvp], PATH_MAX) == 0) {
+                fprintf(stderr, "parity: drive '%s': the block of %s did "
+                                "not match its checksum; restored from "
+                                "parity\n", s->drives[d].name, name);
+                nvp++;
+                if (out != LR_FIX_RETRY)
+                    out = LR_FIX_RESTORED;
+            } else {
+                fprintf(stderr, "parity: drive '%s': the block of %s does "
+                                "not match its checksum, and putting back "
+                                "the one parity restores failed (%s); will "
+                                "try again\n", s->drives[d].name, name,
+                        strerror(errno));
+                out = LR_FIX_RETRY;
+            }
+        } else {
+            fprintf(stderr, "parity: ERROR: drive '%s': the block of %s does "
+                            "not match its checksum, and parity cannot "
+                            "restore it (it also describes blocks that "
+                            "changed since, or too few levels agree).  It is "
+                            "kept as it is: restore the file from a "
+                            "backup.\n", s->drives[d].name, name);
+        }
+    }
+    if (r != 0) {
+        journal_put_touched(s->journal, pos, &bad);     /* kept as it is */
+        out = LR_FIX_ACCEPTED;
+    }
+
+unlock:
+    pthread_rwlock_unlock(&s->write_lock);
+    pthread_rwlock_unlock(&s->parity_lock);
+    for (unsigned i = 0; i < nvp; i++)
+        restored(s, vp[i]);
+    free(fp1);
+    free(fp2);
+    return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -832,22 +1180,29 @@ int parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
 /* ------------------------------------------------------------------ */
 
 /* Name a mismatching position and the files that hold it, so whoever reads
- * the log can judge which side is wrong: there are no data checksums, and a
- * repair makes parity agree with the data as read.  At most SCRUB_LIST
- * positions a run.  Caller holds parity_lock, not state_lock. */
+ * the log can see what was found.  At most SCRUB_LIST positions and damaged
+ * blocks a run.  Caller holds parity_lock, not state_lock. */
 #define SCRUB_LIST 100
+
+static int may_list(int repair, uint32_t *listed)
+{
+    if (*listed >= SCRUB_LIST) {
+        if (*listed == SCRUB_LIST)
+            fprintf(stderr, "%s: more mismatching positions; not listed\n",
+                    repair ? "repair" : "scrub");
+        (*listed)++;
+        return 0;
+    }
+    (*listed)++;
+    return 1;
+}
 
 static void report_mismatch(lr_state *s, uint32_t pos, uint32_t levels,
                             int repair, uint32_t *listed)
 {
     const char *who = repair ? "repair" : "scrub";
-    if (*listed >= SCRUB_LIST) {
-        if (*listed == SCRUB_LIST)
-            fprintf(stderr, "%s: more mismatching positions; not listed\n", who);
-        (*listed)++;
+    if (!may_list(repair, listed))
         return;
-    }
-    (*listed)++;
 
     char lv[3 * LR_LEV_MAX + 1] = "";
     for (unsigned p = 0; p < LR_LEV_MAX; p++)
@@ -868,6 +1223,191 @@ static void report_mismatch(lr_state *s, uint32_t pos, uint32_t levels,
     }
     pthread_rwlock_unlock(&s->state_lock);
     fprintf(stderr, "%s\n", any ? "" : " (none)");
+}
+
+/* Say what was found of drive d's block at pos, which does not match its
+ * checksum. */
+static void report_damage(lr_state *s, unsigned d, uint32_t pos, int repair,
+                          uint32_t *listed, const char *what)
+{
+    if (!may_list(repair, listed))
+        return;
+    char name[PATH_MAX + 64];
+    block_name(s, d, pos, name, sizeof(name));
+    fprintf(stderr, "%s: drive '%s': the block of %s does not match its "
+                    "checksum; %s\n", repair ? "repair" : "scrub",
+            s->drives[d].name, name, what);
+}
+
+/* Rewrite every level in `levels` from the parity computed into v[nd..].
+ * Returns 0, or -1 if a write failed. */
+static int rewrite_levels(lr_state *s, uint32_t pos, void **v, uint32_t levels,
+                          uint32_t unread)
+{
+    unsigned nd = s->drive_count;
+    int err = 0;
+    for (unsigned p = 0; p < s->parity->levels; p++) {
+        if (!(levels & (1u << p)))
+            continue;
+        if (unread & (1u << p))
+            fprintf(stderr, "repair: parity level %u could not be read at "
+                            "position %u; rewriting it\n", p + 1, pos);
+        if (parity_write_block(s->parity, p, pos, v[nd + p]) != 0)
+            err = 1;
+    }
+    return err ? -1 : 0;
+}
+
+/*
+ * A position where blocks do not match their checksums (bad), parity having
+ * been compared already (mismatch, unread).  Caller holds parity_lock for
+ * writing; v[] holds the data, v[nd..] the parity computed from it,
+ * v[nd+np..] the stored parity.  Returns 0, or -1 if memory ran out.
+ */
+static int scrub_damage(lr_state *s, uint32_t pos, void **v, int repair,
+                        const lr_dmask *bad, const uint64_t *want,
+                        const uint64_t *now, uint32_t mismatch, uint32_t unread,
+                        lr_scrub_result *result, uint32_t *listed,
+                        char (*vp)[PATH_MAX], unsigned *nvp)
+{
+    unsigned nd = s->drive_count;
+    unsigned np = s->parity->levels;
+    uint32_t bs = s->cfg.block_size;
+
+    result->parity_mismatches++;
+    result->blocks_damaged += dm_count(bad);
+
+    /* After the machine went down, a block written in its last seconds
+     * may not match its checksum without being damaged: nothing can tell
+     * the two apart, so it is taken as it is. */
+    if (__atomic_load_n(&s->sums_suspect, __ATOMIC_RELAXED)) {
+        for (unsigned d = 0; d < nd; d++)
+            if (dm_test(bad, d))
+                report_damage(s, d, pos, repair, listed,
+                              repair ? "it may have been written just before "
+                                       "the machine went down, so it is taken "
+                                       "as it is"
+                                     : "it may have been written just before "
+                                       "the machine went down (a repair takes "
+                                       "it as it is)");
+        if (!repair)
+            return 0;
+        int err = rewrite_levels(s, pos, v, mismatch | unread, unread);
+        for (unsigned d = 0; d < nd; d++)
+            if (dm_test(bad, d))
+                sums_put(s, d, pos, now[d]);
+        if (err)
+            result->read_errors++;
+        else
+            result->parity_fixed++;
+        return 0;
+    }
+
+    /* Parity agrees with the data: the damage is in parity too, or it is
+     * the checksum that is wrong.  Either way parity cannot undo it. */
+    if (!(mismatch | unread)) {
+        for (unsigned d = 0; d < nd; d++)
+            if (dm_test(bad, d))
+                report_damage(s, d, pos, repair, listed,
+                              repair ? "parity agrees with the data, so it "
+                                       "cannot be restored from parity; its "
+                                       "checksum is taken from the data"
+                                     : "parity agrees with the data, so it "
+                                       "cannot be restored from parity");
+        if (repair) {
+            for (unsigned d = 0; d < nd; d++)
+                if (dm_test(bad, d))
+                    sums_put(s, d, pos, now[d]);
+            result->parity_fixed++;
+        }
+        return 0;
+    }
+
+    uint32_t levels = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED) &
+                      parity_open_mask(s->parity) & ~unread;
+    void *fp = NULL;
+    void **rec = lr_alloc_vector((int)nd, bs, &fp);
+    if (!rec)
+        return -1;
+    int r = restore_from_parity(s, pos, v, bad, want, levels, rec);
+    if (r < 0) {
+        free(fp);
+        return -1;
+    }
+
+    if (r != 0) {
+        /* Too many blocks gone bad here, or levels that disagree: which is
+         * right cannot be told.  A repair does what it does without
+         * checksums: parity is made to agree with the data. */
+        for (unsigned d = 0; d < nd; d++)
+            if (dm_test(bad, d))
+                report_damage(s, d, pos, repair, listed,
+                              repair ? "parity cannot restore it; parity is "
+                                       "made to agree with the data as it is"
+                                     : "parity cannot restore it");
+        if (repair) {
+            int err = rewrite_levels(s, pos, v, mismatch | unread, unread);
+            for (unsigned d = 0; d < nd; d++)
+                if (dm_test(bad, d))
+                    sums_put(s, d, pos, now[d]);
+            if (err)
+                result->read_errors++;
+            else
+                result->parity_fixed++;
+        }
+        free(fp);
+        return 0;
+    }
+
+    if (!repair) {
+        for (unsigned d = 0; d < nd; d++)
+            if (dm_test(bad, d))
+                report_damage(s, d, pos, repair, listed,
+                              "parity restores it (a repair puts it back)");
+        free(fp);
+        return 0;
+    }
+
+    /* Put the blocks back, with no write in flight. */
+    int err = 0;
+    pthread_rwlock_wrlock(&s->write_lock);
+    for (unsigned d = 0; d < nd; d++) {
+        if (!dm_test(bad, d))
+            continue;
+        char *vpath = *nvp < LR_LEV_MAX ? vp[*nvp] : NULL;
+        char  dummy[PATH_MAX];
+        if (write_back(s, d, pos, now[d], rec[d], vpath ? vpath : dummy,
+                       PATH_MAX) == 0) {
+            memcpy(v[d], rec[d], bs);
+            result->blocks_restored++;
+            report_damage(s, d, pos, repair, listed, "restored from parity");
+            if (vpath)
+                (*nvp)++;
+        } else {
+            report_damage(s, d, pos, repair, listed,
+                          "putting back the block parity restores failed");
+            err = 1;
+        }
+    }
+    pthread_rwlock_unlock(&s->write_lock);
+
+    /* Parity from the data as it is now, where it still differs. */
+    ec_encode_data((int)bs, (int)nd, (int)np, s->parity->gftbls,
+                   (uint8_t **)v, (uint8_t **)v + nd);
+    uint32_t valid = __atomic_load_n(&s->parity_valid, __ATOMIC_RELAXED);
+    uint32_t still = unread;
+    for (unsigned p = 0; p < np; p++)
+        if ((valid & (1u << p)) && !(unread & (1u << p)) &&
+            memcmp(v[nd + p], v[nd + np + p], bs) != 0)
+            still |= 1u << p;
+    if (rewrite_levels(s, pos, v, still, unread) != 0)
+        err = 1;
+    if (err)
+        result->read_errors++;
+    else
+        result->parity_fixed++;
+    free(fp);
+    return 0;
 }
 
 int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
@@ -900,8 +1440,11 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
     }
     pthread_rwlock_unlock(&s->state_lock);
 
-    int stopped = 0;
+    int stopped = 0, oom = 0;
     uint32_t listed = 0;
+    uint64_t want[LR_DRIVE_MAX], now[LR_DRIVE_MAX];
+    char     vp[LR_LEV_MAX][PATH_MAX];
+    int      suspect_at_start = __atomic_load_n(&s->sums_suspect, __ATOMIC_RELAXED);
     __atomic_store_n(&s->scrub_cancel, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s->scrub_pos, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s->scrub_end, max_pos, __ATOMIC_RELAXED);
@@ -925,7 +1468,8 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
          * stale. */
         pthread_rwlock_wrlock(&s->parity_lock);
 
-        int read_err = read_position(s, pos, v) != 0;
+        lr_dmask data;
+        int read_err = read_position(s, pos, v, &data) != 0;
 
         result->positions_checked++;
 
@@ -961,47 +1505,74 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
                 mismatch |= 1u << p;
         }
 
-        /* An unreadable parity block (a bad sector, say) is a read error to
-         * a scrub.  A repair writes the parity it has just computed over
-         * it, which is what makes the sector good again; until then
-         * recovery at this position fails. */
-        if (unread && !repair) {
+        /* Checksums: the blocks that do not match theirs, and those that
+         * have none yet. */
+        lr_dmask bad, unknown;
+        memset(&bad, 0, sizeof(bad));
+        memset(&unknown, 0, sizeof(unknown));
+        for (unsigned d = 0; s->sums && d < nd; d++) {
+            if (!dm_test(&data, d) || !sums_on(s, d))
+                continue;
+            want[d] = sums_get(s, d, pos);
+            now[d]  = sums_of(v[d], block_size);
+            if (!want[d])
+                dm_set(&unknown, d);
+            else if (now[d] != want[d])
+                dm_set(&bad, d);
+        }
+        int damaged = !dm_empty(&bad);
+
+        /* A position waiting in the journal is not a mismatch: its parity
+         * and checksums are about to be recomputed, and they are the
+         * journal's to write.  Taking write_lock first lets any write that
+         * has reached the disk but not yet the bitmap finish marking. */
+        if ((mismatch | unread || damaged) && s->journal) {
+            pthread_rwlock_wrlock(&s->write_lock);
+            pthread_rwlock_unlock(&s->write_lock);
+            if (journal_position_stale(s->journal, pos)) {
+                pthread_rwlock_unlock(&s->parity_lock);
+                result->positions_pending++;
+                continue;
+            }
+        }
+
+        int fixed_here = 0;
+        unsigned nvp = 0;
+        if (damaged) {
+            if (scrub_damage(s, pos, v, repair, &bad, want, now, mismatch,
+                             unread, result, &listed, vp, &nvp) != 0) {
+                pthread_rwlock_unlock(&s->parity_lock);
+                oom = 1;
+                break;
+            }
+        } else if (unread && !repair) {
+            /* An unreadable parity block (a bad sector, say) is a read
+             * error to a scrub.  A repair writes the parity it has just
+             * computed over it, which is what makes the sector good again;
+             * until then recovery at this position fails. */
             result->read_errors++;
         } else if (mismatch | unread) {
-            /* A position waiting in the journal is not a mismatch: its
-             * parity is about to be recomputed, and it is the journal's to
-             * write.  Taking write_lock first lets any write that has
-             * reached the disk but not yet the bitmap finish marking. */
-            if (s->journal) {
-                pthread_rwlock_wrlock(&s->write_lock);
-                pthread_rwlock_unlock(&s->write_lock);
-                if (journal_position_stale(s->journal, pos)) {
-                    pthread_rwlock_unlock(&s->parity_lock);
-                    result->positions_pending++;
-                    continue;
-                }
-            }
             result->parity_mismatches++;
             report_mismatch(s, pos, mismatch | unread, repair, &listed);
             if (repair) {
-                int write_err = 0;
-                for (unsigned p = 0; p < np; p++) {
-                    if (!((mismatch | unread) & (1u << p)))
-                        continue;
-                    if (unread & (1u << p))
-                        fprintf(stderr, "repair: parity level %u could not be "
-                                "read at position %u; rewriting it\n",
-                                p + 1, pos);
-                    if (parity_write_block(s->parity, p, pos, v[nd + p]) != 0)
-                        write_err = 1;
-                }
-                if (!write_err)
+                if (rewrite_levels(s, pos, v, mismatch | unread, unread) == 0) {
                     result->parity_fixed++;
-                else
+                    fixed_here = 1;
+                } else {
                     result->read_errors++;
+                }
             }
         }
+
+        /* Blocks without a checksum get one, from the data, once parity
+         * agrees with it. */
+        if (!damaged && (!(mismatch | unread) || fixed_here))
+            for (unsigned d = 0; d < nd; d++)
+                if (dm_test(&unknown, d))
+                    sums_put(s, d, pos, now[d]);
         pthread_rwlock_unlock(&s->parity_lock);
+        for (unsigned i = 0; i < nvp; i++)
+            restored(s, vp[i]);
     }
 
     /* What was fixed is fixed once it is on the disk. */
@@ -1014,9 +1585,40 @@ int parity_scrub(lr_state *s, lr_scrub_result *result, int repair,
             result->read_errors++;
         }
     }
+    if (s->sums)
+        sums_sync(s);
+
+    /* A repair that has looked at every position, after the machine went
+     * down: blocks changed then have been taken as they are, so the
+     * checksums can tell damage from change again.  Positions that were
+     * being written are drained first, still taking such blocks as they
+     * are; any left stale have not been looked at. */
+    if (repair && !stopped && !oom && suspect_at_start &&
+        result->read_errors == 0) {
+        int clean = 1;
+        if (s->journal) {
+            journal_flush(s->journal);
+            lr_journal_status st;
+            journal_status(s->journal, &st);
+            clean = st.stale == 0;
+        }
+        if (clean) {
+            __atomic_store_n(&s->sums_suspect, 0, __ATOMIC_RELAXED);
+            if (s->journal)
+                journal_request_checkpoint(s->journal);
+            fprintf(stderr, "repair: every position checked: checksums "
+                            "tell damaged blocks from written ones again\n");
+        } else {
+            fprintf(stderr, "repair: some positions could not be brought up "
+                            "to date; checksums stay suspect until a repair "
+                            "checks them\n");
+        }
+    }
 
     __atomic_store_n(&s->scrub_end, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s->scrub_pos, 0, __ATOMIC_RELAXED);
     free(freeptr);
+    if (oom)
+        return -1;
     return stopped;
 }

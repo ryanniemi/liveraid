@@ -10,6 +10,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <libgen.h>
+#include <dirent.h>
+#include <pthread.h>
 
 int drive_new_array_id(char out[33])
 {
@@ -238,7 +240,115 @@ int drive_check_all(lr_state *s, uint64_t initialised[4], int init_new)
         }
     }
     s->markers_checked = 1;
+    if (rc == 0)
+        drive_sweep_gone(s);
     return rc;
+}
+
+/* Remove the directory tree at real on drive d, deepest first, as long as
+ * it holds nothing but directories.  0: removed; 2: nothing was there; 1:
+ * something else is in it (a file the array does not know of), which stays
+ * with the directories above it; -1: the drive could not be asked. */
+static int remove_dir_tree(lr_state *s, unsigned d, const char *real)
+{
+    char  *names = NULL;
+    size_t len   = 0;
+    if (dc_list_dir(s, d, real, &names, &len) != 0)
+        return errno == ENOENT ? 2 : errno == ENOTDIR ? 1 : -1;
+
+    int rc = 0;
+    size_t rl = strlen(real);
+    for (size_t off = 0; off < len && rc >= 0; ) {
+        unsigned char type = (unsigned char)names[off];
+        const char   *name = names + off + 1;
+        off += strlen(name) + 2;
+        size_t nl = strlen(name);
+        char *sub = malloc(rl + nl + 2);        /* not on the stack: a deep
+                                                 * tree would use it up */
+        if (!sub || rl + nl + 1 >= PATH_MAX) {
+            free(sub);
+            rc = sub ? 1 : -1;
+            continue;
+        }
+        memcpy(sub, real, rl);
+        sub[rl] = '/';
+        memcpy(sub + rl + 1, name, nl + 1);
+        if (type == DT_UNKNOWN) {
+            struct stat st;
+            if (dc_lstat(s, d, sub, &st) != 0)
+                type = errno == ENOENT ? DT_DIR : DT_UNKNOWN;
+            else
+                type = S_ISDIR(st.st_mode) ? DT_DIR : DT_REG;
+            if (type == DT_UNKNOWN) {
+                free(sub);
+                rc = -1;
+                continue;
+            }
+        }
+        if (type != DT_DIR) {
+            rc = 1;
+        } else {
+            int r = remove_dir_tree(s, d, sub);
+            if (r < 0 || r == 1)
+                rc = r;
+        }
+        free(sub);
+    }
+    free(names);
+    if (rc != 0)
+        return rc;
+    if (dc_rmdir(s, d, real) != 0)
+        return errno == ENOENT ? 0 : errno == ENOTEMPTY || errno == EEXIST ? 1 : -1;
+    return 0;
+}
+
+unsigned drive_sweep_gone(lr_state *s)
+{
+    unsigned removed = 0;
+    pthread_rwlock_wrlock(&s->state_lock);
+    for (unsigned i = 0; i < s->gone_count; ) {
+        lr_gone *g = &s->gone[i];
+        unsigned d = g->drive;
+        if (d < s->drive_count && state_drive_absent(s, d)) {
+            i++;
+            continue;
+        }
+        /* Wanted again, by records the inserts could not tell about (an
+         * index that memory ran out for counts as wanted). */
+        if (d >= s->drive_count || state_find_dir(s, g->vpath) ||
+            state_dir_below(s, g->vpath) != 0) {
+            state_drop_gone(s, i);
+            continue;
+        }
+        char real[PATH_MAX];
+        const char *rel = g->vpath[0] == '/' ? g->vpath + 1 : g->vpath;
+        if (snprintf(real, sizeof(real), "%s%s", s->drives[d].dir, rel)
+                >= (int)sizeof(real)) {
+            state_drop_gone(s, i);
+            continue;
+        }
+        int r = remove_dir_tree(s, d, real);
+        if (r < 0) {            /* the drive did not answer: another time */
+            i++;
+            continue;
+        }
+        if (r == 0)
+            removed++;
+        else if (r == 1)
+            fprintf(stderr, "liveraid: %s was removed while drive '%s' was "
+                            "missing; on the drive it holds files the array "
+                            "does not know of, which are left where they "
+                            "are (import them, or remove them there)\n",
+                    g->vpath, s->drives[d].name);
+        state_drop_gone(s, i);
+    }
+    pthread_rwlock_unlock(&s->state_lock);
+    if (removed)
+        fprintf(stderr, "liveraid: removed %u director%s from drives that "
+                        "were missing when %s removed through the mount\n",
+                removed, removed == 1 ? "y" : "ies",
+                removed == 1 ? "it was" : "they were");
+    return removed;
 }
 
 int drive_usable(lr_state *s, unsigned d)
@@ -279,6 +389,8 @@ unsigned drive_recheck_absent(lr_state *s)
                 s->drives[d].name, s->drives[d].dir);
         back++;
     }
+    if (back)
+        drive_sweep_gone(s);
     return back;
 }
 
@@ -484,7 +596,7 @@ static int add_reserved(lr_state *s, const char *vpath)
 /* realpath of the directory, plus the last component as given. */
 static int canonical_file(const char *path, char *out, size_t out_sz)
 {
-    char dir[PATH_MAX + 16], base[PATH_MAX + 16], real[PATH_MAX];
+    char dir[PATH_MAX + 32], base[PATH_MAX + 32], real[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s", path);
     snprintf(base, sizeof(base), "%s", path);
     if (!realpath(dirname(dir), real))
@@ -508,15 +620,21 @@ int drive_compute_reserved(lr_state *s)
         add_reserved(s, "/" LR_DRIVE_MARKER ".tmp") != 0)
         return -1;
 
-    unsigned n = s->cfg.content_count * 7 + s->cfg.parity_levels;
+    /* Every content path with the files kept beside it, the checksum
+     * files beside the first (one per drive), and the parity files. */
+    unsigned nc = s->cfg.content_count * 7;
+    unsigned n  = nc + s->drive_count + s->cfg.parity_levels;
     for (unsigned k = 0; k < n; k++) {
-        char path[PATH_MAX + 16], canon[PATH_MAX + 16];
-        if (k < s->cfg.content_count * 7)
+        char path[PATH_MAX + 32], canon[PATH_MAX + 32];
+        if (k < nc)
             snprintf(path, sizeof(path), "%s%s", s->cfg.content_paths[k / 7],
                      suffix[k % 7]);
+        else if (k < nc + s->drive_count)
+            snprintf(path, sizeof(path), "%s.sums.%u",
+                     s->cfg.content_paths[0], k - nc + 1);
         else
             snprintf(path, sizeof(path), "%s",
-                     s->cfg.parity_path[k - s->cfg.content_count * 7]);
+                     s->cfg.parity_path[k - nc - s->drive_count]);
         if (canonical_file(path, canon, sizeof(canon)) != 0)
             continue;
         for (unsigned d = 0; d < s->drive_count; d++) {

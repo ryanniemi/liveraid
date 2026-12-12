@@ -109,7 +109,7 @@ static void test_replies(void)
     ASSERT_STR_EQ(ask("status\n"),
                   "status levels=0 valid=- parked=- resync=- dirty=0 stale=0 "
                   "retry_in=0 absent=- hung=- busy=- scrub=0 scrub_pos=- "
-                  "parity_full=0\n");
+                  "parity_full=0 checksums=off\n");
     ASSERT_STR_EQ(ask("status\r\n"), ask("status\n"));      /* CR stripped */
     ASSERT_STR_EQ(ask("bogus\n"), "error unknown command\n");
     ASSERT_STR_EQ(ask("scrub\n"), "error no parity configured\n");

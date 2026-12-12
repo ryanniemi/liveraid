@@ -1106,6 +1106,171 @@ static void test_mismatched_record_replaced(void)
     cleanup();
 }
 
+/* Inode numbers: every kind of record keeps its own through a rename, a
+ * save and a load; next_ino goes with them, so a number is not handed out
+ * twice, even one whose record is gone.  Numbers that are missing, out of
+ * range or held twice are given afresh. */
+static void test_inode_numbers(void)
+{
+    unlink(CONTENT_PATH);
+    lr_config cfg; make_config(&cfg);
+    uint64_t ia, id, il;
+    {
+        lr_state s; state_init(&s, &cfg);
+        lr_file *a = mkfile("/a", 0, 1);
+        state_insert_file(&s, a);
+        lr_dir *d = lr_dir_new("/d");
+        d->mode = S_IFDIR | 0755;
+        state_insert_dir(&s, d);
+        lr_symlink *l = lr_symlink_new("/d/l", "t");
+        state_insert_symlink(&s, l);
+        ASSERT(a->ino == LR_INO_ROOT + 1 && d->ino == a->ino + 1 &&
+               l->ino == d->ino + 1);
+        lr_file *b = mkfile("/b", 1, 1);
+        state_insert_file(&s, b);
+        ASSERT(b->ino == l->ino + 1);
+        lr_file_free(state_remove_file(&s, "/b"));
+        ia = a->ino; id = d->ino; il = l->ino;
+        ASSERT_INT_EQ(state_rename_tree(&s, "/a", "/a2"), 0);
+        ASSERT_INT_EQ(state_rename_tree(&s, "/d", "/e"), 0);
+        ASSERT(a->ino == ia && d->ino == id && l->ino == il);
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+    }
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        lr_file *a = state_find_file(&s, "/a2");
+        lr_dir *d = state_find_dir(&s, "/e");
+        lr_symlink *l = state_find_symlink(&s, "/e/l");
+        ASSERT(a && d && l);
+        ASSERT(a->ino == ia && d->ino == id && l->ino == il);
+        lr_file *c = mkfile("/c", 1, 1);
+        state_insert_file(&s, c);
+        ASSERT(c->ino == il + 2);          /* not /b's */
+        state_done(&s);
+    }
+
+    write_content(CONTENT_PATH,
+                  "# next_ino: 10\n"
+                  "file|d0|/f1|0|0|0|1000000|0|100644|0|0|7\n"
+                  "file|d0|/f2|0|0|0|1000000|0|100644|0|0|7\n"
+                  "file|d0|/f3|0|0|0|1000000|0|100644|0|0\n"
+                  "dir|/d1|40755|0|0|0|0|1\n"
+                  "dir|/d2|40755|0|0|0|0|4611686018427387904\n"
+                  "symlink|/s1|t|0|0|0|0|7x\n"
+                  "symlink|/s2|t|0|0|0|0|25\n");
+    {
+        lr_state s; state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(state_find_file(&s, "/f1")->ino, 7);
+        ASSERT_INT_EQ(state_find_file(&s, "/f3")->ino, 10);
+        ASSERT_INT_EQ(state_find_dir(&s, "/d1")->ino, 11);
+        ASSERT_INT_EQ(state_find_dir(&s, "/d2")->ino, 12);
+        ASSERT_INT_EQ(state_find_symlink(&s, "/s1")->ino, 13);
+        ASSERT_INT_EQ(state_find_symlink(&s, "/s2")->ino, 25);
+        ASSERT_INT_EQ(state_find_file(&s, "/f2")->ino, 26);  /* past all */
+        ASSERT_INT_EQ(s.next_ino, 27);
+        /* Saved and loaded again: nothing moves. */
+        ASSERT_INT_EQ(metadata_save(&s), 0);
+        state_done(&s);
+        state_init(&s, &cfg);
+        ASSERT_INT_EQ(metadata_load(&s), 0);
+        ASSERT_INT_EQ(state_find_file(&s, "/f2")->ino, 26);
+        ASSERT_INT_EQ(state_find_dir(&s, "/d1")->ino, 11);
+        ASSERT_INT_EQ(s.next_ino, 27);
+        ASSERT_INT_EQ(state_check_inos(&s), 0);
+        state_done(&s);
+    }
+
+    /* A directory without a record: a number from its path, the same each
+     * time, in a range of its own. */
+    uint64_t x = state_implicit_ino("/x/y");
+    ASSERT(x == state_implicit_ino("/x/y"));
+    ASSERT(x != state_implicit_ino("/x/z") && x != state_implicit_ino("/x"));
+    ASSERT((x & LR_INO_IMPLICIT) && x < (LR_INO_IMPLICIT << 1));
+    cleanup();
+}
+
+/* Directories to remove from drives that are back: no repeats, dropped
+ * when the path is wanted again (a directory at or below it, a file or
+ * symlink below it, a directory renamed there), kept through a save and a
+ * load; a line naming an unknown drive or no valid path is skipped. */
+static void test_gone_entries(void)
+{
+    unlink(CONTENT_PATH);
+    lr_config cfg; make_config(&cfg);
+    snprintf(cfg.drives[1].name, 64, "d1");
+    snprintf(cfg.drives[1].dir, PATH_MAX, "/tmp");
+    cfg.drive_count = 2;
+    lr_state s; state_init(&s, &cfg);
+    ASSERT_INT_EQ(state_add_gone(&s, "/a/b", 1), 0);
+    ASSERT_INT_EQ(state_add_gone(&s, "/a/b", 1), 0);
+    ASSERT_INT_EQ(state_add_gone(&s, "/a/b", 0), 0);
+    ASSERT_INT_EQ(state_add_gone(&s, "/a/b|c\nd", 1), 0);
+    ASSERT_INT_EQ(state_add_gone(&s, "/x", 0), 0);
+    ASSERT_INT_EQ(state_add_gone(&s, "/y", 0), 0);
+    ASSERT_INT_EQ(state_add_gone(&s, "/z", 1), 0);
+    ASSERT_INT_EQ(s.gone_count, 6);
+
+    /* A file at /a/b itself does not want the directory back; one below
+     * /x does; so does a directory record at /y, and a tree renamed to
+     * /z. */
+    state_insert_file(&s, mkfile("/a/b", 0, 0));
+    ASSERT_INT_EQ(s.gone_count, 6);
+    lr_file_free(state_remove_file(&s, "/a/b"));
+    state_insert_file(&s, mkfile("/x/f", 0, 0));
+    ASSERT_INT_EQ(s.gone_count, 5);
+    lr_dir *d = lr_dir_new("/y");
+    d->mode = S_IFDIR | 0755;
+    state_insert_dir(&s, d);
+    ASSERT_INT_EQ(s.gone_count, 4);
+    lr_dir *q = lr_dir_new("/q");
+    q->mode = S_IFDIR | 0755;
+    state_insert_dir(&s, q);
+    ASSERT_INT_EQ(state_rename_tree(&s, "/q", "/z"), 0);
+    ASSERT_INT_EQ(s.gone_count, 3);
+    for (unsigned i = 0; i < s.gone_count; i++)
+        ASSERT(strncmp(s.gone[i].vpath, "/a/b", 4) == 0);
+
+    ASSERT_INT_EQ(metadata_save(&s), 0);
+    state_done(&s);
+    state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), 0);
+    ASSERT_INT_EQ(s.gone_count, 3);
+    int seen = 0;
+    for (unsigned i = 0; i < s.gone_count; i++) {
+        if (!strcmp(s.gone[i].vpath, "/a/b") && s.gone[i].drive == 1) seen |= 1;
+        if (!strcmp(s.gone[i].vpath, "/a/b") && s.gone[i].drive == 0) seen |= 2;
+        if (!strcmp(s.gone[i].vpath, "/a/b|c\nd") && s.gone[i].drive == 1) seen |= 4;
+    }
+    ASSERT_INT_EQ(seen, 7);
+    /* A directory record at /a wants /a/b?  No: only paths above a record
+     * are wanted.  One at /a/b/c does. */
+    lr_dir *a = lr_dir_new("/a");
+    a->mode = S_IFDIR | 0755;
+    state_insert_dir(&s, a);
+    ASSERT_INT_EQ(s.gone_count, 3);
+    lr_dir *c = lr_dir_new("/a/b/c");
+    c->mode = S_IFDIR | 0755;
+    state_insert_dir(&s, c);
+    ASSERT_INT_EQ(s.gone_count, 1);
+    state_done(&s);
+
+    write_content(CONTENT_PATH,
+                  "gone|d1|/ok\n"
+                  "gone|nosuch|/unknown-drive\n"
+                  "gone|d0|rel\n"
+                  "gone|d0|/a/../b\n"
+                  "gone|d0\n");
+    state_init(&s, &cfg);
+    ASSERT_INT_EQ(metadata_load(&s), 0);
+    ASSERT_INT_EQ(s.gone_count, 1);
+    ASSERT(strcmp(s.gone[0].vpath, "/ok") == 0 && s.gone[0].drive == 1);
+    state_done(&s);
+    cleanup();
+}
+
 int main(void)
 {
     printf("test_metadata\n");
@@ -1133,5 +1298,7 @@ int main(void)
     RUN(test_bad_and_repeated_paths_skipped);
     RUN(test_overlapping_files_separated);
     RUN(test_bad_next_free_skipped);
+    RUN(test_inode_numbers);
+    RUN(test_gone_entries);
     REPORT();
 }

@@ -13,7 +13,7 @@ SRC_SRCS = src/main.c src/config.c src/state.c src/alloc.c \
            src/metadata.c src/fuse_ops.c src/parity.c src/journal.c \
            src/lr_hash.c src/lr_list.c src/rebuild.c src/ctrl.c \
            src/lock.c src/intent.c src/drive.c src/import.c \
-           src/log.c src/dcall.c
+           src/log.c src/dcall.c src/sums.c
 OBJS = $(SRC_SRCS:.c=.o)
 DEPS = $(OBJS:.o=.d) src/version.d
 
@@ -95,10 +95,10 @@ tests/test_metadata: tests/test_metadata.c src/metadata.c src/state.c src/alloc.
 tests/test_config: tests/test_config.c src/config.c
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^)
 
-tests/test_journal: tests/test_journal.c src/journal.c src/parity.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c
+tests/test_journal: tests/test_journal.c src/journal.c src/parity.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c src/sums.c
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) $(TEST_LDFLAGS) -lisal
 
-tests/test_parity: tests/test_parity.c src/parity.c src/journal.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c
+tests/test_parity: tests/test_parity.c src/parity.c src/journal.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c src/sums.c
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) $(TEST_LDFLAGS) -lisal
 
 tests/test_lock: tests/test_lock.c src/lock.c
@@ -110,10 +110,10 @@ tests/test_intent: tests/test_intent.c src/intent.c src/metadata.c src/state.c s
 tests/test_dcall: tests/test_dcall.c src/dcall.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) $(TEST_LDFLAGS)
 
-tests/test_rebuild: tests/test_rebuild.c src/rebuild.c src/parity.c src/journal.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c src/config.c src/lock.c
+tests/test_rebuild: tests/test_rebuild.c src/rebuild.c src/parity.c src/journal.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c src/config.c src/lock.c src/sums.c
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) $(TEST_LDFLAGS) -lisal
 
-tests/test_ctrl: tests/test_ctrl.c src/ctrl.c src/import.c src/parity.c src/journal.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c
+tests/test_ctrl: tests/test_ctrl.c src/ctrl.c src/import.c src/parity.c src/journal.c src/metadata.c src/intent.c src/state.c src/alloc.c src/lr_hash.c src/lr_list.c src/drive.c src/dcall.c src/sums.c
 	$(CC) $(TEST_CFLAGS) -o $@ $(filter %.c,$^) $(TEST_LDFLAGS) -lisal
 
 # Replaces malloc to make allocations fail: not with the sanitizers.

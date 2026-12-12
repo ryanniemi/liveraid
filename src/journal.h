@@ -26,6 +26,9 @@ struct lr_state;
  * remount the dirty bits from both are merged into the in-memory bitmap so
  * stale parity positions are recomputed.
  */
+/* Positions per leaf of a drive's touched set (4 KiB of bits). */
+#define LR_TOUCH_LEAF 32768u
+
 typedef struct lr_journal {
     /* Bitmap — one bit per parity position */
     uint64_t       *bitmap;
@@ -126,6 +129,27 @@ typedef struct lr_journal {
     /* One save of the bitmap file at a time. */
     pthread_mutex_t save_lock;
 
+    /* Which drives' blocks have changed at a position since their checksums
+     * were computed (sums.h): one sparse set per drive, and touch_all for
+     * positions where any drive's may have (from the bitmap file, or when a
+     * set could not be grown).  A mark sets them with the dirty bit; the
+     * drain takes them as it reads the position (journal_take_touched) and
+     * puts them back if it cannot finish.  Guarded by bitmap_lock. */
+    struct touch_set {
+        uint64_t **leaf;    /* LR_TOUCH_LEAF positions each, or NULL */
+        uint32_t  *count;   /* bits set in each leaf */
+        uint32_t   nleaf;
+    }               touch[LR_DRIVE_MAX];
+    uint64_t       *touch_all;
+    uint32_t        touch_all_words;
+    int             touch_lost;     /* reported, and checksums made suspect */
+
+    /* Positions the drain left alone because a block that had not changed
+     * did not match its checksum: the worker looks at each again, with
+     * writes held off (parity_fix_position).  Guarded by bitmap_lock. */
+    uint32_t       *suspects;
+    uint32_t        nsuspects, suspects_cap;
+
     struct lr_state *state;
 } lr_journal;
 
@@ -149,8 +173,25 @@ void journal_done(lr_journal *j);
 void journal_chunk(uint32_t total, unsigned parts, unsigned t,
                    uint32_t *start, uint32_t *count);
 
-/* Mark positions [start, start+count) as dirty. */
-void journal_mark_dirty_range(lr_journal *j, uint32_t start, uint32_t count);
+/* Mark positions [start, start+count) as dirty, the blocks of `drive` there
+ * having changed (LR_ALL_DRIVES, from state.h: any drive's). */
+void journal_mark_dirty_range(lr_journal *j, unsigned drive, uint32_t start,
+                              uint32_t count);
+
+/* The drives whose blocks at pos have changed since their checksums were
+ * computed: every drive where that is not known.  take clears them (the
+ * caller is about to compute the checksums), put adds them back (it could
+ * not), peek leaves them. */
+void journal_take_touched(lr_journal *j, uint32_t pos, lr_dmask *mask);
+void journal_put_touched(lr_journal *j, uint32_t pos, const lr_dmask *mask);
+void journal_peek_touched(lr_journal *j, uint32_t pos, lr_dmask *mask);
+
+/* Positions to look at again (see suspects above). */
+void journal_add_suspect(lr_journal *j, uint32_t pos);
+
+/* Have the worker save the content file soon (something it holds, such as
+ * whether the checksums are suspect, has changed). */
+void journal_request_checkpoint(lr_journal *j);
 
 /* Block until a drain has been attempted for every position that is dirty
  * when it is called, and the parity written for them synced.  Positions it

@@ -143,13 +143,36 @@ int  parity_write_block(lr_parity_handle *ph, unsigned lev, uint32_t pos,
  * of it to read them, so that a drive that hangs does not hold the lock.
  *
  * Returns -1, having written nothing and leaving the position's parity
- * stale, when a data block that should exist could not be read.  Returns 0
- * once parity has been computed and written to every open level;
- * *failed_levels (if not NULL) then has bit p set for each level whose write
- * failed.  A level that is not open is skipped and not reported.
+ * stale, when a data block that should exist could not be read.  Returns
+ * LR_UPDATE_SUSPECT, having written nothing either, when a block that has
+ * not changed since its checksum was computed no longer matches it (sums.h):
+ * the caller has parity_fix_position look at the position.  Returns 0
+ * once parity has been computed and written to every open level, with the
+ * checksums of the blocks that changed; *failed_levels (if not NULL) then
+ * has bit p set for each level whose write failed.  A level that is not
+ * open is skipped and not reported.
  */
+#define LR_UPDATE_SUSPECT 1
 int  parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
                             uint32_t *failed_levels);
+
+/*
+ * Look again at a position parity_update_position left alone, with writes
+ * held off: takes parity_lock and write_lock for writing (the caller holds
+ * none of the locks).  A block that still does not match its checksum is
+ * restored from parity if parity, with the blocks that changed decoded too,
+ * gives one that does, and put back in its file (LR_FIX_RESTORED).  If it
+ * cannot be, it is kept as it is, with an error naming the file, and its
+ * drive counts as changed there so the drain computes parity from it
+ * (LR_FIX_ACCEPTED); so is any while the checksums are suspect.
+ * LR_FIX_NONE: nothing is wrong now.  LR_FIX_RETRY: the position could not
+ * be looked at (a read failed, or memory ran out).
+ */
+#define LR_FIX_NONE      0
+#define LR_FIX_RESTORED  1
+#define LR_FIX_ACCEPTED  2
+#define LR_FIX_RETRY     3
+int  parity_fix_position(lr_state *s, uint32_t pos);
 
 /*
  * Reconstruct one data block for drive `drive_idx` at parity position `pos`.
@@ -162,8 +185,11 @@ int  parity_update_position(lr_state *s, uint32_t pos, void **scratch_v,
  * Returns 0 on success, -1 if too many failures or parity unavailable, and
  * LR_RECOVER_STALE if the position's parity is not current (it is waiting
  * in the journal, or could not be recomputed), so cannot be decoded with.
+ * LR_RECOVER_BAD if the block decoded does not match its checksum: another
+ * block it was decoded from has gone bad, and out_buf is not the data.
  */
 #define LR_RECOVER_STALE (-2)
+#define LR_RECOVER_BAD   (-3)
 int  parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
                           void *out_buf);
 
@@ -176,17 +202,23 @@ int  parity_recover_block(lr_state *s, unsigned drive_idx, uint32_t pos,
 
 typedef struct {
     uint32_t positions_checked;
-    uint32_t parity_mismatches;
+    uint32_t parity_mismatches;  /* positions where parity or a checksum differs */
     uint32_t parity_fixed;
     uint32_t read_errors;
     uint32_t positions_pending;  /* differed, but waiting in the journal: not counted */
+    uint32_t blocks_damaged;     /* blocks that do not match their checksums */
+    uint32_t blocks_restored;    /* of those, put back from parity */
 } lr_scrub_result;
 
 /*
  * Walk every parity position and verify that stored parity matches
- * recomputed parity on every level in use.  If repair != 0, overwrite
- * mismatched parity blocks with the correct values (use this after a crash).
- * Positions waiting in the journal are not counted as mismatches.
+ * recomputed parity on every level in use, and that every data block
+ * matches its checksum.  If repair != 0, overwrite mismatched parity blocks
+ * with the correct values (use this after a crash), and put back from
+ * parity a block that does not match its checksum where parity restores
+ * one that does.  Blocks without a checksum get one where parity agrees
+ * with the data.  Positions waiting in the journal are not counted as
+ * mismatches.
  *
  * `stop`, if not NULL, is polled before each position; when it becomes
  * non-zero the scrub ends early.  Returns 0 when the walk completed, 1 when

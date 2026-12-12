@@ -2,6 +2,7 @@
 #include <fuse.h>
 #include <fuse_lowlevel.h>
 
+#include "sums.h"
 #include "config.h"
 #include "state.h"
 #include "dcall.h"
@@ -430,6 +431,18 @@ int main(int argc, char *argv[])
             /* A log on top of no content file: the array is not new. */
             if (rec.records > 0)
                 state->content_loaded = 1;
+            /* The machine went down, not just this process: the log may
+             * have lost its last records, and with them the blocks they
+             * said were written.  Such a block no longer matches its
+             * checksum without being damaged. */
+            if (rec.other_boot && !state->sums_suspect) {
+                state->sums_suspect = 1;
+                fprintf(stderr,
+                        "liveraid: the intent log is from before the machine "
+                        "restarted: until a repair has checked every "
+                        "position, a block that does not match its checksum "
+                        "is taken as written, not as damaged.\n");
+            }
         }
     }
 
@@ -525,8 +538,10 @@ int main(int argc, char *argv[])
     /* The bitmap file says where parity was left out of date.  If it cannot
      * be read, or there is none although the array has data (it is written
      * at every save), that could be anywhere. */
+    int positions_unknown = 0;
     if ((bitmap_rc < 0 || (bitmap_rc > 0 && has_data)) &&
         state->cfg.parity_levels > 0 && has_data) {
+        positions_unknown = 1;
         fprintf(stderr,
                 "liveraid: WARNING: %s, so the positions with out-of-date "
                 "parity are unknown and all parity will be recomputed.  "
@@ -536,9 +551,20 @@ int main(int argc, char *argv[])
         state->parity_valid = 0;
     }
 
+    /* Block checksums.  Where parity was left out of date is not known, so
+     * neither is what the checksums describe: they start again (a new
+     * array starts with none). */
+    if (state->cfg.parity_levels > 0 &&
+        sums_open(state, positions_unknown || !has_data ? LR_SUMS_RESET
+                                                        : LR_SUMS_KEEP) != 0) {
+        fprintf(stderr, "liveraid: out of memory\n");
+        goto fail;
+    }
+
     /* Positions the recovery above found suspect. */
     for (unsigned i = 0; i < state->recover_dirty_count; i++)
         journal_mark_dirty_range(state->journal,
+                                 state->recover_dirty[i].drive,
                                  state->recover_dirty[i].start,
                                  state->recover_dirty[i].count);
     free(state->recover_dirty);
@@ -657,6 +683,7 @@ int main(int argc, char *argv[])
         free(state->parity);
         state->parity = NULL;
     }
+    sums_close(state);
     lr_lock_release(state->lock_fd);
     g_state = NULL;
     state_done(state);
@@ -676,6 +703,7 @@ fail:
         parity_close(state->parity);
         free(state->parity);
     }
+    sums_close(state);
     lr_lock_release(state->lock_fd);
     g_state = NULL;
     state_done(state);

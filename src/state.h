@@ -45,6 +45,27 @@ typedef struct lr_drive {
 /*--------------------------------------------------------------------
  * Per-file record
  *------------------------------------------------------------------*/
+/* A range of positions whose parity may be out of date, and the drive whose
+ * blocks there changed: LR_ALL_DRIVES when that is not known. */
+#define LR_ALL_DRIVES UINT32_MAX
+typedef struct {
+    uint32_t start, count;
+    unsigned drive;
+} lr_dirty_range;
+
+/*
+ * Inode numbers.  Every record has one of its own (ino), kept in the content
+ * file and in the intent log: a record gets the next one from next_ino when
+ * it is first inserted, and keeps it through renames, so a file, directory
+ * or symlink has the same number for as long as it exists.  Numbers are not
+ * handed out again.  The root is LR_INO_ROOT; a directory without a record
+ * (it exists only on the drives, or only above records) has a number made
+ * from its path (state_implicit_ino), with LR_INO_IMPLICIT set, which no
+ * record number reaches.
+ */
+#define LR_INO_ROOT      1ull
+#define LR_INO_IMPLICIT  (1ull << 62)
+
 typedef struct lr_file {
     /* Heap strings, each at its own length (lr_file_new, lr_file_set_path,
      * lr_file_free).  Read them under state_lock: a rename replaces them. */
@@ -59,6 +80,7 @@ typedef struct lr_file {
     mode_t   mode;              /* full st_mode, e.g. S_IFREG | 0644 */
     uid_t    uid;
     gid_t    gid;
+    uint64_t ino;               /* inode number (see LR_INO_ROOT) */
     int      open_count;        /* number of open FUSE file handles, guarded by state_lock */
     uint32_t change_seq;        /* bumped whenever the content, size or positions change or
                                  * the file is opened; a live rebuild compares it before
@@ -72,6 +94,20 @@ typedef struct lr_file {
 } lr_file;
 
 /*--------------------------------------------------------------------
+ * A directory removed (rmdir) or moved away (rename) through the mount
+ * while a drive was missing or hung.  What is left of it on that drive goes
+ * when the drive is back (drive_sweep_gone), so that it does not come back
+ * with the drive.  The entry is dropped, the path being wanted again, when
+ * a directory record is made at or below it, a file or symlink record below
+ * it, or a directory is renamed to it.  Kept in the content file and the
+ * intent log.
+ *------------------------------------------------------------------*/
+typedef struct {
+    char    *vpath;     /* heap */
+    unsigned drive;
+} lr_gone;
+
+/*--------------------------------------------------------------------
  * Per-directory record (explicitly mkdir'd or had metadata changed)
  *------------------------------------------------------------------*/
 typedef struct lr_dir {
@@ -81,6 +117,7 @@ typedef struct lr_dir {
     gid_t    gid;
     time_t   mtime_sec;
     long     mtime_nsec;
+    uint64_t ino;               /* inode number (see LR_INO_ROOT) */
 
     lr_hash_node  vpath_node;   /* embedded node for dir_table */
     lr_list_node  list_node;    /* embedded node for dir_list */
@@ -96,6 +133,7 @@ typedef struct lr_symlink {
     long     mtime_nsec;
     uid_t    uid;
     gid_t    gid;
+    uint64_t ino;               /* inode number (see LR_INO_ROOT) */
 
     lr_hash_node  vpath_node;   /* embedded node for symlink_table */
     lr_list_node  list_node;    /* embedded node for symlink_list */
@@ -151,6 +189,15 @@ typedef struct lr_state {
      * callers scan the record lists instead. */
     lr_hash           dnode_table;   /* vpath → lr_dnode* */
     int               dindex_bad;
+
+    /* The inode number the next new record gets (see LR_INO_ROOT); in the
+     * content file.  Changed under state_lock for writing. */
+    uint64_t          next_ino;
+
+    /* Directories to remove from drives when they are back (lr_gone),
+     * under state_lock. */
+    lr_gone          *gone;
+    unsigned          gone_count, gone_cap;
 
     /* Bumped (atomically, under state_lock for writing) before a rename
      * moves anything on a drive.  A reader that found a real path under
@@ -248,14 +295,31 @@ typedef struct lr_state {
     struct lr_intent *ilog;
 
     /* Filled by intent_recover after an unclean shutdown: position ranges
-     * whose parity may not match the data.  main() marks them dirty once the
-     * journal exists, then frees the list. */
-    lr_extent        *recover_dirty;
+     * whose parity may not match the data, each with the drive whose blocks
+     * changed (LR_ALL_DRIVES when that is not known).  main() marks them
+     * dirty once the journal exists, then frees the list. */
+    lr_dirty_range   *recover_dirty;
     unsigned          recover_dirty_count;
     unsigned          recover_dirty_cap;
+
+    /* Block checksums (sums.h); NULL when there are none. */
+    struct lr_sums   *sums;
+
+    /* Called, with no lock held, after a block of the file at vpath was
+     * restored from parity underneath the kernel's cache of it; NULL when
+     * there is nothing to tell (set by lr_init). */
+    void            (*on_restore)(struct lr_state *s, const char *vpath);
+
+    /* Set when a block's change may have gone unrecorded (the machine went
+     * down with log records unwritten, or memory ran out recording one):
+     * a block that does not match its checksum may have been written, not
+     * damaged, so it is taken as written.  Saved in the content file;
+     * cleared by a repair that checks every position. */
+    int               sums_suspect;
 } lr_state;
 
 extern lr_state *g_state;
+
 
 /* Is drive d treated as missing?  Missing (no marker, see drive.h) or hung
  * (a call into it outlasted drive_timeout, see dcall.h). */
@@ -275,7 +339,9 @@ void state_done(lr_state *s);
  * File table operations (caller must hold appropriate lock)
  *------------------------------------------------------------------*/
 
-/* Insert file into table and list. Takes ownership. */
+/* Insert file into table and list. Takes ownership.  A record without an
+ * inode number (0) gets the next one; state_insert_dir and
+ * state_insert_symlink do the same. */
 void state_insert_file(lr_state *s, lr_file *f);
 
 /* Remove and return file from table/list (caller frees). */
@@ -384,9 +450,11 @@ void state_index_update(lr_state *s, lr_file *f, uint32_t old_start,
 void state_index_remove(lr_state *s, lr_file *f);
 
 /* Positions found suspect while loading (before the journal exists): kept
- * in recover_dirty, and marked dirty once the journal is set up.  Returns
- * 0, or -1 when out of memory. */
-int  state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count);
+ * in recover_dirty, and marked dirty once the journal is set up.  drive is
+ * the drive whose blocks there changed, or LR_ALL_DRIVES.  Returns 0, or
+ * -1 when out of memory. */
+int  state_add_recover_dirty(lr_state *s, uint32_t start, uint32_t count,
+                             unsigned drive);
 
 /* Binary search: find file on drive_idx that has data at position pos. */
 lr_file *state_find_file_at_pos(lr_state *s, unsigned drive_idx, uint32_t pos);
@@ -415,6 +483,27 @@ int lr_thread_create(pthread_t *t, void *(*fn)(void *), void *arg);
  * changed nothing.  Caller holds state_lock for writing.
  */
 int state_rename_tree(lr_state *s, const char *from, const char *to);
+
+/*
+ * Inode numbers (see LR_INO_ROOT).  state_implicit_ino: the number of a
+ * directory at vpath that has no record, made from the path alone.
+ * state_check_inos, after a load or a replay: a record whose number another
+ * record has (all but the first in list order) gets a new one, and next_ino
+ * goes past every number held.  Returns how many records were given new
+ * numbers, or -1 if memory ran out (nothing changed).  Caller holds
+ * state_lock for writing, or has the state to itself.
+ */
+uint64_t state_implicit_ino(const char *vpath);
+int      state_check_inos(lr_state *s);
+
+/*
+ * Directories to remove from a drive when it is back (lr_gone).
+ * state_add_gone: (vpath, d) unless it is there already; 0, or -1 if memory
+ * ran out.  state_drop_gone: forget entry i (the last takes its place).
+ * Caller holds state_lock for writing.
+ */
+int  state_add_gone(lr_state *s, const char *vpath, unsigned d);
+void state_drop_gone(lr_state *s, unsigned i);
 
 /*
  * Records and their paths.  The constructors return NULL when memory runs

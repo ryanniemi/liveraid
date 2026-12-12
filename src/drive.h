@@ -74,6 +74,16 @@ int  drive_usable(lr_state *s, unsigned d);
  */
 unsigned drive_recheck_absent(lr_state *s);
 
+/*
+ * Directories removed through the mount while a drive was missing or hung
+ * (lr_gone): on each drive that is present now, what is left of them is
+ * removed, unless records want the path again.  A tree that holds files the
+ * array does not know of is left (with a message).  Run when markers have
+ * been checked (drive_check_all) and whenever a drive is back.  Takes
+ * state_lock for writing.  Returns the number of directories removed.
+ */
+unsigned drive_sweep_gone(lr_state *s);
+
 /* Is drive d's directory the root of a mounted filesystem? 1, 0, or -1
  * if it cannot be told (the directory is missing). */
 int  drive_is_mountpoint(const lr_state *s, unsigned d);
